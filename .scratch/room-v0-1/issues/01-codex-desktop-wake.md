@@ -6,7 +6,7 @@ Status: open
 
 ## Question
 
-Pi 发来新任务或回复时，Room 通过哪条本机入口，能让指定且已结束当前回合的 Codex 桌面聊天真正处理消息？
+其他会话发来新任务或回复时，Room 通过哪条本机入口，能让指定且已结束当前回合的 Codex 桌面聊天真正处理消息？首轮原型使用 Pi 作为发送方。
 
 调研时，终端 PATH 上的 Codex 0.164.0 支持按 thread 入队。桌面随包的 0.171.0-alpha.13.2 另有 `queue --resume`。可用应用包内的 `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex queue --help` 核对。其帮助说明恢复失败会输出警告，命令仍可能成功。这是优先验证的候选入口。上游 OCS 使用的私有 IPC 对同一桌面渲染进程里的第二条聊天有额外要求。[上游桌面路由](https://github.com/leeguooooo/open-cross-session/blob/ea4ed56833c4c235c314e1895f75588c6a2f02a3/src/wake.ts#L514-L594)
 
