@@ -1,0 +1,19 @@
+{
+  "name": "room-agent-messaging",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "files": ["bin", "lib", "integrations"],
+  "bin": {
+    "room": "./bin/room.mjs"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "pi": {
+    "extensions": ["./integrations/pi.js"]
+  }
+}
