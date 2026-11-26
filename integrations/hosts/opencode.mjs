@@ -1,0 +1,103 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Room } from '../../lib/room.mjs';
+import { envelope } from '../../lib/delivery.mjs';
+import { assertAllowedRuntime } from '../../lib/identity.mjs';
+
+const valid = id => typeof id === 'string' && /^ses_[A-Za-z0-9]{1,51}$/.test(id);
+
+export default {
+  id: 'room',
+  async setup(ctx) {
+    assertAllowedRuntime();
+    const scope = new AsyncLocalStorage();
+    const sessions = new Map();
+    const hooks = [];
+    const events = new AbortController();
+    let stopped = false;
+
+    function forget(id) {
+      const session = sessions.get(id);
+      if (!session) return;
+      sessions.delete(id);
+      if (!session.busy) session.room?.close();
+    }
+    async function observe(id) {
+      if (stopped || !valid(id)) return;
+      if (!sessions.has(id)) {
+        const session = { room:null, busy:false, ready:null };
+        sessions.set(id,session);
+        session.ready = (async () => {
+          try {
+            const info = await ctx.session.get({ sessionID:id });
+            if (sessions.get(id) !== session || stopped) return;
+            if (!info || info.time?.archived) { forget(id); return; }
+            session.room = new Room('opencode:' + id);
+          } catch (error) {
+            if (sessions.get(id) === session) forget(id);
+            throw error;
+          }
+        })();
+      }
+      await sessions.get(id)?.ready;
+    }
+    async function drain(id, session) {
+      if (!session.room || session.busy) return;
+      session.busy = true;
+      try {
+        const message = session.room.take();
+        if (!message) return;
+        const info = await ctx.session.get({ sessionID:id });
+        if (stopped || sessions.get(id)!==session || !info || info.time?.archived) return;
+        const admission = await ctx.session.prompt({ sessionID:id, text:envelope(message), delivery:'queue',
+          metadata:{ source:'room', messageID:message.id } });
+        if (admission?.sessionID===id && admission.delivery==='queue') session.room.submitted(message.id, 'queued');
+      } catch (error) {
+        console.error('Room OpenCode queue:',error.message);
+      } finally {
+        session.busy = false;
+        if (sessions.get(id)!==session) session.room.close();
+      }
+    }
+    const timer = setInterval(() => {
+      for (const [id,session] of sessions) void drain(id,session);
+    },350);
+    timer.unref();
+    async function stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+      events.abort();
+      for (const id of sessions.keys()) forget(id);
+      await Promise.allSettled(hooks.map(hook=>hook.dispose()));
+    }
+    try {
+      hooks.push(await ctx.session.hook('prompt', event=>observe(event.sessionID)));
+      hooks.push(await ctx.session.hook('context', event=>observe(event.sessionID)));
+      hooks.push(await ctx.tool.transform(editor => {
+        for (const tool of editor.list()) {
+          const execute = tool.execute;
+          editor.update(tool.id, draft => {
+            draft.execute = async (input, context) => {
+              await observe(context.sessionID);
+              return scope.run(context.sessionID, () => execute(input, context));
+            };
+          });
+        }
+      }));
+      hooks.push(await ctx.shell.hook('create.before', event => {
+        const id = scope.getStore();
+        if (!stopped && sessions.get(id)?.room) event.env.ROOM_SESSION = 'opencode:' + id;
+      }));
+      void (async () => {
+        try {
+          for await (const event of ctx.event.subscribe({
+            types:['session.deleted','session.archived','session.moved'], signal:events.signal,
+          })) forget(event.data.sessionID);
+        } catch (error) {
+          if (!stopped) console.error('Room OpenCode host events:',error.message);
+        } finally { await stop(); }
+      })();
+      return stop;
+    } catch (error) { await stop(); throw error; }
+  },
+};

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "files": ["bin", "lib", "integrations"],
+  "files": ["bin", "lib", "integrations", "skills", "scripts", "docs", "install.sh", "install.ps1"],
   "bin": {
     "room": "./bin/room.mjs"
   },
@@ -11,7 +11,8 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test --test-concurrency=2 test/*.test.mjs",
+    "build:standalone": "node scripts/build-standalone.mjs"
   },
   "pi": {
     "extensions": ["./integrations/pi.js"]
