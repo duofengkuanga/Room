@@ -20,6 +20,22 @@ import { encodePairingCode, fingerprintDigest } from '../integrations/lan/lan-cr
 const execute = promisify(execFile);
 const runner = fileURLToPath(new URL('../integrations/lan/runner.mjs', import.meta.url));
 
+const resources = new WeakMap();
+function onCleanup(t, close) {
+  let list = resources.get(t);
+  if (!list) {
+    list = [];
+    resources.set(t, list);
+    // A failing t.after hook skips later hooks. Always stop every fixture listener.
+    t.after(async () => {
+      const results = await Promise.allSettled(list.map(fn => Promise.resolve().then(fn)));
+      const failures = results.filter(r => r.status === 'rejected').map(r => r.reason);
+      if (failures.length) throw new AggregateError(failures, 'LAN fixture cleanup failed', { cause: failures[0] });
+    });
+  }
+  list.push(close);
+}
+
 async function machine(t, name) {
   const home = mkdtempSync(join(tmpdir(), 'room-network-test-'));
   const env = { ROOM_HOME: home };
@@ -28,8 +44,20 @@ async function machine(t, name) {
   saveLanConfig(config, env);
   const server = await startLanServer({ identity, config, lang: 'en', env });
   writeDaemonState({ pid: process.pid, port: server.port, started_at: new Date().toISOString() }, env);
-  t.after(async () => { await server.close(); rmSync(home, { recursive: true, force: true }); });
-  return { env, identity, home, port: server.port };
+  const sessions = [];
+  onCleanup(t, async () => {
+    try { await server.close(); }
+    finally {
+      for (const session of sessions) session.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+  function open(address) {
+    const session = new Room(address,home);
+    sessions.push(session);
+    return session;
+  }
+  return { env, identity, home, port: server.port, open };
 }
 
 async function pair(a, b, grant) {
@@ -56,8 +84,7 @@ test('unpaired machines cannot list Room sessions and a mismatching pinned ident
 test('a paired Room exchanges registered rosters, quiet DMs, and correctly correlated replies', async t => {
   const a = await machine(t, 'origin'), b = await machine(t, 'target');
   await pair(a,b);
-  const sender = new Room('builder:first',a.home), target = new Room('reviewer:second',b.home);
-  t.after(() => { sender.close(); target.close(); });
+  const sender = a.open('builder:first'), target = b.open('reviewer:second');
   const peer = findPeer('target',a.env);
   assert.deepEqual((await remoteWho(peer,a.identity,a.env)).entries.map(x=>x.address),[target.session]);
   target.catalog.rename('reviewer');
@@ -90,8 +117,7 @@ test('a paired Room exchanges registered rosters, quiet DMs, and correctly corre
 test('a one-use grant permits exactly one incoming DM',async t=>{
   const a = await machine(t,'origin'), b = await machine(t,'target');
   await pair(a,b,{ttl_ms:60000,uses:1});
-  const s=new Room('test:s',a.home), r=new Room('test:r',b.home);
-  t.after(()=>{s.close();r.close();});
+  const s=a.open('test:s'), r=b.open('test:r');
   assert.equal((await remoteDm(s,'test:r@target','one',{id:'one'})).stored,true);
   assert.equal((await remoteDm(s,'test:r@target','two',{id:'two'})).stored,false);
   assert.equal(r.inbox().length,1);
@@ -134,10 +160,9 @@ test('an authenticated link lost after request yields unknown and suppresses rep
     } catch { socket.destroy(); }
   });
   await new Promise((ok,fail)=>server.once('error',fail).listen(0,'127.0.0.1',ok));
-  t.after(async()=>{await new Promise(ok=>server.close(ok));rmSync(home,{recursive:true,force:true});});
+  onCleanup(t,async()=>{await new Promise(ok=>server.close(ok));rmSync(home,{recursive:true,force:true});});
   trustPeer({key:id.publicKey,name:'drop',addr:'127.0.0.1:'+server.address().port},a.env);
-  const sender=new Room('writer:one',a.home);
-  t.after(()=>sender.close());
+  const sender=a.open('writer:one');
   for(let i=0;i<2;i++) {
     const result=await remoteDm(sender,'reader:two@drop','one request',{id:'same-id'});
     assert.equal(result.stored,null);

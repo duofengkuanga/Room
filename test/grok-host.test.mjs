@@ -2,13 +2,30 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { linkSync, copyFileSync, mkdtempSync, rmSync, chmodSync } from 'node:fs';
+import { constants, copyFileSync, mkdtempSync, realpathSync, rmSync, chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:net';
 import { deliverGrok, findGrokLeaders, listGrokSessions } from '../integrations/hosts/grok.mjs';
 import { selectWindowsGrokPipe, streamFromVerifiedPipe, sidToString } from '../integrations/hosts/grok-win.mjs';
 
 const uuid = 'e094f851-f11c-4de0-867d-2e11b2fd0e41';
+
+test('Linux rejects a same-UID socket and lock owned by a non-Grok executable', {
+  skip: process.platform !== 'linux',
+}, async t => {
+  const home = mkdtempSync(join('/tmp','room-grok-identity-'));
+  const socket = join(home,'leader.sock');
+  const server = createServer();
+  t.after(async () => {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    rmSync(home,{recursive:true,force:true});
+  });
+  await new Promise((resolve,reject) => server.once('error',reject).listen(socket,resolve));
+  chmodSync(socket,0o600);
+  writeFileSync(join(home,'leader.lock'),String(process.pid),{mode:0o600});
+  assert.deepEqual(findGrokLeaders({GROK_HOME:home}),[]);
+});
 
 test('Windows Grok pipe authenticates the exact retained handle before any frame is written', async()=>{
   const user='S-1-5-21-777';
@@ -50,6 +67,7 @@ test('Windows Grok pipe authenticates the exact retained handle before any frame
 // Use the real OS PID/name, lock and socket checks; no host files or installed Grok are used.
 const childProgram = [
   "const net=require('node:net'),fs=require('node:fs'),p=require('node:path');",
+  "if(process.platform==='linux') process.title='fixture-worker';",
   'const dir=process.cwd(), uuid=process.env.FIXTURE_ID; let mode="queued", prompts=0, unexpected=0, received={};',
   'const path=p.join(dir,"leader.sock"); const server=net.createServer(sock=>{',
   'let bytes=Buffer.alloc(0); sock.on("error",()=>{});',
@@ -80,7 +98,7 @@ test('Grok leader adapter uses a resident same-user session and an exact correla
 }, async t => {
   const base = Buffer.byteLength(tmpdir()) < 65 ? tmpdir() : '/tmp';
   const home = mkdtempSync(join(base,'room-grok-')), exe = join(home,'grok');
-  try { linkSync(process.execPath,exe); } catch { copyFileSync(process.execPath,exe); }
+  copyFileSync(realpathSync(process.execPath),exe,constants.COPYFILE_FICLONE);
   const child=spawn(exe,['-e',childProgram],{cwd:home,env:{PATH:process.env.PATH,FIXTURE_ID:uuid},
     stdio:['ignore','ignore','ignore','ipc']});
   t.after(async()=>{
@@ -91,6 +109,8 @@ test('Grok leader adapter uses a resident same-user session and an exact correla
   });
   await Promise.race([once(child,'message'),once(child,'exit').then(()=>{throw new Error('fixture exited');})]);
   const options={env:{GROK_HOME:home},timeoutMs:300};
+  assert.deepEqual(findGrokLeaders(options.env),[{path:join(home,'leader.sock'),pid:child.pid}],
+    'identify the fixture by its executable and UID before any protocol request');
   const mode=async value=>{
     const reply=once(child,'message');child.send({mode:value});return (await reply)[0];
   };

@@ -1,7 +1,7 @@
 // Adapted from Open Cross-session src/grok.ts, Copyright (c) 2026 leeguooooo (MIT; see ../lan/LICENSE.upstream).
 // Grok Build leader protocol v1: only resident local sessions; UI retains approval and cancellation.
 import { randomUUID } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -10,11 +10,26 @@ import { envelope } from '../../lib/delivery.mjs';
 
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const MAX_FRAME = 4 * 1024 * 1024;
+const GROK_EXECUTABLE = /^grok(?:-\d[^/]*)?$/;
 
 function owned(path, type) {
   const stat = lstatSync(path);
   return !stat.isSymbolicLink() && (process.platform === 'win32' || (stat.uid === process.getuid() && !(stat.mode & 0o022))) &&
     (type === 'dir' ? stat.isDirectory() : type === 'socket' ? stat.isSocket() : stat.isFile() && stat.size <= 32);
+}
+
+function isGrokProcess(pid) {
+  if (process.platform === 'linux') {
+    // Linux comm is a mutable task label, often "MainThread" for a Node-backed fixture.
+    // procfs reports the executable that was actually loaded and the kernel-assigned effective UID.
+    const proc = '/proc/' + pid;
+    const uid = /^Uid:\s+\d+\s+(\d+)\s+/m.exec(readFileSync(proc + '/status','utf8'));
+    return Boolean(uid) && Number(uid[1]) === process.getuid() &&
+      GROK_EXECUTABLE.test(basename(readlinkSync(proc + '/exe')));
+  }
+  const ps = spawnSync('ps',['-p',String(pid),'-o','uid=,comm='],{encoding:'utf8',timeout:1000});
+  const match = ps.stdout?.trim().match(/^(\d+)\s+(.+)$/);
+  return Boolean(match) && Number(match[1]) === process.getuid() && GROK_EXECUTABLE.test(basename(match[2]));
 }
 
 export function findGrokLeaders(env = process.env) {
@@ -36,11 +51,7 @@ export function findGrokLeaders(env = process.env) {
       if (!owned(dirname(path),'dir') || !owned(lock,'lock') || (!windows && !owned(path,'socket'))) continue;
       const pid = Number(readFileSync(lock,'utf8').trim());
       if (!Number.isSafeInteger(pid) || pid <= 1) continue;
-      if (!windows) {
-        const ps = spawnSync('ps',['-p',String(pid),'-o','uid=,comm='],{encoding:'utf8',timeout:1000});
-        const match = ps.stdout?.trim().match(/^(\d+)\s+(.+)$/);
-        if (!match || Number(match[1]) !== process.getuid() || !/^grok(?:-\d[^/]*)?$/.test(basename(match[2]))) continue;
-      }
+      if (!windows && !isGrokProcess(pid)) continue;
       leaders.push({path,pid});
     } catch { /* Concurrent leader shutdown. */ }
   }

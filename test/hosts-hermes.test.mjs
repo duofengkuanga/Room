@@ -40,7 +40,8 @@ test('Hermes SDK enrolls only the calling local session and uses an explicit nat
     '  print(json.dumps({"key":session_key,"role":role,"text":text}),flush=True)',
     '  return session_key=="route-a"',
     'h=Host();m.register(h)',
-    'for sid,key in [("ses_a","route-a"),("ses_b","route-b")]: h.cmd("join",session_id=sid,session_key=key,platform="desktop")',
+    'for sid,key in [("ses_a","route-a"),("ses_b","route-b")]:',
+    ' result=h.cmd("join",session_id=sid,session_key=key,platform="desktop");print(json.dumps({"join":sid,"result":result}),flush=True)',
     'print(json.dumps({"remote":h.cmd("join",session_id="ses_m",session_key="remote",platform="telegram")}),flush=True)',
     'for line in sys.stdin:',
     ' if line.strip()=="leave":',
@@ -55,7 +56,11 @@ test('Hermes SDK enrolls only the calling local session and uses an explicit nat
   const sender=new Room('tester:source',home);
   let checked=false;
   try {
-    await eventually(()=>sender.peers().includes('hermes:ses_b'));
+    await eventually(()=>log.filter(event=>event.join).length===2);
+    for (const id of ['ses_a','ses_b']) {
+      assert.equal(log.find(event=>event.join===id)?.result,'Room address: hermes:'+id);
+      assert.ok(sender.peers().includes('hermes:'+id));
+    }
     assert.ok(!sender.peers().includes('hermes:ses_m'));
     const a=await sender.send('hermes:ses_a','approved');
     const b=await sender.send('hermes:ses_b','denied by host');

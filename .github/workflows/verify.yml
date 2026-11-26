@@ -32,7 +32,8 @@ jobs:
         with:
           bun-version: '1.3.14'
       - name: Run the test suite
-        run: npm test
+        timeout-minutes: 8
+        run: node --test --test-concurrency=2 --test-reporter=tap test/*.test.mjs
       - name: Build and exercise the standalone executable
         shell: bash
         env:

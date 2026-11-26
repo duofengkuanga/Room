@@ -14,9 +14,12 @@ const run = promisify(execFile);
 const cli = fileURLToPath(new URL('../bin/room.mjs', import.meta.url));
 const thread = '12345678-aaaa-4bbb-8ddd-123456789abc';
 
-function workspace(t) {
+function workspace(t, closeSessions = () => {}) {
   const home = mkdtempSync(join(tmpdir(), 'room-test-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => {
+    closeSessions();
+    rmSync(home, { recursive: true, force: true });
+  });
   return home;
 }
 
@@ -38,15 +41,16 @@ async function command(home, session, args, extra = {}, expectedCode = 0) {
 }
 
 test('independent agents can initiate, resume and receive replies in reverse order', async t => {
-  const home = workspace(t);
-  const a = new Room('sample-a:first', home);
-  let b = new Room('sample-b:second', home);
-  const other = new Room('sample-c:third', home);
-  t.after(() => { a.close(); b.close(); other.close(); });
+  let a, b, other;
+  const home = workspace(t, () => { a?.close(); b?.close(); other?.close(); });
+  a = new Room('sample-a:first', home);
+  b = new Room('sample-b:second', home);
+  other = new Room('sample-c:third', home);
   assert.deepEqual(a.peers(), ['sample-a:first', 'sample-b:second', 'sample-c:third']);
   const one = await a.send(b.session, 'first task');
   const two = await a.send(b.session, 'second task');
   b.close();
+  b = null;
   b = new Room('sample-b:second', home);
   assert.throws(() => other.read(one.id), /not found/);
   assert.throws(() => other.reply(one.id, 'wrong peer'), /not found/);

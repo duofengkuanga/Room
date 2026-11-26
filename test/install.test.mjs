@@ -35,16 +35,17 @@ test('offline installer verifies bytes before installing and preserves unrelated
   const s=installer(t);
   const args=windows ? ['-Version','0.3.1','-AssetDir',s.release,'-InstallDir',s.prefix]
     : ['--version','0.3.1','--asset-dir',s.release,'--install-dir',s.prefix];
-  assert.equal(s.run([]).status,0);
+  const succeeds = (step, result) => assert.equal(result.status,0,
+    step+' failed: '+(result.error?.message||'')+' '+result.stderr+' '+result.stdout);
+  succeeds('installer help',s.run([]));
   assert.equal(existsSync(s.prefix),false);
-  const success=s.run(args);
-  assert.equal(success.status,0,success.stderr);
+  succeeds('first verified installation',s.run(args));
   assert.deepEqual(readFileSync(s.target),s.contents);
   assert.equal(existsSync(s.marker),false);
   const earlier = new Date('2001-04-05T00:00:00Z');
   utimesSync(s.target,earlier,earlier);
   const before = statSync(s.target);
-  assert.equal(s.run(args).status,0);
+  succeeds('reusing an identical executable',s.run(args));
   const after = statSync(s.target);
   assert.equal(after.ino,before.ino);
   assert.equal(after.mtimeMs,before.mtimeMs);
@@ -56,7 +57,7 @@ test('offline installer verifies bytes before installing and preserves unrelated
   assert.notEqual(corrupt.status,0); assert.match(corrupt.stderr,/SHA-256/i);
   assert.equal(readFileSync(s.target,'utf8'),'existing other tool');
   writeFileSync(s.source + '.sha256',s.digest);
-  assert.equal(s.run([...args,replace]).status,0);
+  succeeds('explicit replacement',s.run([...args,replace]));
   assert.deepEqual(readFileSync(s.target),s.contents);
 });
 

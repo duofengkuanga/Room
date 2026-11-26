@@ -93,14 +93,23 @@ try {
     if ($state -ne 'same') {
         $stage = Join-Path $InstallDir ('.room-install-' + [guid]::NewGuid().ToString('N'))
         [IO.File]::Copy($payload, $stage)
-        try { [IO.File]::Move($stage, $target) }
-        catch [IO.IOException] {
-            $state = Get-TargetState
-            if ($state -eq 'missing') { throw }
-            if ($state -eq 'different') {
-                if (-not $Replace) { throw 'Existing binary differs; use -Replace.' }
-                [IO.File]::Replace($stage, $target, [System.Management.Automation.Language.NullString]::Value)
+        if ($state -eq 'missing') {
+            try { [IO.File]::Move($stage, $target) }
+            catch {
+                $state = Get-TargetState
+                if ($state -eq 'missing') { throw }
             }
+        }
+        if ($state -eq 'different') {
+            if (-not $Replace) { throw 'Existing binary differs; use -Replace.' }
+            $backup = "$stage.previous"
+            # A real backup path also avoids PS 5.1 converting a null String argument to an empty path.
+            try { [IO.File]::Replace($stage, $target, $backup) }
+            catch {
+                if ([IO.File]::Exists($backup)) { Write-Warning "Previous bytes are available at $backup" }
+                throw
+            }
+            [IO.File]::Delete($backup)
         }
     }
     Write-Output "Room $Version available at $target"
