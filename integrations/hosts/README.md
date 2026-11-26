@@ -4,7 +4,9 @@
 
 ## OpenCode 2.2.1+
 
-将下面的导出放进 OpenCode 用户配置目录的 `plugins/room.js`，把文件 URL 换成 Room 安装位置。重新加载 OpenCode，向要登记的会话提交一次提示。
+`room skill install` 会安装 OpenCode 插件和同名技能。重新加载 OpenCode 后，可在当前会话输入 `/room`，也可以直接输入 `/room 请让 reviewer 审查当前 diff`。命令在当前会话选用 Room 技能，保留随请求附加的文件。[OpenCode 命令注册接口](https://dev.opencode.ai/docs/build/plugins/server#commands)
+
+手工配置时，将仓库中的 [Room 技能](../../skills/room/SKILL.md) 放在 OpenCode 用户配置目录的 `skills/room/SKILL.md`，再把下面的导出放进 `plugins/room.js`。将示例 URL 换成 Room 安装位置。
 
 ```js
 export { default } from 'file:///absolute/path/to/Room/integrations/hosts/opencode.mjs';

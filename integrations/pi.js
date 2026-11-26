@@ -2,12 +2,29 @@ import { createHash } from 'node:crypto';
 import { Type } from 'typebox';
 import { Room } from '../lib/room.mjs';
 import { envelope } from '../lib/delivery.mjs';
+import { runRoomSlash, sendDirect } from './slash.mjs';
 
 function openSession(ctx) {
   return new Room('pi:' + ctx.sessionManager.getSessionId());
 }
 
 export default function roomExtension(pi) {
+  pi.registerCommand('room', {
+    description: '查看 Room 会话与收件箱，发任务或回信',
+    async handler(args, ctx) {
+      const room = openSession(ctx);
+      try {
+        const result = await runRoomSlash(room, args);
+        if (result.prompt) pi.sendUserMessage(result.prompt, { deliverAs: 'followUp' });
+        else ctx.ui.notify(result.text, result.level ?? 'info');
+      } catch (error) {
+        ctx.ui.notify(error.message, 'error');
+      } finally {
+        room.close();
+      }
+    }
+  });
+
   let stopReceiver;
   pi.on('session_start', async (_event, ctx) => {
     await stopReceiver?.();
@@ -117,13 +134,7 @@ export default function roomExtension(pi) {
       noWake: Type.Optional(Type.Boolean()),
       local: Type.Optional(Type.Boolean())
     },
-    async (room, p, id) => {
-      if (p.to.includes('@') && !p.to.startsWith('lan:') && !p.local) {
-        return (await import('./lan/index.mjs')).remoteDm(room, p.to, p.text, { id, noWake: p.noWake });
-      }
-      if(p.to.includes(':')&&!p.to.startsWith('lan:'))return room.parkDm(p.to,p.text,id,{noWake:p.noWake});
-      return room.send(p.to, p.text, id, { noWake: p.noWake });
-    }
+    (room, p, id) => sendDirect(room, p.to, p.text, id, p)
   );
   tool(
     'room_reply',

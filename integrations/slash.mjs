@@ -1,0 +1,42 @@
+const help = [
+  '/room who',
+  '/room inbox',
+  '/room dm <地址或名字> <正文>',
+  '/room reply <消息 ID> <正文>',
+  '/room <中文任务>  ·  /room ask <任务>'
+].join('\n');
+
+export async function sendDirect(room, to, text, id, { noWake, local } = {}) {
+  if (to.includes('@') && !to.startsWith('lan:') && !local) {
+    return (await import('./lan/index.mjs')).remoteDm(room, to, text, { id, noWake });
+  }
+  if (to.includes(':') && !to.startsWith('lan:')) return room.parkDm(to, text, id, { noWake });
+  return room.send(to, text, id, { noWake });
+}
+
+export async function runRoomSlash(room, args = '') {
+  const input = args.trim();
+  const [, verb = '', rest = ''] = /^(\S+)(?:\s+([\s\S]+))?$/.exec(input) ?? [];
+  if (verb === 'ask' && !rest) throw new Error('/room ask <任务>');
+  if (verb === 'ask' || /^\p{Script=Han}/u.test(input)) {
+    return { prompt: '请使用 Room 工具处理我的请求。\n\n' + (verb === 'ask' ? rest : input) };
+  }
+  if (!input || (!rest && ['who', 'help'].includes(verb))) {
+    const peers = room.catalog.list().filter(p => !p.self).map(p => p.name ? p.name + ' · ' + p.address : p.address);
+    const lines = ['本会话 ' + room.session, '已登记的同行', ...(peers.length ? peers : ['暂无'])];
+    if (verb !== 'who') lines.push('', help);
+    return { text: lines.join('\n') };
+  }
+  if (verb === 'inbox' && !rest) {
+    const rows = room.inbox().map(m => m.id + ' · ' + m.sender + '\n' + JSON.stringify(m.body));
+    return { text: rows.join('\n\n') || 'Room 收件箱为空。' };
+  }
+  if (verb !== 'dm' && verb !== 'reply') throw new Error(help);
+  const fields = /^(?:"([^"]+)"|([^"\s]+))\s+([\s\S]+)$/.exec(rest);
+  if (!fields) throw new Error(verb === 'dm' ? '/room dm <地址或名字> <正文>' : '/room reply <消息 ID> <正文>');
+  const target = fields[1] ?? fields[2];
+  const message = verb === 'dm' ? await sendDirect(room, target, fields[3]) : await room.reply(target, fields[3]);
+  const status = message.wake ?? message.delivery;
+  const level = ['unknown', 'unavailable', 'failed'].includes(status) ? 'warning' : 'info';
+  return { text: [message.id, status, message.detail].filter(Boolean).join(' · '), level };
+}

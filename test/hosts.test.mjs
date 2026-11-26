@@ -69,7 +69,12 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
   }};
   const native = [];
   const events = new EventEmitter();
+  const commands = new Map();
   const ctx = {
+    command: { transform(edit) {
+      edit({ add:command=>commands.set(command.name,command) });
+      return { dispose:()=>commands.clear() };
+    }},
     session: {
       get: () => ({ time:{} }),
       prompt: async args => {
@@ -97,6 +102,16 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
   const caller = new Room('test:sender',home);
   const stop = await openCode.setup(ctx);
   try {
+    const command = commands.get('room');
+    assert.ok(command);
+    await command.execute({sessionID:'ses_A',prompt:{text:''},delivery:'queue'});
+    const overview = native.shift();
+    assert.equal(overview.sessionID,'ses_A');
+    assert.match(overview.text,/Room 会话地址/);
+    assert.deepEqual(overview.skills,[{id:'room'}]);
+    const prompt = {text:'请 reviewer 帮我看 diff',skills:[{id:'room'}],files:[{uri:'file:///review.diff'}]};
+    await command.execute({sessionID:'ses_B',prompt,delivery:'steer'});
+    assert.deepEqual(native.shift(),{...prompt,sessionID:'ses_B',delivery:'steer'});
     const ids = await Promise.all(['ses_A','ses_B'].map(sessionID=>tool.execute({}, {sessionID})));
     assert.deepEqual(ids,['opencode:ses_A','opencode:ses_B']);
     await eventually(()=>caller.peers().includes('opencode:ses_B'));
@@ -114,6 +129,7 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
     assert.equal(native.length,2);
   } finally {
     await stop();
+    assert.equal(commands.size,0);
     caller.close();
   }
 });

@@ -41,8 +41,9 @@ test('real Pi RPC registers the exact session, defers a channel mention while bu
     Object.assign(env,{ROOM_HOME:home,PI_CODING_AGENT_DIR:join(root,'pi'),PI_OFFLINE:'1',NO_COLOR:'1'});
     const fixture=fileURLToPath(new URL('./fixtures/pi/offline-provider.js',import.meta.url));
     const extension=fileURLToPath(new URL('../integrations/pi.js',import.meta.url));
+    const skill=fileURLToPath(new URL('../skills/room/SKILL.md',import.meta.url));
     const child=spawn(process.execPath,[pi.path,'--mode','rpc','--no-session','--no-extensions','--no-skills',
-      '--no-context-files','--no-prompt-templates','-e',fixture,'-e',extension,'--model','room-offline-fixture/fixture',
+      '--no-context-files','--no-prompt-templates','--skill',skill,'-e',fixture,'-e',extension,'--model','room-offline-fixture/fixture',
       '--tools','room_reply'],{cwd:root,env,stdio:['pipe','pipe','pipe']});
     const closed=new Promise(resolve=>child.once('close',resolve));
     let buffer='',stderr='';
@@ -93,6 +94,50 @@ test('real Pi RPC registers the exact session, defers a channel mention while bu
     assert.equal(answer.channel,'checks'); assert.equal(answer.reply_to_seq,1);
     assert.equal(room.channels.read('checks',{peek:true}).length,2);
     await waitFor(()=>events.some(e=>e.type==='tool_execution_end'&&e.toolName==='room_reply'&&!e.isError),'finish the real reply tool call');
+
+    child.stdin.write(JSON.stringify({id:'menu',type:'get_commands'})+'\n');
+    await waitFor(()=>events.some(e=>e.id==='menu'&&e.type==='response'),'show its command menu');
+    const menu=events.find(e=>e.id==='menu'&&e.type==='response').data.commands;
+    assert.ok(menu.some(e=>e.name==='room'&&e.source==='extension'));
+    assert.ok(menu.some(e=>e.name==='skill:room'&&e.source==='skill'));
+
+    const opens=events.filter(e=>e.type==='agent_start').length;
+    async function slash(text, level='info') {
+      const after=events.length;
+      const id='command-'+after;
+      rpc(id,text);
+      await waitFor(()=>events.slice(after).some(e=>e.id===id&&e.success),'handle '+text);
+      const ui=events.slice(after).find(e=>e.type==='extension_ui_request'&&e.method==='notify');
+      assert.equal(ui?.notifyType,level);
+      return ui.message;
+    }
+    const overview=await slash('/room');
+    assert.ok(overview.includes(peer.address) && overview.includes(room.session) && overview.includes('/room dm'));
+    assert.ok((await slash('/room who')).includes(room.session));
+    assert.ok((await slash('/room inbox')).includes(note.id));
+    await slash('/room dmm fixture:origin typo','error');
+    await slash('/room dm','error');
+    assert.equal(room.inbox().length,1);
+    const body='原样带回 $(echo hi) 与空格。';
+    const sent=await slash('/room dm fixture:origin '+body);
+    const task=room.inbox().at(-1);
+    assert.ok(sent.includes(task.id));
+    assert.equal(task.sender,peer.address);
+    assert.equal(task.body,body);
+    const replied=await slash('/room reply '+note.id+' 明确回信');
+    const result=room.inbox().at(-1);
+    assert.ok(replied.includes(result.id));
+    assert.equal(result.body,'明确回信');
+    assert.equal(result.reply_to,note.id);
+    assert.equal(events.filter(e=>e.type==='agent_start').length,opens);
+
+    for (const [text, request] of [['/room 帮我查看同行','帮我查看同行'],['/room ask list my peers','list my peers']]) {
+      const after=events.length;
+      rpc('ask-'+after,text);
+      await waitFor(()=>events.slice(after).some(e=>e.type==='agent_end'),'finish the natural-language Room request');
+      const message=events.slice(after).find(e=>e.type==='message_start'&&e.message?.role==='user')?.message;
+      assert.ok(message?.content.some(part=>part.type==='text'&&part.text.includes(request)));
+    }
     rpc('stop','/room-fixture-exit');
     await waitFor(()=>child.exitCode!==null || child.signalCode,'exit'); // The deadline also catches failed shutdown hooks.
     assert.equal(await closed,0);assert.equal(status(),'offline');

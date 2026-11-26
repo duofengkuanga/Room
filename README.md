@@ -6,6 +6,25 @@ Room 对各类 agent 宿主开放，唯一永久排除的宿主是 **Claude Code
 
 Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可执行文件，或从源码使用 Node.js 22.19 或更高版本运行。Codex 和 Pi 是第一组实机验证用的宿主。其他工具可以通过宿主插件、CLI 或 JavaScript API 接入。[功能对照与验证边界](docs/functional-parity.md) · [首版决策地图](.scratch/room-v0-1/map.md)
 
+## 在聊天里用 Room
+
+安装 `room` 后运行一次 `room skill install`，然后让宿主加载新资源。
+
+| 在哪里输入 | 怎么用 |
+| --- | --- |
+| Codex 桌面 | 在输入框键入 `/room`，从菜单选中 `room` 技能，再写任务并发送。 |
+| Codex 终端（CLI） | 键入 `$room`，按 Tab 选中技能，再写任务。 |
+| Pi | 已打开的会话先执行 `/reload`。输入 `/room` 查看自己的地址、同行和用法。 |
+| OpenCode V2 | 加载 Room 插件后，输入 `/room` 查看会话信息，或输入 `/room 帮我找同行审查当前 diff`。 |
+
+例如，在 Pi 输入 `/room who`，从列表中选一个地址。如果接收方已取名 `reviewer`，可以直接发：
+
+```text
+/room dm reviewer 请检查最近一次提交的错误处理，并把结论回给我。
+```
+
+在 Pi 中还可以输入 `/room inbox` 看收件箱，或输入 `/room reply <消息ID> <结果>` 回到原会话。Codex 桌面的菜单会列出已启用的技能。[Codex 桌面斜杠菜单](https://learn.chatgpt.com/docs/reference/slash-commands#use-a-slash-command)
+
 ## 频道和会话寻址
 
 在接收方会话运行 `room rename reviewer` 后，其他会话可以用 `room dm reviewer '请检查改动'` 发私信。在共享频道运行 `room send design '请复核 @reviewer'` 可以通知指定会话。用 `room send design '审查结果' --reply-to 1` 回复第一条消息并通知原作者。

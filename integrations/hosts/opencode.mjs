@@ -71,6 +71,22 @@ export default {
       await Promise.allSettled(hooks.map(hook=>hook.dispose()));
     }
     try {
+      hooks.push(await ctx.command.transform(editor => {
+        editor.add({
+          name: 'room',
+          description: '查看 Room 会话，或请当前 agent 处理协作任务',
+          async execute({ sessionID, prompt, delivery }) {
+            const skills = prompt.skills ?? [];
+            await ctx.session.prompt({
+              ...prompt,
+              sessionID,
+              text: prompt.text.trim() ? prompt.text : '显示我的 Room 会话地址和已登记的同行。',
+              skills: skills.some(skill => skill.id === 'room') ? skills : [...skills, { id: 'room' }],
+              delivery,
+            });
+          },
+        });
+      }));
       hooks.push(await ctx.session.hook('prompt', event=>observe(event.sessionID)));
       hooks.push(await ctx.session.hook('context', event=>observe(event.sessionID)));
       hooks.push(await ctx.tool.transform(editor => {
