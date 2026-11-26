@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { Room } from '../lib/room.mjs';
+
+function workspace(t) {
+  const home = mkdtempSync(join(tmpdir(),'room-offline-dm-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const open = address => {
+    const room=new Room(address,home);
+    t.after(()=>room.close());return room;
+  };
+  return {open, sender:open('sample:sender')};
+}
+
+test('complete offline address parks once, stays outside the roster, and only the real owner claims history',async t=>{
+  const {open,sender}=workspace(t);
+  const newcomer='my-editor:session-574';
+  await assert.rejects(sender.send(newcomer,'strict'),/Unknown recipient/);
+  const first=await sender.parkDm(newcomer,'await pickup','park-once');
+  assert.equal(first.delivery,'parked');
+  const retry=await sender.parkDm(newcomer,'await pickup','park-once');
+  assert.equal(retry.seq,first.seq);
+  assert.deepEqual(sender.peers(),[sender.session]);
+  assert.deepEqual(sender.enrolledSessions(),[sender.session]);
+  assert.equal(sender.catalog.resolve('my-editor-session-574'),null);
+  await assert.rejects(sender.send(newcomer,'still strict'),/Unknown recipient/);
+  const group=await sender.channels.send('dev','@my-editor:session-574 news');
+  assert.deepEqual(group.unmatched,[newcomer]);assert.deepEqual(group.deliveries,[]);
+  await assert.rejects(sender.channels.send('dev','explicit mention',{extraTargets:[newcomer]}),/Unknown recipient/);
+  const stranger=open('another:session');
+  assert.throws(()=>stranger.read(first.id),/not found/);
+  assert.throws(()=>stranger.channels.read(first.channel),/Private/);
+  const owner=open(newcomer);
+  assert.ok(sender.peers().includes(newcomer));assert.ok(sender.enrolledSessions().includes(newcomer));
+  assert.equal(owner.take(),null);
+  assert.deepEqual(owner.inbox().map(m=>[m.id,m.delivery]),[['park-once','parked']]);
+  assert.equal(owner.channels.inbox().find(m=>m.channel===first.channel)?.unread,1);
+  assert.equal(owner.channels.read(first.channel)[0].body,'await pickup');
+  const reply=await owner.reply(first.id,'received');
+  assert.equal(reply.recipient,sender.session);assert.equal(reply.reply_to,first.id);
+  const next=await sender.parkDm(newcomer,'new request');
+  assert.equal(next.delivery,'stored');assert.equal(owner.take().id,next.id);
+  assert.equal((await sender.send(newcomer,'await pickup','park-once')).delivery,'parked');
+});
+
+test('reservations never grant transport or paired LAN eligibility through discovery, aliases, or another relay', async t=>{
+  const {open,sender}=workspace(t);
+  const target='codex:0216a618-aaaa-4bad-8dbb-bbbbbbbbeeee';
+  const parked=await sender.parkDm(target,'no native call','offline-codex');
+  assert.equal(parked.delivery,'parked');
+  sender.catalog.db.prepare('INSERT INTO room_activity VALUES(?,?,?,?,?)').run(target,'available',Date.now(),null,process.pid);
+  assert.equal(sender.catalog.list().some(row=>row.address===target),false);
+  assert.equal(sender.catalog.resolve('codex-0216a618'),null);
+  assert.equal(sender.enrolledSessions().includes(target),false);
+  const remote=open('lan:sample:partner@'+'a'.repeat(52));
+  assert.throws(()=>remote.parkDm('sample:another','no proxy'),/only available for local/);
+  assert.throws(()=>sender.parkDm(remote.session,'invalid route'),/only available for local/);
+  for(const invalid of ['reviewer','codex-12345678','claude-code:session','codex:12345678','grok:abcd']) {
+    assert.throws(()=>sender.parkDm(invalid,'no'));
+  }
+  for(const invalid of ['pi:abcd1234','antigravity:abcd1234','opencode:oc-abcd1234','surface:1','tool:name@remote']) {
+    await assert.rejects(sender.parkDm(invalid,'no'),/complete local native/);
+  }
+  assert.equal(sender.catalog.db.prepare('select count(*) n from room_offline_reservations').get().n,1);
+});
+
+test('conflicting message IDs and invalid payloads never reserve an additional address', async t=>{
+  const {sender}=workspace(t);
+  const first=await sender.parkDm('tool:first','a','conflict');
+  await assert.rejects(sender.parkDm('tool:different','a',first.id),/already in use/);
+  await assert.rejects(sender.parkDm('tool:empty',''),/text is required/);
+  assert.equal(sender.catalog.db.prepare('select count(*) n from room_offline_reservations').get().n,1);
+});

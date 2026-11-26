@@ -286,7 +286,11 @@ async function main() {
       if (direct && !to) throw new Error('Unknown recipient: ' + target);
       if (v['notify-when-idle'] && direct && to === room.session)
         throw new Error('Choose another session for idle notifications.');
-      result = direct ? await room.send(to, body, v.id, opts) : await room.reply(target, body, v.id, opts);
+      if (command === 'dm' && target.includes(':') && !target.startsWith('lan:')) {
+        result = await room.parkDm(to,body,v.id,opts);
+      } else {
+        result = direct ? await room.send(to, body, v.id, opts) : await room.reply(target, body, v.id, opts);
+      }
       wake = wakeState(result);
     } else {
       const extraTargets = [];

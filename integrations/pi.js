@@ -121,6 +121,7 @@ export default function roomExtension(pi) {
       if (p.to.includes('@') && !p.to.startsWith('lan:') && !p.local) {
         return (await import('./lan/index.mjs')).remoteDm(room, p.to, p.text, { id, noWake: p.noWake });
       }
+      if(p.to.includes(':')&&!p.to.startsWith('lan:'))return room.parkDm(p.to,p.text,id,{noWake:p.noWake});
       return room.send(p.to, p.text, id, { noWake: p.noWake });
     }
   );

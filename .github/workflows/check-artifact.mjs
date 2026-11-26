@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createReadStream, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
@@ -19,6 +19,13 @@ function invoke(session, ...args) {
 }
 try {
   assert.equal(invoke('fixture:a', 'version'), version);
+  if(process.platform==='win32') {
+    const cache=join(temporary,'runtime');
+    const runtime=readdirSync(cache).find(dir=>/^[a-f0-9]{64}$/.test(dir));
+    assert.ok(runtime,'expected a verified standalone runtime');
+    const worker=readFileSync(join(cache,runtime,'lib','windows-upgrade-helper.exe'));
+    assert.equal(worker.subarray(0,2).toString('ascii'),'MZ');
+  }
   assert.equal(JSON.parse(invoke('fixture:b', 'join', '--json')).address, 'fixture:b');
   const result = JSON.parse(invoke('fixture:a', 'dm', 'fixture:b', 'native fixture', '--id', 'smoke-id', '--no-wake', '--json'));
   assert.equal(result.stored, true);

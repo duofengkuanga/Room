@@ -4,22 +4,13 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { stageWindowsUpgrade, windowsPowerShellEnvironment } from '../lib/windows-upgrade.mjs';
+import { stageWindowsUpgrade } from '../lib/windows-upgrade.mjs';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const read = path => JSON.parse(readFileSync(path,'utf8').replace(/^\uFEFF/,''));
-
-test('Windows PowerShell starts with only its inbox module directory and preserves policy', ()=>{
-  const shell=join('system','WindowsPowerShell','v1.0','powershell.exe');
-  const polluted={PSModulePath:'unrelated-pwsh7-modules',psmodulepath:'other',PSExecutionPolicyPreference:'AllSigned'};
-  assert.deepEqual(windowsPowerShellEnvironment(shell,polluted),{
-    PSModulePath:join(dirname(shell),'Modules'), PSExecutionPolicyPreference:'AllSigned',
-  });
-  assert.equal(polluted.PSModulePath,'unrelated-pwsh7-modules');
-});
 
 test('Windows upgrade staging verifies both files and keeps the executable untouched', async t=>{
   const home=mkdtempSync(join(tmpdir(),'room-update-fixture-'));

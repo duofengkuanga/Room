@@ -11,7 +11,7 @@
 | 忙闲和通知 | `notify-when-idle`、`activity`、忙时合并；宿主适配器上报状态 | 可观测状态取决于具体宿主，入队和工作完成分别记录 |
 | Codex 与 Pi | Codex 使用宿主队列、按能力恢复；Pi 使用正式扩展和 follow-up | macOS 原型实测与队列夹具，其他宿主版本需要分别验收 |
 | OpenCode、Hermes、Grok Build | OpenCode V2 插件、Hermes 已授权的聊天插件、Grok 本机 leader 队列 | SDK/协议夹具；第三方宿主实机尚待验收 |
-| Antigravity | `agy start/status/stop` 提供独立的接收端、会话上下文和自动回信；交互窗口可登记并主动读取收件箱 | CLI 夹具；既有交互窗口的主动唤醒尚未等价 |
+| Antigravity | `agy start/status/stop` 提供独立接收端、上下文和自动回信。既有交互窗口可登记并在宿主 PreInvocation/Stop 事件中领取新消息 | CLI 与公开 Hook 夹具。完全空闲的既有窗口仍需下次宿主事件 |
 | cmux | `cmux join/list/leave` 把 surface 绑定到实际宿主的会话地址，投递沿用该宿主通道 | 显式绑定和隔离用例；未登记的任意终端窗口不能直接唤醒 |
 | 局域网 | 发现、人工配对、双向认证、加密、有效期与单次授权、远端名册、DM/静默/回信、自启动 | 两个隔离实例的环回测试；跨机器、跨系统及登录启动项需要实机验收 |
 | 分发 | 单文件构建、校验安装、`skill install` 和 `upgrade` | 本机单文件与隔离安装测试；正式签名发行需要发布凭据与授权 |
