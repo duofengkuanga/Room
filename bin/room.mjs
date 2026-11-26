@@ -125,7 +125,13 @@ async function main() {
   }
   if (command === 'upgrade') {
     exact(args, 0);
-    return out(await upgrade(Boolean(v.check || v.json)));
+    const check = Boolean(v.check || v.json);
+    try { return out(await upgrade(check)); }
+    catch(error) {
+      if (!check) throw error;
+      process.exitCode = 2;
+      return out({name:'room',current:version,latest:null,update_available:null,error:error.message});
+    }
   }
   if (command === 'codex-sessions') {
     exact(args, 0);

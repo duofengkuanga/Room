@@ -17,7 +17,9 @@ if ($Help -or (-not $UserInstall -and -not $InstallDir)) {
 }
 if ($UserInstall -and $PSBoundParameters.ContainsKey('InstallDir')) { throw 'Choose one installation directory.' }
 if ($UserInstall) { $InstallDir = Join-Path $HOME '.local\bin' }
-if (-not [IO.Path]::IsPathRooted($InstallDir)) { throw 'InstallDir must be an absolute path.' }
+if ($InstallDir -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
+    throw 'InstallDir must be a fully qualified drive or UNC path.'
+}
 if ($WithSkills -and $BinaryOnly) { throw 'Choose WithSkills or BinaryOnly.' }
 if ($env:ROOM_INSTALL_SKILLS -and $env:ROOM_INSTALL_SKILLS -notin @('0','1')) { throw 'ROOM_INSTALL_SKILLS must be 0 or 1.' }
 $installSkills = ($WithSkills -or $env:ROOM_INSTALL_SKILLS -eq '1') -and -not $BinaryOnly
@@ -38,6 +40,14 @@ $tempDir = Join-Path ([IO.Path]::GetTempPath()) ('room-install-' + [guid]::NewGu
 $null = [IO.Directory]::CreateDirectory($tempDir)
 $payload = Join-Path $tempDir $asset
 $stage = $null
+function Get-RoomFileDigest([string] $Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+        finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+}
 try {
     if ($AssetDir) {
         if (-not $Version) { throw 'Offline installation requires a version.' }
@@ -45,6 +55,11 @@ try {
         [IO.File]::Copy($original, $payload)
         $expected = (([IO.File]::ReadAllText("$original.sha256").Trim() -split '\s+')[0]).ToLowerInvariant()
     } else {
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            # A parent running pwsh can supply module paths for a different PowerShell edition.
+            $utility = [IO.Path]::Combine($PSHOME, 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
+            Import-Module -Name $utility -Scope Local -ErrorAction Stop
+        }
         $api = "repos/$repo/releases"
         $authenticated = $false
         if (Get-Command gh -ErrorAction SilentlyContinue) {
@@ -74,7 +89,7 @@ try {
             Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$repo/releases/download/$tag/$asset" -OutFile $payload
         }
     }
-    if ($expected -cnotmatch '\A[a-f0-9]{64}\z' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $payload).Hash -ne $expected) {
+    if ($expected -cnotmatch '\A[a-f0-9]{64}\z' -or (Get-RoomFileDigest $payload) -cne $expected) {
         throw 'SHA-256 digest mismatch.'
     }
     $null = [IO.Directory]::CreateDirectory($InstallDir)
@@ -85,7 +100,7 @@ try {
         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.PSIsContainer) {
             throw 'Destination must be a regular file.'
         }
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash -eq $expected) { return 'same' }
+        if ((Get-RoomFileDigest $target) -ceq $expected) { return 'same' }
         return 'different'
     }
     $state = Get-TargetState

@@ -4,13 +4,22 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { stageWindowsUpgrade } from '../lib/windows-upgrade.mjs';
+import { stageWindowsUpgrade, windowsPowerShellEnvironment } from '../lib/windows-upgrade.mjs';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const read = path => JSON.parse(readFileSync(path,'utf8').replace(/^\uFEFF/,''));
+
+test('Windows PowerShell starts with only its inbox module directory and preserves policy', ()=>{
+  const shell=join('system','WindowsPowerShell','v1.0','powershell.exe');
+  const polluted={PSModulePath:'unrelated-pwsh7-modules',psmodulepath:'other',PSExecutionPolicyPreference:'AllSigned'};
+  assert.deepEqual(windowsPowerShellEnvironment(shell,polluted),{
+    PSModulePath:join(dirname(shell),'Modules'), PSExecutionPolicyPreference:'AllSigned',
+  });
+  assert.equal(polluted.PSModulePath,'unrelated-pwsh7-modules');
+});
 
 test('Windows upgrade staging verifies both files and keeps the executable untouched', async t=>{
   const home=mkdtempSync(join(tmpdir(),'room-update-fixture-'));
@@ -48,11 +57,17 @@ test('native Windows helper replaces a disposable running executable after exit 
       'const result=await scheduleWindowsUpgrade({target:process.execPath,bytes,digest:'+JSON.stringify(sha(replacement))+',version:"v1.0.1"});',
       'process.send(result);process.once("message",()=>process.exit(0));',
     ].join('\n');
-    const child=spawn(binary,['--input-type=module','-e',childSource],{stdio:['ignore','ignore','inherit','ipc']});
-    const ended=once(child,'exit');
+    const child=spawn(binary,['--input-type=module','-e',childSource],{
+      env:{...process.env,PSModulePath:join(home,'deliberately-unrelated-pwsh-modules')},
+      stdio:['ignore','ignore','pipe','ipc'],
+    });
+    let errorText='';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data',part=>{errorText=(errorText+part).slice(-4096);});
+    const ended=once(child,'close');
     try {
       const pending=await Promise.race([once(child,'message').then(([m])=>m),
-        ended.then(()=>{throw new Error('Upgrade holder exited without a handoff.');})]);
+        ended.then(([code,signal])=>{throw new Error('Upgrade holder exited ('+(code??signal)+'): '+errorText.trim());})]);
       assert.equal(pending.updated,false);
       assert.equal(pending.update_pending,true);
       assert.equal(read(pending.pending_file).state,'waiting');

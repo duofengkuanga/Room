@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$Directory)
 $ErrorActionPreference = 'Stop'
-$utf8 = New-Object System.Text.UTF8Encoding($false)
+$utf8 = [Text.UTF8Encoding]::new($false)
 $job = [IO.Path]::GetFullPath($Directory)
 $payload = Join-Path $job 'candidate.exe'
 $status = Join-Path $job 'status.json'
@@ -87,6 +87,7 @@ try {
     exit 0
 } catch {
     $failure = $_.Exception.Message
+    [Console]::Error.WriteLine("Room upgrade helper: $failure")
     if ([IO.File]::Exists($backup) -or [IO.File]::Exists($restored)) { $failedState = 'unknown' }
     else { $failedState = 'failed' }
     try { Set-State $failedState $failure } catch { }
