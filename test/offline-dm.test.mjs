@@ -7,10 +7,15 @@ import { Room } from '../lib/room.mjs';
 
 function workspace(t) {
   const home = mkdtempSync(join(tmpdir(),'room-offline-dm-'));
-  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const sessions = [];
+  t.after(() => {
+    for (const session of sessions) session.close();
+    rmSync(home,{recursive:true,force:true});
+  });
   const open = address => {
     const room=new Room(address,home);
-    t.after(()=>room.close());return room;
+    sessions.push(room);
+    return room;
   };
   return {open, sender:open('sample:sender')};
 }

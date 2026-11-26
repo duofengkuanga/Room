@@ -32,9 +32,11 @@ jobs:
         with:
           bun-version: '1.3.14'
       - name: Run the test suite
+        id: suite
         timeout-minutes: 8
         run: node --test --test-concurrency=2 --test-reporter=tap test/*.test.mjs
       - name: Build and exercise the standalone executable
+        if: ${{ !cancelled() && (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure') }}
         shell: bash
         env:
           ARTIFACT: dist/${{ matrix.binary }}
