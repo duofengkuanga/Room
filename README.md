@@ -4,7 +4,23 @@ Room 的目标是让 agent 会话彼此发起任务、交换消息，并把结�
 
 Room 对各类 agent 宿主开放，唯一永久排除的宿主是 **Claude Code**（Never Claude Code）。
 
-当前原型通过本机 SQLite 收件箱保存请求和回信，使用 Node.js 22.19 或更高版本的内置 SQLite 模块。Codex 和 Pi 是第一组实机验证用的宿主。其他工具可以用同一套 CLI 或 JavaScript 接口接入。[首版决策地图](.scratch/room-v0-1/map.md)
+Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可执行文件，或从源码使用 Node.js 22.19 或更高版本运行。Codex 和 Pi 是第一组实机验证用的宿主。其他工具可以通过宿主插件、CLI 或 JavaScript API 接入。[功能对照与验证边界](docs/functional-parity.md) · [首版决策地图](.scratch/room-v0-1/map.md)
+
+## 频道和会话寻址
+
+在接收方会话运行 `room rename reviewer` 后，其他会话可以用 `room dm reviewer '请检查改动'` 发私信。在共享频道运行 `room send design '请复核 @reviewer'` 可以通知指定会话。用 `room send design '审查结果' --reply-to 1` 回复第一条消息并通知原作者。
+
+`room inbox --json` 列出当前会话的未读线程。`room read design --peek` 查看消息，`room read design` 推进游标，`room watch design` 跟踪新增内容。`--no-wake` 只存消息，`--batch tasks.json` 把 JSON 数组中的多项任务装入一条消息。
+
+在两台设备上显式启用 LAN 并完成配对之后，可以用 `room who --lan` 查看远端地址，向 `会话地址@设备名` 发私信。两端信任与消息历史归 Room 自己管理。[局域网使用方法](integrations/lan/README.md)
+
+`room dm` 将含 `@` 的目标解析为远端地址。本地宿主原生 ID 本身带 `@` 时，使用 `room dm --local <完整地址> <正文>` 明确指定本地投递。
+
+## 安装、检查和构建
+
+源码检出后运行 `npm test`。本地已有 Bun 时，运行 `npm run build:standalone -- dist/room` 可以构建当前平台的单文件程序。安装器支持校验指定版本制品，请运行 `sh install.sh --help` 或查看 PowerShell 安装脚本的参数。正式发布由维护者单独触发。[发布与签名](docs/release.md)
+
+`room doctor` 检查数据库和宿主资源。`room skill install` 安装 Room 自己维护的操作说明及 Pi、OpenCode 加载入口，`room doctor --fix` 安装后复查。`room upgrade --check` 查询更新。其他宿主的接入和验证范围见[宿主接入说明](integrations/hosts/README.md)。
 
 ## 在 Codex 和 Pi 之间试用
 

@@ -1,0 +1,114 @@
+[CmdletBinding()]
+param(
+    [string] $InstallDir = $env:ROOM_INSTALL_DIR,
+    [string] $Version = $env:ROOM_VERSION,
+    [string] $AssetDir = $env:ROOM_ASSET_DIR,
+    [switch] $UserInstall,
+    [switch] $WithSkills,
+    [switch] $BinaryOnly,
+    [switch] $Replace,
+    [switch] $Help
+)
+$ErrorActionPreference = 'Stop'
+if ($Help -or (-not $UserInstall -and -not $InstallDir)) {
+    Write-Output 'install.ps1 -UserInstall | -InstallDir <absolute path> [-Version vX.Y.Z] [-WithSkills | -BinaryOnly] [-Replace]'
+    Write-Output 'Offline: add -AssetDir <directory> -Version <tag>. Store the binary and its .sha256 under <directory>/<tag>/.'
+    return
+}
+if ($UserInstall -and $PSBoundParameters.ContainsKey('InstallDir')) { throw 'Choose one installation directory.' }
+if ($UserInstall) { $InstallDir = Join-Path $HOME '.local\bin' }
+if (-not [IO.Path]::IsPathRooted($InstallDir)) { throw 'InstallDir must be an absolute path.' }
+if ($WithSkills -and $BinaryOnly) { throw 'Choose WithSkills or BinaryOnly.' }
+if ($env:ROOM_INSTALL_SKILLS -and $env:ROOM_INSTALL_SKILLS -notin @('0','1')) { throw 'ROOM_INSTALL_SKILLS must be 0 or 1.' }
+$installSkills = ($WithSkills -or $env:ROOM_INSTALL_SKILLS -eq '1') -and -not $BinaryOnly
+if ($env:CLAUDECODE -or $env:CLAUDE_CODE_ENTRYPOINT -or $env:CLAUDE_CODE_SESSION_ID) { throw 'Claude Code is excluded.' }
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Use install.sh on macOS and Linux.' }
+$architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+if ($architecture -notin @('x64','arm64')) { throw 'No release target for this architecture.' }
+$asset = "room-win32-$architecture.exe"
+$repo = 'duofengkuanga/Room'
+$tagPattern = '\Av\d+\.\d+\.\d+(?:[+-][A-Za-z0-9.-]+)?\z'
+$selector = 'latest'
+if ($Version) {
+    if (-not $Version.StartsWith('v')) { $Version = "v$Version" }
+    if ($Version -cnotmatch $tagPattern) { throw 'Invalid release tag.' }
+    $selector = "tags/$Version"
+}
+$tempDir = Join-Path ([IO.Path]::GetTempPath()) ('room-install-' + [guid]::NewGuid().ToString('N'))
+$null = [IO.Directory]::CreateDirectory($tempDir)
+$payload = Join-Path $tempDir $asset
+$stage = $null
+try {
+    if ($AssetDir) {
+        if (-not $Version) { throw 'Offline installation requires a version.' }
+        $original = Join-Path (Join-Path $AssetDir $Version) $asset
+        [IO.File]::Copy($original, $payload)
+        $expected = (([IO.File]::ReadAllText("$original.sha256").Trim() -split '\s+')[0]).ToLowerInvariant()
+    } else {
+        $api = "repos/$repo/releases"
+        $authenticated = $false
+        if (Get-Command gh -ErrorAction SilentlyContinue) {
+            & gh auth status --hostname github.com *> $null
+            $authenticated = $LASTEXITCODE -eq 0
+        }
+        if ($authenticated) {
+            $json = & gh api --hostname github.com "$api/$selector"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read GitHub release.' }
+            $release = $json -join "`n" | ConvertFrom-Json
+        } else {
+            $release = Invoke-RestMethod -Uri "https://api.github.com/$api/$selector" -Headers @{ 'User-Agent'='Room Installer' }
+        }
+        $tag = $release.tag_name
+        if ($tag -cnotmatch $tagPattern -or ($Version -and $tag -cne $Version)) { throw 'Invalid or mismatched release tag.' }
+        $Version = $tag
+        $assets = @($release.assets | Where-Object { $_.name -ceq $asset })
+        if ($assets.Count -ne 1 -or $assets[0].digest -cnotmatch '\Asha256:([a-f0-9]{64})\z') {
+            throw 'No unique platform asset with a SHA-256 digest.'
+        }
+        $expected = $assets[0].digest.Substring(7)
+        if ($authenticated) {
+            # gh writes the binary itself; Windows PowerShell redirection can transcode bytes.
+            & gh release download "$tag" --repo "github.com/$repo" --pattern "$asset" --dir "$tempDir"
+            if ($LASTEXITCODE -ne 0) { throw 'Asset download failed.' }
+        } else {
+            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$repo/releases/download/$tag/$asset" -OutFile $payload
+        }
+    }
+    if ($expected -cnotmatch '\A[a-f0-9]{64}\z' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $payload).Hash -ne $expected) {
+        throw 'SHA-256 digest mismatch.'
+    }
+    $null = [IO.Directory]::CreateDirectory($InstallDir)
+    $target = Join-Path $InstallDir 'room.exe'
+    function Get-TargetState {
+        $item = Get-Item -Force -LiteralPath $target -ErrorAction SilentlyContinue
+        if (-not $item) { return 'missing' }
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.PSIsContainer) {
+            throw 'Destination must be a regular file.'
+        }
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash -eq $expected) { return 'same' }
+        return 'different'
+    }
+    $state = Get-TargetState
+    if ($state -eq 'different' -and -not $Replace) { throw 'Existing binary differs; use -Replace.' }
+    if ($state -ne 'same') {
+        $stage = Join-Path $InstallDir ('.room-install-' + [guid]::NewGuid().ToString('N'))
+        [IO.File]::Copy($payload, $stage)
+        try { [IO.File]::Move($stage, $target) }
+        catch [IO.IOException] {
+            $state = Get-TargetState
+            if ($state -eq 'missing') { throw }
+            if ($state -eq 'different') {
+                if (-not $Replace) { throw 'Existing binary differs; use -Replace.' }
+                [IO.File]::Replace($stage, $target, [System.Management.Automation.Language.NullString]::Value)
+            }
+        }
+    }
+    Write-Output "Room $Version available at $target"
+    if ($installSkills) {
+        & $target skill install
+        if ($LASTEXITCODE -ne 0) { throw 'Room is installed; skill installation failed.' }
+    }
+} finally {
+    if ($stage -and [IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+    if ([IO.Directory]::Exists($tempDir)) { [IO.Directory]::Delete($tempDir,$true) }
+}

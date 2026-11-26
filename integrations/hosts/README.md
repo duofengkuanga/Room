@@ -1,0 +1,38 @@
+# 额外宿主
+
+所有接入共用 Room 中的请求 ID、会话地址和回信路由。选择接收端后，先在该宿主内登记，再用 `room who` 查看地址。
+
+## OpenCode 2.2.1+
+
+将下面的导出放进 OpenCode 用户配置目录的 `plugins/room.js`，把文件 URL 换成 Room 安装位置。重新加载 OpenCode，向要登记的会话提交一次提示。
+
+```js
+export { default } from 'file:///absolute/path/to/Room/integrations/hosts/opencode.mjs';
+```
+
+模型在该会话中调用 shell 时会继承精确的 `ROOM_SESSION=opencode:ses_…`。从另一个会话向这个地址发信，插件会向同一个 OpenCode 会话提交 `delivery: 'queue'` 的原生请求。只有与会话 ID 匹配的入队回执才确认已入队。归档、删除、迁移与插件卸载会结束该会话的接收。SDK 夹具覆盖了两个会话同时调用工具、忙时入队、异常回执和归档。[OpenCode V2 服务端插件](https://dev.opencode.ai/v2/docs/build/plugins/server)
+
+## Hermes
+
+按 Hermes 的插件安装方式启用本目录中的 `hermes` 插件。将 Room 可执行文件放在 Hermes 网关的 PATH 上，或为该用户环境设置 `ROOM_BIN` 的绝对路径。Hermes 默认对插件关闭主动投递。若需要主动唤醒，在 Hermes 自己的配置中给 `plugins.entries.room.allow_gateway_injection` 授权。
+
+在要接入的本地 CLI、TUI 或 Desktop 聊天执行 `/room join`。Hermes 提供当前聊天的标识和路由键；后台接收端只向登记的精确路由调用 `ctx.inject_message`。同行消息带着来源，宿主负责检查权限并调度当前会话。`/room leave`、会话删除或重置会注销登记。宿主拒绝或未确认时，Room 保留消息，停止自动重投。插件与 CLI 之间使用本机子进程管道。SDK 夹具验证了两个路由不同的会话、宿主拒绝、退出和进程收尾。[Hermes 消息投递接口](https://github.com/NousResearch/hermes-agent/blob/93dd2a4efb0709ceac09969b85d306e768b53815/website/docs/user-guide/features/plugins.md#injecting-messages)
+
+## Antigravity CLI
+
+先在自己的环境中安装并登录 `agy`。下面的操作在当前 Room 数据目录中管理一个明确启用的接收端。`ROOM_AGY_BIN` 可指定 `agy` 可执行文件的绝对路径。
+
+```sh
+room agy start --cwd /path/to/workspace
+room agy status
+room dm agy:receiver '解释这次改动。'
+room agy stop
+```
+
+`serve` 用于前台运行。`start`、`serve` 支持 `--model` 和以秒为单位的 `--timeout`。接收端按顺序处理已接纳任务，使用公开的 `-p`、`--output-format json`、`--conversation` 接口。同一工作区和消息频道沿用返回的 conversation ID。终态回答由 Room 回复到原请求，过长结果会在接收机私有的 `ROOM_HOME/agy-results` 保留全文。工作进程意外退出后，已接纳但在途的操作会产生结果未知的回信。启动接收端不会自动执行之前离线时未接纳的消息。
+
+交互窗口可以在自己的工具环境中通过 `ANTIGRAVITY_CONVERSATION_ID` 取得 Room 身份，主动发信、查看和回复。按官方 Hooks 配置启用 [Room 钩子](agy-hooks.json)，就能让当前窗口在模型调用前领取待处理消息，正常结束前发现积压时继续一轮。固定提醒给出 Room 消息 ID，模型通过 `room read` 获取带来源的同行正文。完全空闲的窗口需要下一次宿主事件；`agy:receiver` 在无界面模式中可直接唤醒。不同版本在真实账号下的行为仍需验证。[Antigravity 官方 Hooks](https://antigravity.google/docs/hooks/) · [CLI 无界面模式](https://antigravity.google/docs/cli/headless/)
+
+## cmux
+
+在需要标记的 cmux 表面中，从已接入的真实 agent 执行 `room cmux join`。`room cmux list` 展示已绑定的表面，`room dm surface:<UUID> '…'` 通过该表面登记的稳定 Room 会话地址投递。cmux 的 `identify` 命令能同时证实表面 UUID 和短引用时，也可使用 `surface:7` 这样的地址。每次数值寻址都会重新核对当前 UUID。`room cmux leave` 清除当前会话自己的绑定。切换到其他 agent 后需要重新登记。[cmux 的地址和查询](https://github.com/manaflow-ai/cmux/blob/1d49249b46f4fb1c8292cc7147750f1e2f5d0c25/skills/cmux/references/handles-and-identify.md)

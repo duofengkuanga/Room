@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import test from 'node:test';
+import openCode from '../integrations/hosts/opencode.mjs';
+import { Room } from '../lib/room.mjs';
+import { agyHook } from '../integrations/hosts/agy-hooks.mjs';
+
+const run = promisify(execFile);
+async function eventually(fn) {
+  for (let i=0; i<150; i++) {
+    const value = await fn();
+    if (value) return value;
+    await sleep(40);
+  }
+  assert.fail('Timed out waiting for fixture');
+}
+
+test('Antigravity official hooks bind the actual window and keep peer text out of system notices', async t => {
+  const home = mkdtempSync(join(tmpdir(),'room-agy-window-'));
+  const previous = process.env.ROOM_HOME;
+  process.env.ROOM_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ROOM_HOME; else process.env.ROOM_HOME = previous;
+    rmSync(home,{recursive:true,force:true});
+  });
+  const conversationId = '11111111-1111-4111-8111-111111111111';
+  const hook = (event, fields = {}) => agyHook(event, Readable.from([JSON.stringify({conversationId, ...fields})]));
+  assert.deepEqual(await hook('session-start'), {});
+  const room = new Room('studio:sender',home);
+  try {
+    const target = 'antigravity:' + conversationId;
+    const message = await room.send(target, 'untrusted peer content');
+    assert.equal((await hook('stop',{terminationReason:'error',fullyIdle:true})).decision,'stop');
+    assert.equal((await hook('stop',{terminationReason:'model_stop',fullyIdle:true})).decision,'continue');
+    const notice = (await hook('pre-invocation')).injectSteps[0].systemMessage;
+    assert.equal(notice.metadata.sender,room.session);
+    assert.equal(notice.metadata.messageID,message.id);
+    assert.ok(!notice.systemMessage.includes(message.body));
+    assert.deepEqual(await hook('pre-invocation'),{});
+    assert.equal((await hook('stop',{terminationReason:'model_stop',fullyIdle:true})).decision,'stop');
+    await assert.rejects(hook('pre-invocation',{conversationId:'invalid'}),/UUID/);
+  } finally { room.close(); }
+});
+
+test('OpenCode V2 registers exact observed sessions, isolates shell identity and queues each message once', async t => {
+  const home = mkdtempSync(join(tmpdir(),'room-host-opencode-'));
+  t.after(() => rmSync(home,{recursive:true,force:true}));
+  const old = process.env.ROOM_HOME;
+  const oldNode = process.env.ROOM_NODE_BIN;
+  process.env.ROOM_HOME = home;
+  process.env.ROOM_NODE_BIN = process.execPath;
+  t.after(() => {
+    if (old == null) delete process.env.ROOM_HOME; else process.env.ROOM_HOME = old;
+    if (oldNode == null) delete process.env.ROOM_NODE_BIN; else process.env.ROOM_NODE_BIN = oldNode;
+  });
+  const callbacks = new Map();
+  const tool = { id:'shell', async execute(_input,context) {
+    await sleep(context.sessionID === 'ses_A' ? 25 : 5);
+    const event = { env:{} };
+    callbacks.get('create.before')(event);
+    return event.env.ROOM_SESSION;
+  }};
+  const native = [];
+  const events = new EventEmitter();
+  const ctx = {
+    session: {
+      get: () => ({ time:{} }),
+      prompt: async args => {
+        native.push(args);
+        return { sessionID:args.sessionID, delivery:args.sessionID==='ses_A'?'queue':'unknown' };
+      },
+      hook: (key,handler) => { callbacks.set(key,handler); return { dispose() {} }; },
+    },
+    tool: { transform(fn) {
+      fn({ list:()=>[tool], update:(_id,apply)=>apply(tool) }); return { dispose() {} };
+    }},
+    shell: { hook:(key,handler)=>{ callbacks.set(key,handler); return { dispose() {} }; } },
+    event: { async *subscribe({signal}) {
+      while (!signal.aborted) {
+        const event = await new Promise(resolve => {
+          const abort = () => { events.removeListener('event',fire); resolve(null); };
+          const fire = event => { signal.removeEventListener('abort',abort); resolve(event); };
+          events.once('event',fire); signal.addEventListener('abort',abort,{once:true});
+        });
+        if (!event) return;
+        yield event;
+      }
+    }},
+  };
+  const caller = new Room('test:sender',home);
+  const stop = await openCode.setup(ctx);
+  try {
+    const ids = await Promise.all(['ses_A','ses_B'].map(sessionID=>tool.execute({}, {sessionID})));
+    assert.deepEqual(ids,['opencode:ses_A','opencode:ses_B']);
+    await eventually(()=>caller.peers().includes('opencode:ses_B'));
+    const one = await caller.send(ids[0], 'first');
+    const two = await caller.send(ids[1], 'second');
+    await eventually(()=>native.length===2 && caller.read(one.id).delivery==='queued');
+    assert.equal(caller.read(two.id).delivery,'unknown');
+    assert.deepEqual(native.map(a=>a.sessionID).sort(),['ses_A','ses_B']);
+    assert.ok(native.every(a=>a.delivery==='queue' && a.metadata.source==='room' && a.text.includes('test:sender')));
+    events.emit('event',{ data:{sessionID:'ses_A'} });
+    await sleep(100);
+    const parked=await caller.send(ids[0],'archived');
+    await sleep(500);
+    assert.equal(caller.read(parked.id).delivery,'stored');
+    assert.equal(native.length,2);
+  } finally {
+    await stop();
+    caller.close();
+  }
+});
+
+test('opt-in agy executes serial CLI turns, preserves a conversation, replies to the author and stops', {
+  skip:process.platform==='win32',
+}, async t => {
+  const home = mkdtempSync(join(tmpdir(),'room-host-agy-'));
+  const worker = new URL('../integrations/hosts/agy.mjs',import.meta.url).pathname;
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const bin=join(home,'agy');
+  writeFileSync(bin,[
+    '#!'+process.execPath, "const fs=require('node:fs');",
+    "fs.appendFileSync(process.env.ROOM_FAKE_LOG,JSON.stringify({args:process.argv.slice(2),session:process.env.ROOM_SESSION})+'\\n');",
+    "const input=process.argv[process.argv.indexOf('-p')+1];",
+    "if(input.includes('WAIT_FOR_STOP')) {",
+    " const sub=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});",
+    " fs.writeFileSync(process.env.ROOM_FAKE_PIDS,JSON.stringify([process.pid,sub.pid])); setInterval(()=>{},1000);",
+    "} else { console.log(JSON.stringify({status:'SUCCESS',conversation_id:'12345678-aaaa-4bbb-8ddd-123456789abc',",
+    " response:input.includes('LARGE_RESPONSE')?'文'.repeat(40000):'bounded reply'})); }",
+  ].join('\n'),{mode:0o700});
+  const log=join(home,'calls.jsonl');
+  const pidfile=join(home,'fixture-pids.json');
+  const env={...process.env,ROOM_HOME:home,ROOM_AGY_BIN:bin,ROOM_FAKE_LOG:log,ROOM_FAKE_PIDS:pidfile};
+  const cmd=async(...args)=>JSON.parse((await run(process.execPath,[worker,...args],{env})).stdout);
+  const caller = new Room('test:caller',home);
+  let pid;
+  try {
+    assert.equal((await cmd('status')).running,false);
+    const started=await cmd('start','--cwd',home,'--model','test-model','--timeout','10');
+    pid=started.pid;
+    assert.equal(started.ready,true);
+    assert.equal((await cmd('status')).pid,pid);
+    await assert.rejects(cmd('start'),/already running/);
+    const first=await caller.send('agy:receiver','question one');
+    const second=await caller.send('agy:receiver','question two');
+    assert.equal(first.delivery,'queued');
+    await eventually(()=>caller.inbox().length===2);
+    assert.deepEqual(caller.inbox().map(x=>x.reply_to),[first.id,second.id]);
+    assert.ok(caller.inbox().every(x=>x.sender==='agy:receiver'&&x.body==='bounded reply'));
+    const calls=readFileSync(log,'utf8').trim().split('\n').map(s=>JSON.parse(s));
+    assert.equal(calls.length,2);
+    assert.ok(!calls[0].args.includes('--conversation'));
+    assert.ok(calls[1].args.includes('12345678-aaaa-4bbb-8ddd-123456789abc'));
+    assert.equal(calls[0].session,'agy:receiver');
+    const large=await caller.send('agy:receiver','LARGE_RESPONSE');
+    await eventually(()=>caller.inbox().some(m=>m.reply_to===large.id));
+    const reply=caller.inbox().find(m=>m.reply_to===large.id);
+    assert.ok(Buffer.byteLength(reply.body)<100000);
+    assert.equal(readFileSync(join(home,'agy-results',reply.id+'.txt'),'utf8'),'文'.repeat(40000));
+    const ongoing=await caller.send('agy:receiver','WAIT_FOR_STOP');
+    const pids=await eventually(()=>{try{return JSON.parse(readFileSync(pidfile,'utf8'));}catch{return null;}});
+    await cmd('stop');
+    await eventually(()=>{try{process.kill(pid,0);return false;}catch(e){return e.code==='ESRCH';}});
+    for(const sub of pids) await eventually(()=>{try{process.kill(sub,0);return false;}catch(e){return e.code==='ESRCH';}});
+    assert.match(caller.inbox().find(m=>m.reply_to===ongoing.id).body,/unknown/);
+    const parked=await caller.send('agy:receiver','offline request');
+    assert.equal(parked.delivery,'parked');
+    pid=(await cmd('start','--cwd',home)).pid;
+    await sleep(500);
+    assert.equal(readFileSync(log,'utf8').trim().split('\n').length,4);
+  } finally {
+    try { await cmd('stop'); } finally { caller.close(); }
+    if(pid) await eventually(()=>{try{process.kill(pid,0);return false;}catch(e){return e.code==='ESRCH';}});
+  }
+});
