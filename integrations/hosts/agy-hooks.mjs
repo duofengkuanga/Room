@@ -22,8 +22,7 @@ export async function agyHook(event, input = process.stdin) {
   try {
     if (event === 'session-start') return {};
     if (event === 'stop') {
-      if (payload.terminationReason === 'model_stop' && payload.fullyIdle === true &&
-          room.inbox().some(message => message.delivery === 'stored')) {
+      if (payload.terminationReason === 'model_stop' && payload.fullyIdle === true && room.hasPending()) {
         return { decision:'continue', reason:'Room has a pending peer message. Check the Room inbox.' };
       }
       return { decision:'stop' };

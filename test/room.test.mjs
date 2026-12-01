@@ -114,7 +114,7 @@ test('Codex native queue reports acceptance or uncertainty and never replays eit
   const log = join(home, 'calls.jsonl');
   writeFileSync(fake, [
     '#!' + process.execPath, "const fs = require('node:fs');", 'const args = process.argv.slice(2);',
-    "if (args.includes('--help')) { console.log('--thread --message', process.env.OLD_QUEUE ? '' : '--resume'); process.exit(0); }",
+    "if (args.includes('--help')) { console.log(process.env.QUEUE_HELP || '--thread --message --resume'); process.exit(0); }",
     "fs.appendFileSync(process.env.CALLS, JSON.stringify(args) + '\\n');",
     "console.error('resume warning');", 'process.exit(Number(process.env.QUEUE_EXIT));',
   ].join('\n'), { mode: 0o700 });
@@ -127,7 +127,10 @@ test('Codex native queue reports acceptance or uncertainty and never replays eit
     }
   }
   await command(home, 'sender:a', ['send', 'codex:' + thread, 'older queue'],
-    { ROOM_CODEX_BIN: fake, CALLS: log, QUEUE_EXIT: '0', OLD_QUEUE: '1' });
+    { ROOM_CODEX_BIN: fake, CALLS: log, QUEUE_EXIT: '0', QUEUE_HELP: '--thread --message --resume-mode' });
+  const unsupported = await command(home, 'sender:a', ['send', 'codex:' + thread, 'incompatible queue'],
+    { ROOM_CODEX_BIN: fake, CALLS: log, QUEUE_EXIT: '0', QUEUE_HELP: '--thread-id --message-file' }, 2);
+  assert.equal(unsupported.delivery, 'unavailable');
   const calls = readFileSync(log, 'utf8').trim().split('\n').map(s => JSON.parse(s));
   assert.equal(calls.length, 3);
   assert.ok(!calls[2].includes('--resume'));

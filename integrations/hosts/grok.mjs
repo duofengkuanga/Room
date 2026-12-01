@@ -162,7 +162,8 @@ class Leader {
 }
 
 async function inspect(options, visit) {
-  const all = [];
+  const leaders = [];
+  const sessions = new Map();
   try {
     const candidates = findGrokLeaders(options.env || process.env);
     for (const candidate of candidates) {
@@ -170,22 +171,22 @@ async function inspect(options, visit) {
         ? await (await import('./grok-win.mjs')).connectWindowsGrok(candidate)
         : connect(candidate.path);
       const leader = new Leader(socket,options.timeoutMs ?? 4000);
-      all.push({leader,sessions:[]});
+      leaders.push(leader);
       await leader.register();
-      all.at(-1).sessions = await leader.sessions();
+      for (const session of await leader.sessions()) {
+        // Repeated IDs are ambiguous, even when both entries came from the same leader.
+        sessions.set(session.id, sessions.has(session.id) ? null : {session, leader});
+      }
     }
-    return await visit(all);
-  } finally { for (const {leader} of all) leader.close(); }
+    return await visit(sessions);
+  } finally { for (const leader of leaders) leader.close(); }
 }
 
 export async function listGrokSessions(options = {}) {
   try {
-    return await inspect(options, all => {
-      const rows = all.flatMap(item => item.sessions);
-      const counts = new Map();
-      for (const s of rows) counts.set(s.id,(counts.get(s.id) || 0) + 1);
-      return {sessions:rows.filter(s => counts.get(s.id) === 1)};
-    });
+    return await inspect(options, entries => ({
+      sessions: [...entries.values()].filter(Boolean).map(entry => entry.session),
+    }));
   } catch { return {sessions:[],reason:'Grok leader session discovery unavailable.'}; }
 }
 
@@ -194,11 +195,11 @@ export async function deliverGrok(message, options = {}) {
   if (!UUID.test(id)) return {delivery:'unavailable',detail:'Grok requires a full session UUID.'};
   if (message.sender === message.recipient) return {delivery:'skipped',detail:'Skipped self-wake.'};
   try {
-    return await inspect(options, async all => {
-      const matches = all.filter(item => item.sessions.some(s => s.id === id));
-      if (matches.length !== 1) return {delivery:'unavailable',detail:'No unique local resident Grok session.'};
+    return await inspect(options, async entries => {
+      const target = entries.get(id);
+      if (!target) return {delivery:'unavailable',detail:'No unique local resident Grok session.'};
       try {
-        const delivery = await matches[0].leader.prompt(id,envelope(message));
+        const delivery = await target.leader.prompt(id,envelope(message));
         return {delivery,detail:'Grok confirmed admission for the exact Room prompt.'};
       } catch (error) {
         return {delivery:error.rejected ? 'unavailable' : 'unknown',

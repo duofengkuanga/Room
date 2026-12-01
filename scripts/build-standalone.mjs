@@ -39,7 +39,7 @@ if (windowsTarget) {
 const payload = JSON.stringify(files),
   id = createHash('sha256').update(payload).digest('hex');
 const bootstrap = `
-import {mkdirSync, mkdtempSync, existsSync, readFileSync, writeFileSync, rmSync, renameSync, lstatSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, existsSync, readFileSync, writeFileSync, rmSync, renameSync, lstatSync, realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -64,9 +64,11 @@ for(const [name,expected] of Object.entries(files)){
 }
 process.env.ROOM_STANDALONE='1';
 const helpers=['bin/room.mjs','integrations/lan/runner.mjs','integrations/hosts/agy.mjs'];
-const helper=helpers.map(p=>join(dest,p)).find(p=>p===process.argv[2]);
-if(helper)process.argv.splice(1,2,helper);
-await import(pathToFileURL(helper||join(dest,'bin','room.mjs')).href);
+const runtime=realpathSync(dest);
+const helper=helpers.find(p=>process.argv[2]===join(dest,p)||process.argv[2]===join(runtime,p));
+const entry=join(runtime,helper||'bin/room.mjs');
+if(helper)process.argv.splice(1,2,entry);
+await import(pathToFileURL(entry).href);
 `;
   const entry = join(dir, 'bootstrap.mjs');
   writeFileSync(entry, bootstrap);

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import test from 'node:test';
@@ -53,12 +54,9 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
   const home = mkdtempSync(join(tmpdir(),'room-host-opencode-'));
   t.after(() => rmSync(home,{recursive:true,force:true}));
   const old = process.env.ROOM_HOME;
-  const oldNode = process.env.ROOM_NODE_BIN;
   process.env.ROOM_HOME = home;
-  process.env.ROOM_NODE_BIN = process.execPath;
   t.after(() => {
     if (old == null) delete process.env.ROOM_HOME; else process.env.ROOM_HOME = old;
-    if (oldNode == null) delete process.env.ROOM_NODE_BIN; else process.env.ROOM_NODE_BIN = oldNode;
   });
   const callbacks = new Map();
   const tool = { id:'shell', async execute(_input,context) {
@@ -68,6 +66,8 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
     return event.env.ROOM_SESSION;
   }};
   const native = [];
+  const archived = new Set();
+  let archiveChecked = false;
   const events = new EventEmitter();
   const commands = new Map();
   const ctx = {
@@ -76,7 +76,12 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
       return { dispose:()=>commands.clear() };
     }},
     session: {
-      get: () => ({ time:{} }),
+      get: ({sessionID}) => {
+        if (sessionID === 'ses_unavailable') throw new Error('session lookup failed');
+        if (!archived.has(sessionID)) return { time:{} };
+        archiveChecked = true;
+        return { time:{archived:1} };
+      },
       prompt: async args => {
         native.push(args);
         return { sessionID:args.sessionID, delivery:args.sessionID==='ses_A'?'queue':'unknown' };
@@ -102,6 +107,7 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
   const caller = new Room('test:sender',home);
   const stop = await openCode.setup(ctx);
   try {
+    await assert.rejects(callbacks.get('prompt')({sessionID:'ses_unavailable'}), /session lookup failed/);
     const command = commands.get('room');
     assert.ok(command);
     await command.execute({sessionID:'ses_A',prompt:{text:''},delivery:'queue'});
@@ -121,6 +127,10 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
     assert.equal(caller.read(two.id).delivery,'unknown');
     assert.deepEqual(native.map(a=>a.sessionID).sort(),['ses_A','ses_B']);
     assert.ok(native.every(a=>a.delivery==='queue' && a.metadata.source==='room' && a.text.includes('test:sender')));
+    archived.add('ses_A');
+    const pending = await caller.send(ids[0], 'archived before the event');
+    await eventually(()=>archiveChecked);
+    assert.equal(caller.read(pending.id).delivery,'stored');
     events.emit('event',{ data:{sessionID:'ses_A'} });
     await sleep(100);
     const parked=await caller.send(ids[0],'archived');
@@ -138,7 +148,7 @@ test('opt-in agy executes serial CLI turns, preserves a conversation, replies to
   skip:process.platform==='win32',
 }, async t => {
   const home = mkdtempSync(join(tmpdir(),'room-host-agy-'));
-  const worker = new URL('../integrations/hosts/agy.mjs',import.meta.url).pathname;
+  const worker = fileURLToPath(new URL('../integrations/hosts/agy.mjs',import.meta.url));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const bin=join(home,'agy');
   writeFileSync(bin,[
@@ -155,10 +165,28 @@ test('opt-in agy executes serial CLI turns, preserves a conversation, replies to
   const pidfile=join(home,'fixture-pids.json');
   const env={...process.env,ROOM_HOME:home,ROOM_AGY_BIN:bin,ROOM_FAKE_LOG:log,ROOM_FAKE_PIDS:pidfile};
   const cmd=async(...args)=>JSON.parse((await run(process.execPath,[worker,...args],{env})).stdout);
-  const caller = new Room('test:caller',home);
+  let caller = new Room('test:caller',home);
   let pid;
   try {
     assert.equal((await cmd('status')).running,false);
+    let db = caller.catalog.db;
+    db.prepare('INSERT INTO agy_worker(slot,generation,pid,cwd,status) VALUES(1,?,?,?,?)')
+      .run('old-generation', process.pid, home, 'working');
+    assert.equal((await cmd('status')).pid, process.pid);
+    caller.close();
+    caller = null;
+    try {
+      assert.equal((await cmd('status')).running, false);
+    } finally {
+      caller = new Room('test:caller',home);
+      db = caller.catalog.db;
+    }
+    const beforeProcess = new Date('2000-01-01T00:00:00Z');
+    utimesSync(join(home, 'room.sqlite'), beforeProcess, beforeProcess);
+    assert.equal((await cmd('status')).running, false);
+    db.prepare('UPDATE agy_worker SET generation=?').run('reused-pid:0');
+    assert.equal((await cmd('stop')).running, false);
+    assert.equal(db.prepare('SELECT stopping FROM agy_worker').get().stopping, 0);
     const started=await cmd('start','--cwd',home,'--model','test-model','--timeout','10');
     pid=started.pid;
     assert.equal(started.ready,true);
@@ -179,6 +207,7 @@ test('opt-in agy executes serial CLI turns, preserves a conversation, replies to
     await eventually(()=>caller.inbox().some(m=>m.reply_to===large.id));
     const reply=caller.inbox().find(m=>m.reply_to===large.id);
     assert.ok(Buffer.byteLength(reply.body)<100000);
+    assert.ok(reply.body.split('\n')[0] === '文'.repeat(Math.floor(80000 / 3)), 'preserve complete preview characters');
     assert.equal(readFileSync(join(home,'agy-results',reply.id+'.txt'),'utf8'),'文'.repeat(40000));
     const ongoing=await caller.send('agy:receiver','WAIT_FOR_STOP');
     const pids=await eventually(()=>{try{return JSON.parse(readFileSync(pidfile,'utf8'));}catch{return null;}});
@@ -192,7 +221,7 @@ test('opt-in agy executes serial CLI turns, preserves a conversation, replies to
     await sleep(500);
     assert.equal(readFileSync(log,'utf8').trim().split('\n').length,4);
   } finally {
-    try { await cmd('stop'); } finally { caller.close(); }
+    try { await cmd('stop'); } finally { caller?.close(); }
     if(pid) await eventually(()=>{try{process.kill(pid,0);return false;}catch(e){return e.code==='ESRCH';}});
   }
 });

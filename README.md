@@ -41,7 +41,9 @@ Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可�
 
 源码检出后运行 `npm test`。本地已有 Bun 时，运行 `npm run build:standalone -- dist/room` 可以构建当前平台的单文件程序。安装器支持校验指定版本制品，请运行 `sh install.sh --help` 或查看 PowerShell 安装脚本的参数。正式发布由维护者单独触发。[发布与签名](docs/release.md)
 
-`room doctor` 检查数据库和宿主资源。`room skill install` 安装 Room 自己维护的操作说明及 Pi、OpenCode 加载入口，`room doctor --fix` 安装后复查。`room upgrade --check` 查询更新。其他宿主的接入和验证范围见[宿主接入说明](integrations/hosts/README.md)。
+`room doctor` 检查数据库和宿主资源。`room skill install` 安装 Room 自己维护的操作说明及 Pi、OpenCode 加载入口，`room doctor --fix` 安装后复查。其他宿主的接入和验证范围见[宿主接入说明](integrations/hosts/README.md)。
+
+`room upgrade --check` 查询更新，`room upgrade` 应用可用更新。脚本可以显式使用 `--check --json` 或 `--apply --json`。已有的 `room upgrade --json` 脚本继续只查询更新。
 
 ## 在 Codex 和 Pi 之间试用
 
@@ -67,7 +69,7 @@ export ROOM_SESSION='my-agent:reviewer-1'
 
 `take` 原子领取下一条待处理的消息，收件端按返回的 `id` 调用 `reply`。`read <id>` 可查看本会话参与的消息全文。内置唤醒提示只预览长正文。JavaScript 适配器也可以直接使用 [Room 接口](lib/room.mjs)，流程可参照 [Pi 扩展](integrations/pi.js)。
 
-外部适配器须如实提供会话所属的宿主。转接时用 `ROOM_VIA` 声明经过的宿主名，以逗号分隔。Room 会检查地址、声明的转接链和已知的 Claude Code 运行环境标记，在 Unix 上还检查祖先进程。此原型的信任边界是同一系统账号下的本地工具。模型的厂商由各宿主自行选择。
+外部适配器须如实提供会话所属的宿主。转接时用 `ROOM_VIA` 声明经过的宿主名，以逗号分隔。Room 会检查地址、声明的转接链和已知的 Claude Code 运行环境标记，在 Unix 上还检查祖先进程。本机接入信任同一系统账号下的本地工具。模型的厂商由各宿主自行选择。
 
 ## 消息与投递结果
 
@@ -76,11 +78,18 @@ export ROOM_SESSION='my-agent:reviewer-1'
 | `delivery` | Room 能确认的事实 |
 | --- | --- |
 | `stored` | 消息已保存，接收方可领取。 |
-| `queued` | Codex 的入队命令成功。是否开始处理，可由目标聊天中的实际回合验证。 |
+| `parked` | 消息已为未登记的本机地址或离线的接收端保留，可在收件箱中查看。 |
+| `deferred` | Codex 接收方正忙，回到空闲时会处理积压的通知。 |
+| `skipped` | 消息已保存，静默发送或发给自己时跳过唤醒。已读的积压通知也会标记为此状态。 |
+| `queued` | 接收端已确认入队。是否开始处理，可由目标聊天中的实际回合验证。 |
 | `submitted` | 接收方适配器已经把消息交给宿主接口。 |
-| `unavailable` | Room 未能启动兼容的 Codex 投递入口，原文在收件箱中。 |
+| `unavailable` | 投递入口不可用或接收端明确拒绝。Room 保留本机记录。 |
 | `unknown` | 消息已领取或投递已开始，最终结果尚未确认。Room 保留原文并停止自动补发。 |
 
+`room who` 中的 `capabilities.wake` 根据会话最近报告或观察到的状态推断。要确认某次投递是否已入队，请查看该消息的 `delivery`。要确认任务结果，请查看关联回信。
+
 `send` 和 `reply` 的标准输出会返回已保存的消息及其 ID。投递入口不可用时退出码为 2，结果未知时为 3。显式回信是一条带 `reply_to` 的新消息。它引用原请求、返回原发送者，多个并行请求也能各自对应。
+
+频道消息有多个收件人时，JSON 回执和 `stats` 都按 `unknown`、`failed`、`parked`、`deferred`、`accepted`、`skipped`、`none` 的优先顺序汇总唤醒结果。各收件人的投递明细保留在回执中。
 
 运行 `npm test` 可在临时目录中验证收发、并发领取、重试、宿主边界和队列异常。

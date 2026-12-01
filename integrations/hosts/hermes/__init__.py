@@ -94,6 +94,7 @@ class Receiver:
         with self.lock:
             if self.child is None or self.child.poll() is not None:
                 self.routes.clear()
+                self.pending.clear()
                 self.child = subprocess.Popen(
                     [room_binary(), "_hermes-mailbox"], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
@@ -106,13 +107,15 @@ class Receiver:
             ready = self.pending.setdefault(session_id, threading.Event())
             self.post({"op": "observe", "id": session_id})
         if not ready.wait(timeout=8):
-            self.forget(session_id)
+            self.forget(session_id, expected=ready)
             return "Room could not confirm enrollment. Check ROOM_BIN and the local Room installation."
         return "Room address: hermes:" + session_id
 
-    def forget(self, session_id="", old_session_id="", deleted_ids=None, **_):
+    def forget(self, session_id="", old_session_id="", deleted_ids=None, *, expected=None, **_):
         ids = {session_id, old_session_id, *(deleted_ids or [])}
         with self.lock:
+            if expected is not None and self.pending.get(session_id) is not expected:
+                return
             for sid in ids:
                 if self.routes.pop(sid, None) is not None:
                     self.pending.pop(sid, None)

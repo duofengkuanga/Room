@@ -2,7 +2,9 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { basename, isAbsolute } from 'node:path';
 import { Room } from '../../lib/room.mjs';
+import { wakeState } from '../../lib/channels.mjs';
 import { assertAllowedHost, assertAllowedRuntime } from '../../lib/identity.mjs';
+import { version } from '../../lib/maintenance.mjs';
 import { cmdLan, lanWhoJson } from './lan-cli.mjs';
 import { connectPeer, remoteWho } from './lan-client.mjs';
 import { findPeer, loadOrCreateIdentity, peerActive } from './lan-store.mjs';
@@ -20,15 +22,15 @@ export async function lanCommand(argv) {
     process.env.ROOM_HOME = argv[1];
     argv = argv.slice(2);
   }
-  if (argv.length === 1 && argv[0] === LAN_DAEMON_COMMAND) return runLanDaemon('1', 'en');
+  const lang = (process.env.ROOM_LANG || process.env.LANG || '').startsWith('zh') ? 'zh' : 'en';
+  if (argv.length === 1 && argv[0] === LAN_DAEMON_COMMAND) return runLanDaemon(version, lang);
   const options = Object.fromEntries(['port', 'bind', 'name', 'label', 'addr', 'for'].map(k => [k, {type: 'string'}]));
   for (const k of ['no-discover', 'discover', 'code', 'forever', 'once', 'json', 'help']) options[k] = {type: 'boolean'};
   const {values, positionals} = parseArgs({ args: argv, options, allowPositionals: true });
-  const lang = (process.env.ROOM_LANG || process.env.LANG || '').startsWith('zh') ? 'zh' : 'en';
   if (values.help) { console.log(lanMessages(lang).help); return; }
   const standalone = Boolean(process.versions.bun && process.env.ROOM_STANDALONE === '1' &&
     !/^bun(?:\.exe)?$/i.test(basename(process.execPath)));
-  await cmdLan({ lang, version: '1', positional: positionals, flags: new Map(Object.entries(values)), standalone,
+  await cmdLan({ lang, positional: positionals, flags: new Map(Object.entries(values)), standalone,
     selfCommand: standalone ? [process.execPath, 'lan'] : [process.execPath, runner],
     fail(message) { throw new Error(message); } });
 }
@@ -41,19 +43,24 @@ function split(target) {
 
 const receiptPrefix = 'Remote commit confirmed: ';
 
+function committedReceipt(value) {
+  return value && (value.stored === undefined || value.stored === true) &&
+    ['stored','submitted','queued','skipped','deferred','parked','unavailable','unknown'].includes(value.delivery) &&
+    typeof value.channel === 'string' && /^dm-[\da-f]{40}$/.test(value.channel) &&
+    Number.isSafeInteger(value.seq) && value.seq >= 1;
+}
+
 function remoteResult(result) {
   let receipt = null;
   if (result.detail?.startsWith(receiptPrefix)) {
     try {
       const saved = JSON.parse(result.detail.slice(receiptPrefix.length));
-      if (typeof saved.channel === 'string' && /^dm-[\da-f]{40}$/.test(saved.channel) &&
-          Number.isSafeInteger(saved.seq) && saved.seq >= 1 && typeof saved.delivery === 'string') receipt = saved;
+      if (committedReceipt(saved)) receipt = saved;
     } catch { /* An incomplete local receipt cannot establish a remote commit. */ }
   }
   const stored = receipt ? true : result.delivery === 'unavailable' && !result.detail?.startsWith(receiptPrefix) ? false : null;
   const delivery = receipt?.delivery ?? result.delivery;
-  const wake = stored === null ? 'unknown' : ({stored: 'parked', queued: 'accepted', submitted: 'accepted', unavailable: 'failed',
-    skipped: 'skipped', deferred: 'deferred', parked: 'parked', unknown: 'unknown'}[delivery] ?? 'unknown');
+  const wake = stored === null ? 'unknown' : wakeState(delivery);
   return { ...result, local_channel:result.channel, local_seq:result.seq, channel:receipt?.channel ?? null,
     seq:receipt?.seq ?? null, remote: true, remote_stored: stored, stored, wake };
 }
@@ -87,12 +94,12 @@ export async function remoteDm(room, target, body, { id, noWake = false, batchIt
   else {
     assertAllowedHost(requested);
     if (prior && (!peer || !peerActive(peer))) return conflict(prior);
-    let entries;
-    try { ({ entries } = await lookupRoster(peer,loadOrCreateIdentity(env),env)); }
+    let roster;
+    try { roster = await lookupRoster(peer,loadOrCreateIdentity(env),env); }
     catch (error) { if (prior) return conflict(prior); throw error; }
     const key = requested.toLowerCase();
-    const hits = entries.filter(entry => [entry.label,entry.short].some(alias => alias?.toLowerCase() === key));
-    if (hits.length !== 1) {
+    const hits = roster.entries.filter(entry => [entry.label,entry.short].some(alias => alias?.toLowerCase() === key));
+    if (roster.truncated || hits.length !== 1) {
       if (prior) return conflict(prior);
       throw new Error('No unique remote alias. Use a complete host:session address.');
     }
@@ -137,11 +144,10 @@ export async function deliverRemote(message, { noWake = false, home } = {}) {
     conn.channel.send({ op: noWake ? 'dm-quiet' : 'dm', id: message.id, from: message.sender,
       to, body: message.body, reply_to: message.reply_to });
     const result = await conn.channel.receive(45000);
-    if (result?.ok === false) return { delivery: 'unavailable', detail: 'Remote request refused.' };
-    if (result?.ok !== true || result.id !== message.id || result.stored === null ||
-        !['stored','submitted','queued','skipped','deferred','parked','unavailable','unknown'].includes(result.delivery) ||
-        typeof result.channel !== 'string' || !/^dm-[\da-f]{40}$/.test(result.channel) ||
-        !Number.isSafeInteger(result.seq) || result.seq < 1 ||
+    if (result?.ok === false && (result.stored === undefined || result.stored === false)) {
+      return { delivery: 'unavailable', detail: 'Remote request refused.' };
+    }
+    if (result?.ok !== true || result.id !== message.id || !committedReceipt(result) ||
         (noWake && result.delivery !== 'skipped')) {
       return { delivery: 'unknown', detail: 'Remote commit unknown; do not resend.' };
     }

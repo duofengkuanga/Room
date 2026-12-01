@@ -1,20 +1,20 @@
-import { fork, spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { accessSync, constants, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
-import { DatabaseSync } from '../../lib/sqlite.mjs';
+import { transaction } from '../../lib/sqlite.mjs';
+import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Room } from '../../lib/room.mjs';
 import { envelope } from '../../lib/delivery.mjs';
 import { assertAllowedExecutable, assertAllowedRuntime } from '../../lib/identity.mjs';
+import { processOwnsLease, processIdentity } from '../../lib/process-owner.mjs';
 
 const self = fileURLToPath(import.meta.url);
 const address = 'agy:receiver';
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
-const home = () => process.env.ROOM_HOME || join(homedir(), '.room');
 
 function executable() {
   const name = process.platform === 'win32' ? 'agy.exe' : 'agy';
@@ -30,12 +30,10 @@ function executable() {
   throw new Error('A local agy executable is required to start the receiver.');
 }
 
-function database(directory = home()) {
-  // Provision and check ownership through the same entry that protects the Room message log.
-  new Room(null, directory).close();
-  const db = new DatabaseSync(join(directory, 'room.sqlite'));
-  db.exec(`
-    PRAGMA busy_timeout = 5000;
+function database(directory) {
+  const db = new Room(null, directory).catalog.db;
+  try {
+    db.exec(`
     CREATE TABLE IF NOT EXISTS agy_worker (
       slot INTEGER PRIMARY KEY CHECK(slot=1), generation TEXT NOT NULL, pid INTEGER NOT NULL,
       cwd TEXT NOT NULL, status TEXT NOT NULL, stopping INTEGER NOT NULL DEFAULT 0
@@ -47,25 +45,53 @@ function database(directory = home()) {
       workspace TEXT NOT NULL, peer TEXT NOT NULL, conversation TEXT NOT NULL,
       PRIMARY KEY(workspace,peer)
     );
-  `);
-  return db;
+    `);
+    return db;
+  } catch (error) { db.close(); throw error; }
 }
 
-function current(db) {
+// A legacy worker holds its main SQLite descriptor for the lifetime of its lease.
+function mayHoldDatabase(pid, wanted) {
+  if (process.platform === 'linux') {
+    const dir = '/proc/' + pid + '/fd';
+    try {
+      const fds = readdirSync(dir);
+      return !fds.length || fds.some(fd => {
+        const open = statSync(join(dir, fd), {bigint:true});
+        return open.dev === wanted.dev && open.ino === wanted.ino;
+      });
+    } catch { return true; }
+  }
+  if (process.platform !== 'darwin') return true;
+  const list = spawnSync('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-d', '0-2147483647', '-F0pftiD'],
+    {encoding:'utf8', timeout:1000});
+  if (list.status !== 0 || list.stderr || !list.stdout) return true;
+  const [owner, ...fds] = list.stdout.trimEnd().split('\n');
+  if (owner !== 'p' + pid + '\0' || !fds.length) return true;
+  for (const fd of fds) {
+    const regular = /^f\d+\0t(?:REG|VREG)\0D(0x[\da-f]+)\0i(\d+)\0$/i.exec(fd);
+    if (regular) {
+      if (BigInt(regular[1]) === wanted.dev && BigInt(regular[2]) === wanted.ino) return true;
+    } else if (!/^f\d+\0t(?:DIR|CHR|BLK|FIFO|PIPE|KQUEUE|unix|IPv4|IPv6)\0/.test(fd)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function current(db, inspectFiles = true) {
   const row = db.prepare('SELECT * FROM agy_worker WHERE slot=1').get();
   if (!row) return null;
-  try { process.kill(row.pid, 0); }
-  catch (error) { if (error.code === 'ESRCH') return null; throw error; }
-  return row;
-}
-
-function transaction(db, fn) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (error) { db.exec('ROLLBACK'); throw error; }
+  const [, stamp] = row.generation.split(':');
+  let observedAt, mainFile;
+  if (!stamp) {
+    // An old worker's lease was written no later than the last database or WAL write.
+    const { file } = db.prepare('PRAGMA database_list').get();
+    mainFile = statSync(file, {bigint:true});
+    observedAt = Math.max(Number(mainFile.mtimeMs), statSync(file + '-wal', {throwIfNoEntry:false})?.mtimeMs ?? 0);
+  }
+  if (!processOwnsLease(row.pid, stamp, observedAt)) return null;
+  return mainFile && inspectFiles && !mayHoldDatabase(row.pid, mainFile) ? null : row;
 }
 
 export function enqueueAgy(message, options = {}) {
@@ -135,9 +161,9 @@ function execute(binary, message, context, options, signal) {
   });
 }
 
-function boundedReply(text, replyId) {
+function boundedReply(text, replyId, home) {
   if (Buffer.byteLength(text) <= 90000) return text;
-  const directory = join(home(),'agy-results');
+  const directory = join(home,'agy-results');
   mkdirSync(directory,{mode:0o700, recursive:true});
   const stat = lstatSync(directory);
   if (!stat.isDirectory() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077)))) {
@@ -147,13 +173,15 @@ function boundedReply(text, replyId) {
   const temp = join(directory, randomUUID()+'.tmp');
   writeFileSync(temp, text, {flag:'wx', mode:0o600});
   renameSync(temp,target);
-  return Buffer.from(text).subarray(0,80000).toString('utf8') + '\nFull result in receiver Room home: agy-results/' + replyId + '.txt';
+  const preview = new StringDecoder('utf8').write(Buffer.from(text).subarray(0,80000));
+  return preview + '\nFull result in receiver Room home: agy-results/' + replyId + '.txt';
 }
 
 async function serve(options) {
   const binary = executable();
   const db = database();
-  const generation = randomUUID();
+  const processStart = processIdentity(process.pid);
+  const generation = processStart === null ? randomUUID() : randomUUID() + ':' + processStart;
   const shutdown = new AbortController();
   const interrupt = () => shutdown.abort();
   let room;
@@ -170,7 +198,7 @@ async function serve(options) {
         .run('Receiver interrupted; the task outcome is unknown.');
     });
     leased = true;
-    room = new Room(address, home());
+    room = new Room(address);
     function ingest() {
       transaction(db, () => {
         const lease = db.prepare('SELECT stopping FROM agy_worker WHERE generation=?').get(generation);
@@ -201,6 +229,7 @@ async function serve(options) {
       if (!job) { await sleep(200); continue; }
       await setStatus('working');
       const message = room.read(job.message);
+      let answer = job.answer;
       if (job.state === 'queued') {
         db.prepare("UPDATE agy_jobs SET state='working' WHERE message=?").run(message.id);
         const peer = message.channel || message.sender;
@@ -214,11 +243,11 @@ async function serve(options) {
           }
           db.prepare("UPDATE agy_jobs SET state='ready',answer=? WHERE message=?").run(result.text,message.id);
         });
+        answer = result.text;
       }
-      const answer = db.prepare('SELECT answer FROM agy_jobs WHERE message=?').get(message.id).answer;
       // A stable ID allows recovery after committing the reply but before updating the job.
       const replyId = createHash('sha256').update('room:agy:reply\0' + message.id).digest('hex');
-      await room.reply(message.id, boundedReply(answer,replyId), replyId);
+      await room.reply(message.id, boundedReply(answer,replyId,room.home), replyId);
       db.prepare("UPDATE agy_jobs SET state='done',answer=NULL WHERE message=?").run(message.id);
       await setStatus('idle');
     }
@@ -236,10 +265,9 @@ async function serve(options) {
 }
 
 async function start(args) {
-  const options = { detached:true, stdio:['ignore','ignore','ignore','ipc'], windowsHide:true };
-  const compiled = process.versions.bun && /[\/\\]\$bunfs[\/\\]/.test(self);
-  const child = compiled ? spawn(process.execPath,['agy','serve',...args],options) :
-    fork(self,['serve', ...args],{ ...options,execArgv:[] });
+  const child = spawn(process.execPath, [self, 'serve', ...args], {
+    detached:true, stdio:['ignore','ignore','ignore','ipc'], windowsHide:true,
+  });
   return new Promise((accept, reject) => {
     const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error('agy startup timed out.')); }, 10000);
     function done(action, value) {
@@ -281,7 +309,7 @@ export async function agyCommand(args) {
     if (command === 'status') return { target:address, running:true, pid:owner.pid, cwd:owner.cwd, status:owner.status };
     db.prepare('UPDATE agy_worker SET stopping=1 WHERE generation=?').run(owner.generation);
     for (let attempt=0; attempt<60; attempt++) {
-      if (current(db)?.generation !== owner.generation) return { target:address, running:false };
+      if (current(db, false)?.generation !== owner.generation) return { target:address, running:false };
       await sleep(100);
     }
     throw new Error('agy did not confirm shutdown.');

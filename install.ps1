@@ -29,7 +29,10 @@ $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitect
 if ($architecture -notin @('x64','arm64')) { throw 'No release target for this architecture.' }
 $asset = "room-win32-$architecture.exe"
 $repo = 'duofengkuanga/Room'
-$tagPattern = '\Av\d+\.\d+\.\d+(?:[+-][A-Za-z0-9.-]+)?\z'
+$number = '(0|[1-9][0-9]*)'
+$pre = "($number|[0-9]*[A-Za-z-][A-Za-z0-9-]*)"
+$build = '[A-Za-z0-9-]+'
+$tagPattern = "\Av$number[.]$number[.]$number(-$pre([.]$pre)*)?([+]$build([.]$build)*)?\z"
 $selector = 'latest'
 if ($Version) {
     if (-not $Version.StartsWith('v')) { $Version = "v$Version" }

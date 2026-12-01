@@ -23,8 +23,9 @@ export default {
     }
     async function observe(id) {
       if (stopped || !valid(id)) return;
-      if (!sessions.has(id)) {
-        const session = { room:null, busy:false, ready:null };
+      let session = sessions.get(id);
+      if (!session) {
+        session = { room:null, busy:false, ready:null };
         sessions.set(id,session);
         session.ready = (async () => {
           try {
@@ -38,16 +39,18 @@ export default {
           }
         })();
       }
-      await sessions.get(id)?.ready;
+      await session.ready;
     }
     async function drain(id, session) {
       if (!session.room || session.busy) return;
       session.busy = true;
       try {
+        if (!session.room.hasPending()) return;
+        const info = await ctx.session.get({ sessionID:id });
+        if (stopped || sessions.get(id)!==session) return;
+        if (!info || info.time?.archived) { forget(id); return; }
         const message = session.room.take();
         if (!message) return;
-        const info = await ctx.session.get({ sessionID:id });
-        if (stopped || sessions.get(id)!==session || !info || info.time?.archived) return;
         const admission = await ctx.session.prompt({ sessionID:id, text:envelope(message), delivery:'queue',
           metadata:{ source:'room', messageID:message.id } });
         if (admission?.sessionID===id && admission.delivery==='queue') session.room.submitted(message.id, 'queued');

@@ -39,6 +39,11 @@ public sealed class WindowsUpgradeHelper
     private readonly UpgradeRequest request;
     private bool replaced;
     private static readonly Regex HexDigest = new Regex(@"\A[0-9a-f]{64}\z");
+    private const string NumberPart = "(0|[1-9][0-9]*)";
+    private const string PrePart = "(" + NumberPart + "|[0-9]*[A-Za-z-][A-Za-z0-9-]*)";
+    private const string BuildPart = "[A-Za-z0-9-]+";
+    private static readonly Regex ReleaseVersion = new Regex(@"\Av?" + NumberPart + "[.]" + NumberPart + "[.]" + NumberPart +
+        "(-" + PrePart + "([.]" + PrePart + ")*)?([+]" + BuildPart + "([.]" + BuildPart + @")*)?\z");
 
     private WindowsUpgradeHelper(string directory)
     {
@@ -60,7 +65,7 @@ public sealed class WindowsUpgradeHelper
             request = (UpgradeRequest)new DataContractJsonSerializer(typeof(UpgradeRequest)).ReadObject(stream);
         }
         if (request == null || request.pid < 1 || !HexDigest.IsMatch(request.previous ?? "") ||
-            !HexDigest.IsMatch(request.next ?? "") || !Regex.IsMatch(request.version ?? "", @"\Av?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?\z"))
+            !HexDigest.IsMatch(request.next ?? "") || !ReleaseVersion.IsMatch(request.version ?? ""))
             throw new IOException("Invalid Room upgrade request.");
         target = Path.GetFullPath(request.target);
         if (!EqualPath(target, Path.Combine(dir.Parent.FullName, "room.exe"))) throw new IOException("Unexpected upgrade target.");

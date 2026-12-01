@@ -1,20 +1,19 @@
-import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { constants, accessSync, realpathSync } from 'node:fs';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
-import { DatabaseSync } from '../../lib/sqlite.mjs';
+import { transaction } from '../../lib/sqlite.mjs';
 import { Room } from '../../lib/room.mjs';
 import { assertAllowedExecutable, currentSession } from '../../lib/identity.mjs';
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 function bindings() {
-  const home = process.env.ROOM_HOME || join(homedir(), '.room');
-  new Room(null,home).close();
-  const db = new DatabaseSync(join(home,'room.sqlite'));
-  db.exec('PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS cmux_bindings(surface TEXT PRIMARY KEY, address TEXT NOT NULL);' +
-    'CREATE TABLE IF NOT EXISTS cmux_refs(surface TEXT PRIMARY KEY, workspace TEXT NOT NULL, ref TEXT NOT NULL)');
-  return db;
+  const db = new Room(null).catalog.db;
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS cmux_bindings(surface TEXT PRIMARY KEY, address TEXT NOT NULL);' +
+      'CREATE TABLE IF NOT EXISTS cmux_refs(surface TEXT PRIMARY KEY, workspace TEXT NOT NULL, ref TEXT NOT NULL)');
+    return db;
+  } catch (error) { db.close(); throw error; }
 }
 
 function identify(workspace, target) {
@@ -69,8 +68,7 @@ export function cmuxCommand(args) {
       const workspace = (process.env.CMUX_WORKSPACE_ID || '').toLowerCase();
       let ref = null;
       const topology = command === 'join' ? identify(workspace,surface) : null;
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      transaction(db, () => {
         if (command === 'join') {
           if (topology?.id===surface) {
             ref=topology.ref;
@@ -80,8 +78,7 @@ export function cmuxCommand(args) {
         } else if (db.prepare('DELETE FROM cmux_bindings WHERE surface=? AND address=?').run(surface,address).changes) {
           db.prepare('DELETE FROM cmux_refs WHERE surface=?').run(surface);
         }
-        db.exec('COMMIT');
-      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      });
       return { surface:'surface:'+surface, ref, address, joined:command==='join' };
     } finally { room.close(); }
   } finally { db.close(); }

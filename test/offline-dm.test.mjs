@@ -61,6 +61,7 @@ test('reservations never grant transport or paired LAN eligibility through disco
   assert.equal(sender.catalog.resolve('codex-0216a618'),null);
   assert.equal(sender.enrolledSessions().includes(target),false);
   const remote=open('lan:sample:partner@'+'a'.repeat(52));
+  await assert.rejects(sender.catalog.subscribe(remote.session), /Remote idle subscriptions/);
   assert.throws(()=>remote.parkDm('sample:another','no proxy'),/only available for local/);
   assert.throws(()=>sender.parkDm(remote.session,'invalid route'),/only available for local/);
   for(const invalid of ['reviewer','codex-12345678','claude-code:session','codex:12345678','grok:abcd']) {
@@ -72,10 +73,42 @@ test('reservations never grant transport or paired LAN eligibility through disco
   assert.equal(sender.catalog.db.prepare('select count(*) n from room_offline_reservations').get().n,1);
 });
 
+test('the agy receiver alias observes the same ambiguity rules as other short addresses', t => {
+  const {open, sender} = workspace(t);
+  sender.catalog.rename('agy');
+  open('agy:receiver');
+  assert.throws(() => sender.catalog.resolve('agy'), /Ambiguous/);
+  assert.throws(() => sender.catalog.rename('AGY', {force:true}), /collides/);
+  sender.catalog.rename(null, {clear:true});
+  assert.equal(sender.catalog.resolve('agy'), 'agy:receiver');
+});
+
 test('conflicting message IDs and invalid payloads never reserve an additional address', async t=>{
   const {sender}=workspace(t);
   const first=await sender.parkDm('tool:first','a','conflict');
   await assert.rejects(sender.parkDm('tool:different','a',first.id),/already in use/);
   await assert.rejects(sender.parkDm('tool:empty',''),/text is required/);
   assert.equal(sender.catalog.db.prepare('select count(*) n from room_offline_reservations').get().n,1);
+});
+
+test('UUID casing preserves parked messages and existing mixed-case mailboxes', async t => {
+  const {open, sender} = workspace(t);
+  const uuid = 'abcd1234-aaaa-4bbb-8ccc-abcdef123456';
+  const first = await sender.parkDm('pi:' + uuid.toUpperCase(), 'before enrollment');
+  const owner = open('pi:' + uuid.toUpperCase());
+  assert.equal(owner.session, 'pi:' + uuid);
+  assert.equal(owner.inbox()[0].id, first.id);
+  const spelling = 'pi:' + uuid.toUpperCase();
+  assert.equal((await sender.channels.direct(spelling, 'direct')).recipient, owner.session);
+  const post = await sender.channels.send('dev', '@reviewer look', {resolve: () => spelling});
+  assert.deepEqual(post.deliveries.map(m => m.recipient), [owner.session]);
+
+  const legacy = 'antigravity:' + uuid.toUpperCase();
+  sender.catalog.db.prepare('INSERT INTO peers(address) VALUES (?)').run(legacy);
+  const msg = await sender.send('antigravity:' + uuid, 'existing mailbox');
+  assert.equal(msg.recipient, legacy);
+  assert.equal(open('antigravity:' + uuid).inbox()[0].id, msg.id);
+  sender.catalog.db.prepare('INSERT INTO peers(address) VALUES (?)').run('antigravity:' + uuid);
+  assert.throws(() => sender.catalog.resolve('antigravity:Ab' + uuid.slice(2)), /Ambiguous/);
+  assert.equal(sender.catalog.resolve(legacy), legacy);
 });

@@ -1,10 +1,11 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
 import { randomBytes, randomUUID } from "node:crypto";
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { constantTimeHexEqual, fingerprintOf, generateIdentity, identityFromPkcs8, PAIR_TOKEN_BYTES, tokenDigest } from "./lan-crypto.mjs";
 import { acquireLock, roomHome } from "./state-lock.mjs";
+import { processOwnsLease } from '../../lib/process-owner.mjs';
 export const PEER_LABEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const FINGERPRINT_RE = /^[a-z2-7]{52}$/;
 export const LAN_DEFAULT_PORT = 47890;
@@ -36,31 +37,35 @@ function assertPrivateFile(path) {
 }
 function readPrivateJson(path) {
     try {
-        lstatSync(path);
+        assertPrivateFile(path);
+        const value = JSON.parse(readFileSync(path, "utf8"));
+        if (value === null) throw new LanStateError(`${path} is malformed`);
+        return value;
     } catch (error) {
         if (error.code === "ENOENT") return null;
         throw error;
     }
-    assertPrivateFile(path);
-    return JSON.parse(readFileSync(path, "utf8"));
 }
-function writePrivateJson(path, value) {
+function writePrivateJson(path, value, publish = renameSync) {
     const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
     try {
         writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, {
             flag: "wx",
             mode: 0o600
         });
-        renameSync(tmp, path);
+        publish(tmp, path);
     } finally{
         try {
             unlinkSync(tmp);
         } catch  {}
     }
 }
-function withLock(name, env, fn) {
+function lock(name, env) {
     ensureDir(lanDir(env));
-    const unlock = acquireLock(join(lanDir(env), `${name}.lock`), env);
+    return acquireLock(join(lanDir(env), `${name}.lock`), env);
+}
+function withLock(name, env, fn) {
+    const unlock = lock(name, env);
     try {
         return fn();
     } finally{
@@ -71,33 +76,37 @@ export function loadOrCreateIdentity(env = process.env) {
     const dir = lanDir(env);
     ensureDir(dir);
     const path = join(dir, "identity.json");
-    for(let attempt = 0; attempt < 3; attempt++){
+    const readIdentity = () => {
         const existing = readPrivateJson(path);
-        if (existing !== null) {
-            if (existing.v !== 1 || typeof existing.ed25519_pkcs8 !== "string") {
-                throw new LanStateError(`${path} is malformed`);
-            }
-            return identityFromPkcs8(existing.ed25519_pkcs8);
+        if (existing === null) return null;
+        if (existing.v !== 1 || typeof existing.ed25519_pkcs8 !== "string") {
+            throw new LanStateError(`${path} is malformed`);
         }
-        const { identity, pkcs8 } = generateIdentity();
+        return identityFromPkcs8(existing.ed25519_pkcs8);
+    };
+    const current = readIdentity();
+    if (current) return current;
+    const { identity, pkcs8 } = generateIdentity();
+    try {
+        writePrivateJson(path, {
+            v: 1, ed25519_pkcs8: pkcs8, fingerprint: identity.fingerprint,
+            created_at: new Date().toISOString()
+        }, linkSync);
+        return identity;
+    } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+    }
+    // A concurrent older release creates the destination before writing its JSON.
+    for (let retry = 0; ; retry++) {
         try {
-            const fd = openSync(path, "wx", 0o600);
-            try {
-                writeFileSync(fd, `${JSON.stringify({
-                    v: 1,
-                    ed25519_pkcs8: pkcs8,
-                    fingerprint: identity.fingerprint,
-                    created_at: new Date().toISOString()
-                }, null, 2)}\n`);
-            } finally{
-                closeSync(fd);
-            }
-            return identity;
+            const winner = readIdentity();
+            if (winner) return winner;
+            throw new LanStateError(`concurrently created identity disappeared: ${path}`);
         } catch (error) {
-            if (error.code !== "EEXIST") throw error;
+            if (!(error instanceof SyntaxError) || retry === 4) throw error;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
         }
     }
-    throw new LanStateError(`could not create ${path}`);
 }
 export function defaultInstanceName() {
     const base = hostname().split(".")[0].toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -111,7 +120,7 @@ export function loadLanConfig(env = process.env) {
     const raw = readPrivateJson(join(lanDir(env), "config.json"));
     return {
         name: typeof raw?.name === "string" && PEER_LABEL_RE.test(raw.name) ? raw.name : defaultInstanceName(),
-        port: Number.isInteger(raw?.port) && raw.port > 0 && raw.port < 65536 ? raw.port : LAN_DEFAULT_PORT,
+        port: Number.isInteger(raw?.port) && raw.port >= 0 && raw.port < 65536 ? raw.port : LAN_DEFAULT_PORT,
         bind: typeof raw?.bind === "string" && raw.bind !== "" ? raw.bind : "0.0.0.0",
         discover: raw?.discover !== false
     };
@@ -125,6 +134,7 @@ export const DEFAULT_PEER_GRANT = {
     uses: null
 };
 export function grantTerms(grant, now = Date.now()) {
+    if (!isPeerGrant(grant)) throw new LanStateError('Invalid LAN peer grant.');
     return {
         ...grant.ttl_ms === null ? {} : {
             expires_at: new Date(now + grant.ttl_ms).toISOString()
@@ -141,8 +151,7 @@ export function isPeerGrant(value) {
     return ok(g.ttl_ms) && ok(g.uses);
 }
 export function peerActive(peer, now = Date.now()) {
-    if (peer.expires_at !== undefined && !(Date.parse(peer.expires_at) > now)) return false;
-    return peer.uses_left === undefined || peer.uses_left > 0;
+    return peerInactiveReason(peer, now) === null;
 }
 function peersPath(env) {
     return join(lanDir(env), "peers.json");
@@ -177,7 +186,7 @@ export function activePeers(env = process.env, now = Date.now()) {
 }
 export function peerInactiveReason(peer, now = Date.now()) {
     if (peer.expires_at !== undefined && !(Date.parse(peer.expires_at) > now)) return "expired";
-    if (peer.uses_left !== undefined && peer.uses_left <= 0) return "used-up";
+    if (peer.uses_left !== undefined && !(peer.uses_left > 0)) return 'used-up';
     return null;
 }
 export const PEER_EXPIRY_WARN_MS = 30 * 60 * 1000;
@@ -258,16 +267,30 @@ export function notePeerAddress(fp, addr, env = process.env) {
         savePeers(peers, env);
     });
 }
-export function consumePeerUse(fp, env = process.env) {
-    return withLock("peers", env, ()=>{
+export function consumePeerUse(fp, env = process.env, holdForCommit = false) {
+    const unlock = lock('peers', env);
+    let heldByCommit = false;
+    try {
         const peers = listPeers(env);
         const peer = peers.find((p)=>p.fingerprint === fp);
         if (peer === undefined || !peerActive(peer)) return false;
         if (peer.uses_left === undefined) return true;
         peer.uses_left--;
         savePeers(peers, env);
-        return true;
-    });
+        if (!holdForCommit) return true;
+        // Retain the same grant lock through SQLite's synchronous commit or rollback.
+        heldByCommit = true;
+        return rolledBack => {
+            try {
+                if (rolledBack) {
+                    peer.uses_left++;
+                    savePeers(peers, env);
+                }
+            } finally { unlock(); }
+        };
+    } finally {
+        if (!heldByCommit) unlock();
+    }
 }
 export function setPeerTerms(fp, terms, env = process.env) {
     return withLock("peers", env, ()=>{
@@ -428,7 +451,8 @@ export function submitPairRequest(input, env = process.env, now = Date.now()) {
 export function decidePairRequest(offerId, requestId, approved, env = process.env) {
     return withLock("offers", env, ()=>{
         const offer = loadPairOffer(offerId, env);
-        if (offer === null || offer.status !== "open" || offer.request?.id !== requestId || offer.decision !== undefined) return false;
+        if (offer === null || offer.status !== "open" || Date.parse(offer.expires_at) <= Date.now() ||
+            offer.request?.id !== requestId || offer.decision !== undefined) return false;
         writePrivateJson(join(offersDir(env), `${offerId}.json`), {
             ...offer,
             decision: {
@@ -447,7 +471,11 @@ export function settlePairRequest(offerId, requestId, onApprove, giveUp, env = p
         };
         const path = join(offersDir(env), `${offerId}.json`);
         const { request: _r, decision: _d, ...rest } = offer;
-        if (offer.decision?.request_id === requestId && offer.decision.approved && offer.status === "open") {
+        if (giveUp || offer.status !== "open" || Date.parse(offer.expires_at) <= Date.now()) {
+            if (offer.status === "open") writePrivateJson(path, rest);
+            return { state: "timeout" };
+        }
+        if (offer.decision?.request_id === requestId && offer.decision.approved) {
             const peer = onApprove(offer, offer.request);
             const done = {
                 ...offer,
@@ -469,12 +497,6 @@ export function settlePairRequest(offerId, requestId, onApprove, giveUp, env = p
             writePrivateJson(path, rest);
             return {
                 state: "rejected"
-            };
-        }
-        if (giveUp || offer.status !== "open" || Date.parse(offer.expires_at) <= Date.now()) {
-            if (offer.status === "open") writePrivateJson(path, rest);
-            return {
-                state: "timeout"
             };
         }
         return {
@@ -519,10 +541,5 @@ export function readDaemonState(env = process.env) {
 export function liveDaemonState(env = process.env) {
     const state = readDaemonState(env);
     if (state === null) return null;
-    try {
-        process.kill(state.pid, 0);
-        return state;
-    } catch (error) {
-        return error.code === "ESRCH" ? null : state;
-    }
+    return processOwnsLease(state.pid, state.process_identity, Date.parse(state.started_at)) ? state : null;
 }

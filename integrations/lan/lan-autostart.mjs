@@ -1,6 +1,6 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { LAN_DAEMON_COMMAND } from "./lan-daemon.mjs";
@@ -121,20 +121,26 @@ export function enableAutostart(plan) {
 }
 export function disableAutostart(plan) {
     if (plan.kind === "file") {
-        if (plan.activate !== undefined) spawnSync("systemctl", [
-            "--user",
-            "disable",
-            "room-lan.service"
-        ], {
-            stdio: "ignore"
-        });
+        if (plan.activate !== undefined) {
+            try {
+                lstatSync(plan.path);
+            } catch (error) {
+                if (error.code === 'ENOENT') return false;
+                throw error;
+            }
+            const result = spawnSync('systemctl', ['--user', 'disable', 'room-lan.service'], {stdio:'ignore'});
+            if (result.error) throw result.error;
+            if (result.status !== 0) throw new Error('systemd could not disable Room LAN autostart.');
+        }
         try {
             unlinkSync(plan.path);
             return true;
-        } catch  {
-            return false;
+        } catch (error) {
+            if (error.code === 'ENOENT') return false;
+            throw error;
         }
     }
+    if (autostartState(plan) === 'off') return false;
     const out = spawnSync("reg", [
         "delete",
         plan.key,
@@ -145,25 +151,45 @@ export function disableAutostart(plan) {
         windowsHide: true,
         stdio: "ignore"
     });
-    return out.status === 0;
+    if (out.error) throw out.error;
+    if (out.status !== 0) {
+        if (autostartState(plan) === 'off') return false;
+        throw new Error('reg could not remove Room LAN autostart.');
+    }
+    return true;
 }
 export function autostartState(plan) {
     if (plan.kind === "file") {
         try {
-            return readFileSync(plan.path, "utf8") === plan.content ? "on" : "stale";
-        } catch  {
-            return "off";
+            if (readFileSync(plan.path, 'utf8') !== plan.content) return 'stale';
+        } catch (error) {
+            if (error.code === 'ENOENT') return 'off';
+            throw error;
+        }
+        if (plan.activate === undefined) return 'on';
+        const result = spawnSync('systemctl', ['--user', 'is-enabled', 'room-lan.service'], {encoding:'utf8'});
+        if (result.error) throw result.error;
+        const state = result.stdout?.trim();
+        if (result.status === 0 && state === 'enabled') return 'on';
+        if (['disabled', 'masked', 'enabled-runtime', 'masked-runtime'].includes(state)) return 'off';
+        throw new Error('systemd could not confirm Room LAN autostart.');
+    }
+    const query = key => spawnSync('reg', ['query', key], {encoding:'utf8', windowsHide:true});
+    const out = query(plan.key);
+    if (out.error) throw out.error;
+    if (out.status !== 0) {
+        // reg reports the same status for a missing key and denied access.
+        const parent = query(plan.key.slice(0, plan.key.lastIndexOf('\\')));
+        if (parent.error) throw parent.error;
+        const fullKey = plan.key.replace(/^HKCU\\/i, 'HKEY_CURRENT_USER\\').toLowerCase();
+        if (parent.status === 0 && !parent.stdout.split(/\r?\n/).some(line => line.trim().toLowerCase() === fullKey)) return 'off';
+        throw new Error('reg could not read Room LAN autostart.');
+    }
+    for (const line of out.stdout.split(/\r?\n/)) {
+        const row = /^\s*(.*?)\s+(REG_\w+)(?:\s+(.*))?$/.exec(line);
+        if (row && row[1].toLowerCase() === plan.value.toLowerCase()) {
+            return row[2] === 'REG_SZ' && row[3] === plan.data ? 'on' : 'stale';
         }
     }
-    const out = spawnSync("reg", [
-        "query",
-        plan.key,
-        "/v",
-        plan.value
-    ], {
-        encoding: "utf8",
-        windowsHide: true
-    });
-    if (out.status !== 0 || typeof out.stdout !== "string") return "off";
-    return out.stdout.includes(plan.data) ? "on" : "stale";
+    return 'off';
 }

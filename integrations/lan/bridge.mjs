@@ -23,7 +23,7 @@ export async function lanWhoEntries(env) {
 }
 
 // The authenticated fingerprint comes from the handshake. The sender cannot choose its local namespace.
-export async function handleLanDm(req, peer, _lang, env, consumeUse) {
+export async function handleLanDm(req, peer, _lang, env, admit) {
   let to, from;
   try {
     to = localEndpoint(req.to);
@@ -42,10 +42,20 @@ export async function handleLanDm(req, peer, _lang, env, consumeUse) {
       return { ok: false, error: 'bad-reply-route' };
     }
   } finally { registry.close(); }
-  const grant = consumeUse();
-  if (grant !== true) return { ok: false, error: grant === 'quota-exceeded' ? grant : 'unpaired' };
   const sender = new Room(origin, roomHome(env));
-  const options = { noWake: req.op === 'dm-quiet' };
+  let denial;
+  function authorizeStore(replay) {
+    const grant = admit(replay);
+    if (grant !== true && typeof grant !== 'function') {
+      denial = grant === 'quota-exceeded' ? grant : 'unpaired';
+      throw new Error(denial);
+    }
+    return rolledBack => {
+      if (typeof grant === 'function') grant(rolledBack);
+      if (rolledBack && !replay) denial = 'not-stored';
+    };
+  }
+  const options = { noWake: req.op === 'dm-quiet', authorizeStore };
   try {
     let message;
     if (req.reply_to != null) {
@@ -55,6 +65,7 @@ export async function handleLanDm(req, peer, _lang, env, consumeUse) {
     }
     return { ok: true, id: message.id, delivery: message.delivery, channel: message.channel, seq: message.seq };
   } catch {
+    if (denial) return {ok:false, error:denial};
     // Admission and host delivery are separate. Report a matching durable commit even if the
     // dispatch failed before the normal receipt could be returned.
     try {

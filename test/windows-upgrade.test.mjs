@@ -17,7 +17,10 @@ test('Windows upgrade staging verifies both files and keeps the executable untou
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const target=join(home,'room.exe'), initial='fixture old executable', bytes=Buffer.from('fixture release bytes');
   writeFileSync(target,initial);
-  const args={target,bytes,digest:'sha256:'+sha(bytes),originalDigest:sha(initial),version:'v1.0.1'};
+  const args={target,bytes,digest:'sha256:'+sha(bytes),originalDigest:sha(initial),version:'1.0.1-rc.2+build.04'};
+  for (const version of ['01.0.1','1.0.1-03','1.0.1-rc..2','1.0.1+a_b']) {
+    await assert.rejects(stageWindowsUpgrade({...args,version}),/Invalid Windows upgrade asset/);
+  }
   await assert.rejects(stageWindowsUpgrade({...args,digest:sha('other')}),/digest mismatch/);
   await assert.rejects(stageWindowsUpgrade({...args,originalDigest:sha('changed')}),/changed during/);
   assert.deepEqual(readdirSync(home),['room.exe']);
@@ -45,7 +48,7 @@ test('native Windows helper replaces a disposable running executable after exit 
     const childSource=[
       'import { scheduleWindowsUpgrade } from '+JSON.stringify(helper)+';',
       'const bytes=Buffer.from('+JSON.stringify(replacement.toString())+');',
-      'const result=await scheduleWindowsUpgrade({target:process.execPath,bytes,digest:'+JSON.stringify(sha(replacement))+',version:"v1.0.1"});',
+      'const result=await scheduleWindowsUpgrade({target:process.execPath,bytes,digest:'+JSON.stringify(sha(replacement))+',version:"v1.0.1-rc.2+build.04"});',
       'process.send(result);process.once("message",()=>process.exit(0));',
     ].join('\n');
     const child=spawn(binary,['--input-type=module','-e',childSource],{

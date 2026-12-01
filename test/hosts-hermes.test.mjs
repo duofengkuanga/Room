@@ -40,8 +40,13 @@ test('Hermes SDK enrolls only the calling local session and uses an explicit nat
     '  print(json.dumps({"key":session_key,"role":role,"text":text}),flush=True)',
     '  return session_key=="route-a"',
     'h=Host();m.register(h)',
+    // A replacement mailbox can start before its exited predecessor's reader has finished cleanup.
+    'receiver=h.cmd.__self__;stale=m.threading.Event();stale.set();receiver.pending["ses_a"]=stale',
     'for sid,key in [("ses_a","route-a"),("ses_b","route-b")]:',
     ' result=h.cmd("join",session_id=sid,session_key=key,platform="desktop");print(json.dumps({"join":sid,"result":result}),flush=True)',
+    ' if sid=="ses_a":',
+    '  assert receiver.pending[sid] is not stale',
+    '  receiver.forget(sid,expected=stale)',
     'print(json.dumps({"remote":h.cmd("join",session_id="ses_m",session_key="remote",platform="telegram")}),flush=True)',
     'for line in sys.stdin:',
     ' if line.strip()=="leave":',

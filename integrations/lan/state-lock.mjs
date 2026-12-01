@@ -3,6 +3,7 @@ import { closeSync, openSync, readFileSync, writeFileSync, unlinkSync, statSync,
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { processOwnsLease } from '../../lib/process-owner.mjs';
 export const ROOM_HOME_ENV = 'ROOM_HOME';
 export function roomHome(env = process.env) {
     const home = env.ROOM_HOME || join(homedir(), '.room');
@@ -49,13 +50,7 @@ export function acquireLock(lockPath, env) {
                 let breakable = false;
                 if (rawHolder.trim() === "" || !Number.isInteger(holder) || holder <= 0) {
                     breakable = true;
-                } else {
-                    try {
-                        process.kill(holder, 0);
-                    } catch (killError) {
-                        breakable = killError.code === "ESRCH";
-                    }
-                }
+                } else if (oldEnough) breakable = !processOwnsLease(holder, null, observed.mtimeMs);
                 if (breakable && oldEnough) {
                     const claim = `${lockPath}.break.${process.pid}.${randomUUID()}`;
                     try {

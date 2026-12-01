@@ -1,24 +1,137 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import fs, { mkdtempSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFile } from 'node:child_process';
+import childProcess, { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { Room } from '../lib/room.mjs';
+import { DatabaseSync } from '../lib/sqlite.mjs';
 import { remoteDm } from '../integrations/lan/index.mjs';
 import { startLanServer } from '../integrations/lan/lan-daemon.mjs';
-import { createPairOffer, closePairOffer, decidePairRequest, loadPairOffer, findPeer, listPeers, loadOrCreateIdentity,
+import { autostartPlan, autostartState, disableAutostart } from '../integrations/lan/lan-autostart.mjs';
+import { createPairOffer, closePairOffer, decidePairRequest, loadPairOffer, findPeer, listPeers, loadLanConfig, loadOrCreateIdentity,
+  grantTerms, settlePairRequest, submitPairRequest,
   saveLanConfig, setPeerTerms, trustPeer, writeDaemonState } from '../integrations/lan/lan-store.mjs';
-import { connectSecure, acceptSecure } from '../integrations/lan/lan-wire.mjs';
-import { pairWithCode, pairByRequest, remoteWho } from '../integrations/lan/lan-client.mjs';
+import { connectSecure, acceptSecure, formatHostPort, parseHostPort } from '../integrations/lan/lan-wire.mjs';
+import { pairWithCode, pairByRequest, remoteWho, replyTerms } from '../integrations/lan/lan-client.mjs';
 import { encodePairingCode, fingerprintDigest } from '../integrations/lan/lan-crypto.mjs';
+import { version } from '../lib/maintenance.mjs';
 
 const execute = promisify(execFile);
 const runner = fileURLToPath(new URL('../integrations/lan/runner.mjs', import.meta.url));
+
+test('autostart distinguishes absent configuration from file and manager failures', t => {
+  const home = mkdtempSync(join(tmpdir(), 'room-lan-autostart-'));
+  const plan = {kind:'file', path:join(home, 'unit'), content:'unit'};
+  let respond;
+  const manager = t.mock.method(childProcess, 'spawnSync', (cmd, args) => respond(cmd, args));
+  syncBuiltinESMExports();
+  t.after(() => {
+    manager.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(home, {recursive:true, force:true});
+  });
+  assert.equal(autostartState(plan), 'off');
+  assert.equal(disableAutostart(plan), false);
+  fs.mkdirSync(plan.path);
+  assert.throws(() => autostartState(plan));
+  assert.throws(() => disableAutostart(plan));
+  fs.rmdirSync(plan.path);
+
+  fs.writeFileSync(plan.path, plan.content);
+  const linux = {...plan, activate:['systemctl', '--user', 'enable', 'room-lan.service']};
+  respond = () => ({status:1, stdout:'disabled\n'});
+  assert.equal(autostartState(linux), 'off');
+  respond = () => ({status:1, stdout:''});
+  assert.throws(() => autostartState(linux), /could not confirm/);
+  assert.throws(() => disableAutostart(linux), /could not disable/);
+  assert.equal(fs.readFileSync(plan.path, 'utf8'), plan.content);
+  respond = () => ({status:0, stdout:'enabled\n'});
+  assert.equal(autostartState(linux), 'on');
+  assert.equal(disableAutostart(linux), true);
+
+  const win = autostartPlan('win32', ['room', 'lan'], {}, home);
+  const key = win.key.replace('HKCU', 'HKEY_CURRENT_USER');
+  const present = {status:0, stdout:key + '\r\n    room-lan    REG_SZ    ' + win.data + '\r\n'};
+  respond = () => present;
+  assert.equal(autostartState(win), 'on');
+  respond = (_cmd, args) => args[0] === 'query' ? present : {status:1};
+  assert.throws(() => disableAutostart(win), /could not remove/);
+  respond = (_cmd, args) => args[1] === win.key ? {status:1} : {status:0, stdout:key + '\r\n'};
+  assert.throws(() => autostartState(win), /could not read/);
+  respond = (_cmd, args) => args[1] === win.key ? {status:1} : {status:0, stdout:''};
+  assert.equal(autostartState(win), 'off');
+  respond = () => ({status:0, stdout:key + '\r\n'});
+  assert.equal(disableAutostart(win), false);
+});
+
+test('concurrent first use creates one durable LAN identity', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'room-lan-identity-'));
+  t.after(() => rmSync(home, {recursive:true, force:true}));
+  const calls = Array.from({length: 6}, () => execute(process.execPath, [runner, 'status', '--json'], {
+    env: {...process.env, ROOM_HOME:home},
+  }));
+  const statuses = await Promise.all(calls);
+  const expected = loadOrCreateIdentity({ROOM_HOME:home}).fingerprint;
+  assert.ok(statuses.every(status => JSON.parse(status.stdout).fingerprint === expected));
+});
+
+test('identity publication preserves a competing legacy exclusive create', t => {
+  const home = mkdtempSync(join(tmpdir(), 'room-lan-legacy-identity-'));
+  t.after(() => rmSync(home, {recursive:true, force:true}));
+  const legacyHome = join(home, 'legacy');
+  const legacy = loadOrCreateIdentity({ROOM_HOME:legacyHome});
+  const publish = fs.linkSync;
+  const competing = t.mock.method(fs, 'linkSync', (staged, destination) => {
+    fs.copyFileSync(join(legacyHome, 'lan', 'identity.json'), destination, fs.constants.COPYFILE_EXCL);
+    publish(staged, destination);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(loadOrCreateIdentity({ROOM_HOME:home}).fingerprint, legacy.fingerprint);
+    assert.equal(competing.mock.callCount(), 1);
+    assert.deepEqual(fs.readdirSync(join(home, 'lan')), ['identity.json']);
+  } finally {
+    competing.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('pairing retains finite and exhausted grants and rejects invalid limits', () => {
+  assert.deepEqual(grantTerms({ttl_ms:null, uses:1}), {uses_left:1});
+  assert.throws(() => grantTerms({ttl_ms:null}), /Invalid LAN peer grant/);
+  const expired = '2000-01-01T00:00:00.000Z';
+  assert.deepEqual(replyTerms({expires_at: expired, uses: 0}), {expires_at: expired, uses_left: 0});
+  assert.deepEqual(replyTerms({}), {});
+  assert.throws(() => replyTerms({expires_at: 'invalid'}), /expiry/);
+  assert.throws(() => replyTerms({uses: -1}), /use limit/);
+});
+
+test('an approval must settle before its offer expires', t => {
+  const home = mkdtempSync(join(tmpdir(), 'room-offer-expiry-'));
+  t.after(() => rmSync(home, {recursive:true, force:true}));
+  const env = {ROOM_HOME:home};
+  const start = Date.now();
+  const clock = t.mock.method(Date, 'now', () => start);
+  const {offer} = createPairOffer({mode:'approve', ttlMs:1000}, env);
+  const {requestId} = submitPairRequest({}, env);
+  assert.equal(decidePairRequest(offer.id, requestId, true, env), true);
+  clock.mock.mockImplementation(() => start + 1000);
+  assert.deepEqual(settlePairRequest(offer.id, requestId, assert.fail, false, env), {state:'timeout'});
+});
+
+test('LAN return addresses round trip for IPv4 and IPv6', () => {
+  for (const host of ['127.0.0.1', '::1', 'fe80::12%en0']) {
+    assert.deepEqual(parseHostPort(formatHostPort(host, 10000)), {host, port:10000});
+  }
+  assert.deepEqual(parseHostPort('::1:10000'), {host:'::1', port:10000});
+  assert.equal(parseHostPort('[broken]:10000'), null);
+});
 
 const resources = new WeakMap();
 function onCleanup(t, close) {
@@ -84,10 +197,12 @@ test('unpaired machines cannot list Room sessions and a mismatching pinned ident
 test('a paired Room exchanges registered rosters, quiet DMs, and correctly correlated replies', async t => {
   const a = await machine(t, 'origin'), b = await machine(t, 'target');
   await pair(a,b);
-  const sender = a.open('builder:first'), target = b.open('reviewer:second');
+  const sender = a.open('builder:first'), target = b.open('pi:deadbeef-aaaa-4bbb-8ddd-123456789abc');
   const peer = findPeer('target',a.env);
   assert.deepEqual((await remoteWho(peer,a.identity,a.env)).entries.map(x=>x.address),[target.session]);
   target.catalog.rename('reviewer');
+  const wrongCase = await remoteDm(sender, target.session.toUpperCase() + '@target', 'wrong UUID spelling');
+  assert.equal(wrongCase.stored,false);
   const sent = await remoteDm(sender,'reviewer@target','patch ready',{id:'network-job'});
   assert.equal(sent.stored,true);
   const got = target.inbox();
@@ -112,14 +227,53 @@ test('a paired Room exchanges registered rosters, quiet DMs, and correctly corre
   await assert.rejects(remoteDm(sender,'claude-code:one@target','x'),/excludes Claude Code/);
   setPeerTerms(peer.fingerprint,{expires_at:new Date(0).toISOString()},a.env);
   await assert.rejects(remoteDm(sender,target.session+'@target','x'),/active paired peer/);
+  const who = (...args) => execute(process.execPath, [runner, 'who', ...args], {env:{...process.env, ROOM_HOME:a.home, ROOM_LANG:'en'}});
+  assert.deepEqual(JSON.parse((await who('--json')).stdout).peers, [
+    {peer:'target', expires_at:new Date(0).toISOString(), error:'trust-expired'},
+  ]);
+  assert.match((await who()).stdout, /trust expired/);
+});
+
+test('a remote roster truncated before a duplicate alias cannot authorize alias routing', async t => {
+  const a = await machine(t, 'origin'), b = await machine(t, 'target');
+  await pair(a,b);
+  const sender = a.open('sender:test'), first = b.open('a:first');
+  first.catalog.rename('z-last');
+  const old = await remoteDm(sender, 'z-last@target', 'existing', {id:'existing'});
+  const db = new DatabaseSync(join(b.home, 'room.sqlite'));
+  try {
+    db.exec('BEGIN');
+    const peer = db.prepare('INSERT INTO peers VALUES (?)');
+    const enroll = db.prepare('INSERT INTO room_enrolled_sessions VALUES (?)');
+    for (let i = 0; i < 199; i++) {
+      peer.run('middle:' + i);
+      enroll.run('middle:' + i);
+    }
+    db.exec('COMMIT');
+  } finally { db.close(); }
+  const last = b.open('z:last');
+  const who = (...args) => execute(process.execPath, [runner, 'who', ...args], {
+    env: {...process.env, ROOM_HOME:a.home, ROOM_LANG:'en'},
+  });
+  const [roster] = JSON.parse((await who('--json')).stdout).peers;
+  assert.equal(roster.entries.length, 200);
+  assert.equal(roster.truncated, true);
+  assert.equal(roster.entries[0].label, 'z-last');
+  assert.ok(!roster.entries.some(e => e.address === 'z:last@target'));
+  assert.match((await who()).stdout, /partial roster/i);
+  await assert.rejects(remoteDm(sender, 'z-last@target', 'new'), /complete host:session/);
+  assert.equal((await remoteDm(sender, 'z-last@target', 'existing', {id:old.id})).code, 409);
+  assert.equal((await remoteDm(sender, 'z:last@target', 'full address')).stored, true);
+  assert.deepEqual(last.inbox().map(m => m.body), ['full address']);
+  assert.equal(first.inbox().length, 1);
 });
 
 test('a one-use grant permits exactly one incoming DM',async t=>{
   const a = await machine(t,'origin'), b = await machine(t,'target');
   await pair(a,b,{ttl_ms:60000,uses:1});
   const s=a.open('test:s'), r=b.open('test:r');
-  assert.equal((await remoteDm(s,'test:r@target','one',{id:'one'})).stored,true);
-  assert.equal((await remoteDm(s,'test:r@target','two',{id:'two'})).stored,false);
+  const sends = await Promise.all(['one','two'].map(id => remoteDm(s,'test:r@target',id,{id})));
+  assert.deepEqual(sends.map(result => result.stored).sort(), [false,true]);
   assert.equal(r.inbox().length,1);
 });
 
@@ -146,7 +300,7 @@ test('SAS pairing requires the inviter decision and records both machines only a
   } finally { closePairOffer(offer.id,b.env); await pending.catch(()=>{}); }
 });
 
-test('an authenticated link lost after request yields unknown and suppresses replay', async t=>{
+test('lost or contradictory receipts preserve uncertainty and suppress replay', async t=>{
   const a=await machine(t,'origin'), home=mkdtempSync(join(tmpdir(),'room-network-drop-'));
   const id=loadOrCreateIdentity({ROOM_HOME:home});
   let submitted=0;
@@ -154,34 +308,58 @@ test('an authenticated link lost after request yields unknown and suppresses rep
     socket.on('error',()=>{});
     try {
       const conn=await acceptSecure(socket,id,fp=>({paired:fp===a.identity.fingerprint,name:'drop'}));
-      await conn.channel.receive(1000);
+      const request = await conn.channel.receive(1000);
       submitted++;
-      conn.channel.destroy();
+      if (request.id === 'lost') conn.channel.destroy();
+      else {
+        conn.channel.send({ok:true, id:request.id, delivery:'queued', channel:'dm-'+'a'.repeat(40),
+          seq:1, stored:request.id === 'not-stored' ? false : null});
+        conn.channel.close();
+      }
     } catch { socket.destroy(); }
   });
   await new Promise((ok,fail)=>server.once('error',fail).listen(0,'127.0.0.1',ok));
   onCleanup(t,async()=>{await new Promise(ok=>server.close(ok));rmSync(home,{recursive:true,force:true});});
   trustPeer({key:id.publicKey,name:'drop',addr:'127.0.0.1:'+server.address().port},a.env);
   const sender=a.open('writer:one');
-  for(let i=0;i<2;i++) {
-    const result=await remoteDm(sender,'reader:two@drop','one request',{id:'same-id'});
-    assert.equal(result.stored,null);
-    assert.equal(result.wake,'unknown');
+  for (const id of ['lost', 'not-stored', 'uncertain']) {
+    for(let i=0;i<2;i++) {
+      const result=await remoteDm(sender,'reader:two@drop','one request',{id});
+      assert.equal(result.stored,null);
+      assert.equal(result.wake,'unknown');
+    }
   }
-  assert.equal(submitted,1);
+  assert.equal(submitted,3);
 });
 
 test('LAN CLI opts in on an ephemeral loopback port and releases it on down', async t=>{
   const home=mkdtempSync(join(tmpdir(),'room-lan-cli-'));
-  const env={...process.env,ROOM_HOME:home,LANG:'en_US.UTF-8'};
+  const env={...process.env,ROOM_HOME:home,ROOM_LANG:'en'};
   const cli=(...args)=>execute(process.execPath,[runner,...args],{env,timeout:30000});
   let start=false;
   try {
+    await assert.rejects(cli('status','extra'), /usage:/);
+    await assert.rejects(cli('up','--discover','--no-discover'), /usage:/);
+    assert.equal(JSON.parse((await cli('status','--json')).stdout).running,false);
+    const legacy = {pid:process.pid, port:12345, started_at:new Date().toISOString()};
+    writeDaemonState(legacy, env);
+    assert.equal(JSON.parse((await cli('status','--json')).stdout).daemon.pid, process.pid);
+    writeDaemonState({...legacy, process_identity:'0'}, env);
+    assert.equal(JSON.parse((await cli('status','--json')).stdout).running,false);
+    const beforeProcess = new Date('2000-01-01T00:00:00Z');
+    writeDaemonState({...legacy, started_at:beforeProcess.toISOString()}, env);
+    const oldLock = join(home, 'lan', 'daemon.lock');
+    fs.writeFileSync(oldLock, String(process.pid), {mode:0o600});
+    fs.utimesSync(oldLock, beforeProcess, beforeProcess);
     assert.equal(JSON.parse((await cli('status','--json')).stdout).running,false);
     start=true;
     await cli('up','--bind','127.0.0.1','--port','0','--no-discover');
     const state=JSON.parse((await cli('status','--json')).stdout).daemon;
+    assert.notEqual(state.pid, process.pid);
+    assert.equal(typeof state.process_identity, 'string');
     assert.equal(state.bind,'127.0.0.1');
+    assert.equal(loadLanConfig(env).port,0);
+    assert.equal(state.version,version);
     assert.ok(state.port>0);
     await cli('down'); start=false;
     assert.equal(JSON.parse((await cli('status','--json')).stdout).running,false);

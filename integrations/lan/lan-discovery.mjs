@@ -22,7 +22,7 @@ function discoveryTargets(env) {
         DISCOVERY_GROUP
     ];
 }
-function ipv4Interfaces() {
+export function localIpv4Addresses() {
     const out = [];
     for (const list of Object.values(networkInterfaces())){
         for (const addr of list ?? []){
@@ -47,9 +47,6 @@ function ipv4Broadcasts() {
         }
     }
     return out;
-}
-export function localIpv4Addresses() {
-    return ipv4Interfaces();
 }
 function parseJsonDatagram(msg) {
     if (msg.length > MAX_DATAGRAM) return null;
@@ -109,7 +106,7 @@ export function startDiscoveryResponder(info, env = process.env, log = ()=>{}) {
             port: discoveryPort(env),
             address: loopback ? "127.0.0.1" : "0.0.0.0"
         }, ()=>{
-            const ifaces = loopback ? [] : wildcard ? ipv4Interfaces() : [
+            const ifaces = loopback ? [] : wildcard ? localIpv4Addresses() : [
                 bind
             ];
             for (const iface of ifaces){
@@ -166,7 +163,7 @@ export function scanLan(options = {}, env = process.env) {
             });
             continue;
         }
-        const ifaces = ipv4Interfaces();
+        const ifaces = localIpv4Addresses();
         if (ifaces.length === 0) plans.push({
             target
         });

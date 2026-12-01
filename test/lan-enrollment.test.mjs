@@ -7,7 +7,7 @@ import { DatabaseSync } from '../lib/sqlite.mjs';
 import { Room } from '../lib/room.mjs';
 import { handleLanDm, lanWhoEntries } from '../integrations/lan/bridge.mjs';
 import { remoteDm } from '../integrations/lan/index.mjs';
-import { loadOrCreateIdentity, setPeerTerms, trustPeer } from '../integrations/lan/lan-store.mjs';
+import { consumePeerUse, findPeer, findPeerByFingerprint, loadOrCreateIdentity, setPeerTerms, trustPeer } from '../integrations/lan/lan-store.mjs';
 
 test('paired LAN access requires local enrollment, independently of old peers and automatic discovery', async t => {
   const home = mkdtempSync(join(tmpdir(), 'room-lan-enrollment-'));
@@ -61,6 +61,70 @@ test('paired LAN access requires local enrollment, independently of old peers an
   } finally { db.close(); local.close(); }
 });
 
+test('LAN admission requires the registered UUID spelling before consuming a grant', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'room-lan-uuid-'));
+  const registry = new Room(null, home);
+  const db = new DatabaseSync(join(home, 'room.sqlite'));
+  const stored = 'pi:DEADBEEF-AAAA-4BBB-8DDD-123456789ABC';
+  t.after(() => { db.close(); registry.close(); rmSync(home, {recursive:true, force:true}); });
+  db.prepare('INSERT INTO peers(address) VALUES(?)').run(stored);
+  db.prepare('INSERT INTO room_enrolled_sessions(address) VALUES(?)').run(stored);
+  const peer = {fingerprint:'a'.repeat(52)};
+  let uses = 0;
+  const deliver = to => handleLanDm({op:'dm-quiet', id:'legacy-uuid', from:'test:sender',
+    to, body:'legacy UUID'}, peer, 'en', {ROOM_HOME:home}, () => { uses++; return true; });
+  assert.deepEqual(await deliver(stored.toLowerCase()), {ok:false, error:'not-found'});
+  assert.equal(uses, 0);
+  const result = await deliver(stored);
+  assert.equal(uses, 1);
+  assert.equal(result.delivery, 'skipped');
+  assert.equal(db.prepare('SELECT recipient FROM messages WHERE id=?').get(result.id).recipient, stored);
+});
+
+test('finite LAN grants charge durable new messages and refund a confirmed rollback', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'room-lan-commit-grant-'));
+  const env = {ROOM_HOME:home};
+  const target = new Room('fixture:target', home);
+  t.after(() => { target.close(); rmSync(home, {recursive:true, force:true}); });
+  const identity = loadOrCreateIdentity(env);
+  const peer = trustPeer({key:identity.publicKey, name:'origin', terms:{uses_left:2}}, env);
+  const admissions = [];
+  const admit = replay => {
+    admissions.push(replay);
+    return replay ? Boolean(findPeerByFingerprint(peer.fingerprint, env)) : consumePeerUse(peer.fingerprint, env, true);
+  };
+  const send = (id, body='hello') => handleLanDm({op:'dm-quiet', id, body, from:'worker:origin',
+    to:target.session}, peer, 'en', env, admit);
+  const remaining = () => findPeer(peer.fingerprint, env).uses_left;
+  target.catalog.db.exec(`
+    CREATE TABLE commit_check (peer TEXT REFERENCES peers(address) DEFERRABLE INITIALLY DEFERRED);
+    CREATE TRIGGER fail_commit AFTER INSERT ON messages WHEN NEW.id='rollback' BEGIN
+      INSERT INTO commit_check VALUES ('fixture:missing');
+    END;
+  `);
+  assert.deepEqual(await send('rollback'), {ok:false, error:'not-stored'});
+  assert.deepEqual(admissions, [false]);
+  assert.equal(remaining(), 2);
+  assert.deepEqual(target.inbox(), []);
+
+  const first = await send('first');
+  assert.equal(first.delivery, 'skipped');
+  assert.deepEqual(await send('first'), first);
+  await send('first', 'conflicting body');
+  assert.deepEqual(admissions, [false, false, true]);
+  assert.equal(remaining(), 1);
+  const originalSend = Room.prototype.send;
+  t.mock.method(Room.prototype, 'send', async function(...args) {
+    const message = await originalSend.apply(this, args);
+    if (message.id === 'second') throw new Error('Lost the receipt after commit.');
+    return message;
+  });
+  assert.equal((await send('second')).delivery, 'skipped');
+  assert.equal(remaining(), 0);
+  assert.deepEqual(await send('first'), {ok:false, error:'unpaired'});
+  assert.deepEqual(target.inbox().map(m => m.id), ['first', 'second']);
+});
+
 test('revoked or expired trust cannot erase a prior LAN commit, or retarget its id', async t => {
   const home = mkdtempSync(join(tmpdir(),'room-lan-cached-receipt-'));
   const other = mkdtempSync(join(tmpdir(),'room-lan-local-fixture-'));
@@ -111,6 +175,11 @@ test('revoked or expired trust cannot erase a prior LAN commit, or retarget its 
     const uncertain=await remoteDm(sender,to+'@cached-peer','immutable body',opts);
     assert.equal(uncertain.stored,null);
     assert.equal(uncertain.wake,'unknown');
+    for (const invalid of [{...confirmed, stored:false}, {...confirmed, delivery:'invalid'}]) {
+      db.prepare('UPDATE messages SET detail=? WHERE id=?')
+        .run('Remote commit confirmed: ' + JSON.stringify(invalid),sent.id);
+      assert.equal((await remoteDm(sender,to+'@cached-peer','immutable body',opts)).stored,null);
+    }
     assert.equal(db.prepare('SELECT COUNT(*) n FROM messages').get().n,1);
   } finally { db.close(); sender.close(); }
 });

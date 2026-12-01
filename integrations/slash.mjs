@@ -15,8 +15,8 @@ export async function sendDirect(room, to, text, id, { noWake, local } = {}) {
 }
 
 export async function runRoomSlash(room, args = '') {
-  const input = args.trim();
-  const [, verb = '', rest = ''] = /^(\S+)(?:\s+([\s\S]+))?$/.exec(input) ?? [];
+  const input = args.trimStart();
+  const [, verb = '', rest = ''] = /^(\S+)(?:\s+([\s\S]*))?$/.exec(input) ?? [];
   if (verb === 'ask' && !rest) throw new Error('/room ask <任务>');
   if (verb === 'ask' || /^\p{Script=Han}/u.test(input)) {
     return { prompt: '请使用 Room 工具处理我的请求。\n\n' + (verb === 'ask' ? rest : input) };

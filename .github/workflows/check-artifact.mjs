@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createReadStream, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
@@ -31,6 +31,15 @@ try {
   assert.equal(result.stored, true);
   assert.equal(result.wake, 'skipped');
   assert.equal(JSON.parse(invoke('fixture:b', 'read', 'smoke-id', '--json')).body, 'native fixture');
+  if (process.platform !== 'win32') {
+    const alias = join(temporary, 'alias');
+    symlinkSync(temporary, alias);
+    env.ROOM_RUNTIME_CACHE = join(alias, 'runtime');
+    env.ROOM_AGY_BIN = join(temporary, 'agy');
+    writeFileSync(env.ROOM_AGY_BIN, '#!/bin/sh\nexit 0\n', {mode:0o700});
+    try { assert.equal(JSON.parse(invoke('fixture:a', 'agy', 'start', '--cwd', temporary)).ready, true); }
+    finally { assert.equal(JSON.parse(invoke('fixture:a', 'agy', 'stop')).running, false); }
+  }
 } finally {
   rmSync(temporary, {recursive: true, force: true});
 }

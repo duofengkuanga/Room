@@ -78,7 +78,7 @@ const childProgram = [
   'if(packet.type==="register"){received.client=packet.client_type;send({type:"registered",leader_protocol_version:mode==="old"?2:1,ready:false});send({type:"leader_ready"});continue;}',
   'const rpc=JSON.parse(packet.payload);if(rpc.method==="_x.ai/sessions/list"){',
   'const good={sessionId:uuid,resident:true,activity:"idle",origin:{kind:"local"},cwd:dir};',
-  'acp({id:rpc.id,result:{result:{sessions:[good,{...good,origin:{kind:"remote"}},{...good,resident:false}]}}});continue;}',
+  'acp({id:rpc.id,result:{result:{sessions:[good,...(mode==="duplicate"?[good]:[]),{...good,origin:{kind:"remote"}},{...good,resident:false}]}}});continue;}',
   'if(rpc.method!=="session/prompt"){unexpected++;continue;}',
   'prompts++;received.prompt=rpc.params;',
   'acp({id:800,method:"session/request_permission",params:{}});',
@@ -117,6 +117,10 @@ test('Grok leader adapter uses a resident same-user session and an exact correla
   const message={id:'job-1',sender:'review:a',recipient:'grok:'+uuid,body:'Review this patch.',reply_to:null};
   const roster=await listGrokSessions(options);
   assert.deepEqual(roster.sessions.map(s=>s.id),[uuid]);
+  await mode('duplicate');
+  assert.deepEqual((await listGrokSessions(options)).sessions,[]);
+  assert.equal((await deliverGrok(message,options)).delivery,'unavailable');
+  await mode('queued');
   assert.equal((await deliverGrok(message,options)).delivery,'queued');
   let observed=await mode('complete');
   assert.equal(observed.received.client,'room');

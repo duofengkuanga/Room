@@ -43,7 +43,10 @@ asset="room-$os-$arch"
 repo=duofengkuanga/Room
 
 valid_tag() {
-  printf '%s\n' "$1" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$' &&
+  number='(0|[1-9][0-9]*)'
+  pre="($number|[0-9]*[A-Za-z-][A-Za-z0-9-]*)"
+  build='[A-Za-z0-9-]+'
+  printf '%s\n' "$1" | LC_ALL=C grep -Eq "^v$number[.]$number[.]$number(-$pre([.]$pre)*)?([+]$build([.]$build)*)?$" &&
     [ "$(printf '%s' "$1" | wc -l | tr -d ' ')" = 0 ]
 }
 if [ -n "$version" ]; then
@@ -106,10 +109,10 @@ target_state() {
   [ ! -L "$target" ] || return 2
   [ -e "$target" ] || { echo missing; return; }
   [ -f "$target" ] || return 2
-  if [ "$(hash_file "$target")" = "$expected" ]; then echo same; else echo different; fi
+  if [ -x "$target" ] && [ "$(hash_file "$target")" = "$expected" ]; then echo same; else echo different; fi
 }
 state=$(target_state) || fail 'destination must be a regular file'
-if [ "$state" = different ] && [ "$replace" != 1 ]; then fail 'existing binary differs; use --replace'; fi
+if [ "$state" = different ] && [ "$replace" != 1 ]; then fail 'existing binary differs or is not executable; use --replace'; fi
 if [ "$state" != same ]; then
   stage_dir=$(mktemp -d "$destination/.room-install.XXXXXXXX")
   stage="$stage_dir/room"
@@ -121,11 +124,12 @@ if [ "$state" != same ]; then
     case "$state" in
       same) ;;
       different)
-        [ "$replace" = 1 ] || fail 'existing binary differs; use --replace'
+        [ "$replace" = 1 ] || fail 'existing binary differs or is not executable; use --replace'
         mv -f "$stage" "$destination/" ;;
       *) fail 'could not atomically install the executable in this directory' ;;
     esac
   fi
 fi
+[ -x "$target" ] || fail 'installed file is not executable; check the destination permissions'
 printf 'Room %s available at %s\n' "$version" "$target"
 if [ "$skills" = 1 ]; then "$target" skill install; fi

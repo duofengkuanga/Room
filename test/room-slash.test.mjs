@@ -19,10 +19,11 @@ test('the slash menu is read-only, and explicit sends and replies retain their a
     await assert.rejects(runRoomSlash(caller, 'dm "example:code reviewer missing closing quote'), /\/room dm/);
     assert.deepEqual(peer.inbox(), []);
 
-    const body = '请保留字面量 $(date)\n以及换行。';
+    const body = '请保留字面量 $(date)\n以及末尾空格和换行。  \n';
     await runRoomSlash(caller, 'dm "example:code reviewer" ' + body);
     const [request] = peer.inbox();
     assert.equal(request.body, body);
+    assert.equal((await runRoomSlash(caller, 'who  ')).text, (await runRoomSlash(caller, 'who')).text);
     assert.ok((await runRoomSlash(peer, 'inbox')).text.includes(request.id));
     await runRoomSlash(peer, 'reply ' + request.id + ' 收到');
     const [answer] = caller.inbox();

@@ -7,8 +7,9 @@ import { startDiscoveryResponder } from "./lan-discovery.mjs";
 import { clearDaemonState, daemonLogPath, findPeerByFingerprint, liveDaemonState, loadLanConfig, loadOrCreateIdentity, consumePeerUse, notePeerAddress, offerTerms, PAIR_REQUEST_WAIT_MS, redeemPairOffer, sanitizePeerLabel, settlePairRequest, submitPairRequest, trustPeer, writeDaemonState } from "./lan-store.mjs";
 import { fromB64 } from "./lan-crypto.mjs";
 import { PAIR_TOKEN_BYTES } from "./lan-crypto.mjs";
-import { acceptSecure } from "./lan-wire.mjs";
+import { acceptSecure, formatHostPort } from "./lan-wire.mjs";
 import { handleLanDm, lanWhoEntries } from "./bridge.mjs";
+import { processIdentity } from '../../lib/process-owner.mjs';
 import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { lanDir } from "./lan-store.mjs";
@@ -47,7 +48,7 @@ export function handleLanPair(req, client, config, identity, env = process.env) 
                 label: offer.label
             },
             ...client.port === null ? {} : {
-                addr: `${client.host}:${client.port}`
+                addr: formatHostPort(client.host, client.port)
             },
             terms: offerTerms(offer)
         }, env), env);
@@ -77,7 +78,7 @@ export async function handleLanPairRequest(req, client, config, identity, env = 
         error: "self"
     };
     const name = typeof req.name === "string" ? sanitizePeerLabel(req.name) ?? "peer" : "peer";
-    const addr = client.port === null ? undefined : `${client.host}:${client.port}`;
+    const addr = client.port === null ? undefined : formatHostPort(client.host, client.port);
     const submitted = submitPairRequest({
         fingerprint: client.fingerprint,
         key: client.key.toString("base64"),
@@ -163,12 +164,15 @@ class DailyQuota {
         const entry = this.used.get(key);
         const current = entry?.day === day ? entry.bytes : 0;
         if (current + bytes > this.limit) return "quota-exceeded";
-        if (!consumeGrant()) return "unpaired";
-        this.used.set(key, {
-            day,
-            bytes: current + bytes
-        });
-        return true;
+        const grant = consumeGrant();
+        if (!grant) return "unpaired";
+        return rolledBack => {
+            try {
+                if (!rolledBack) this.used.set(key, { day, bytes: current + bytes });
+            } finally {
+                if (typeof grant === 'function') grant(rolledBack);
+            }
+        };
     }
 }
 function daemonLogger(env) {
@@ -227,35 +231,23 @@ export async function startLanServer(input) {
             const req = await conn.channel.receive(peer !== null ? REQUEST_TIMEOUT_MS : UNPAIRED_REQUEST_TIMEOUT_MS);
             const op = typeof req?.op === "string" && /^[a-z-]{1,16}$/.test(req.op) ? req.op : "?";
             let reply;
-            if (op === "pair") {
+            if (op === 'pair' || op === 'pair-request') {
                 if (!pairLimiter.take(ip)) reply = {
                     ok: false,
                     error: "rate-limited"
                 };
                 else {
-                    reply = handleLanPair(req, {
-                        key: conn.clientKey,
-                        fingerprint: conn.clientFingerprint,
-                        host: ip,
-                        port: conn.clientPort
-                    }, config, identity, env);
-                }
-                log(`pair from ${ip} fp=${conn.clientFingerprint.slice(0, 16)}: ${reply.ok ? "paired" : String(reply.error)}`);
-            } else if (op === "pair-request") {
-                if (!pairLimiter.take(ip)) reply = {
-                    ok: false,
-                    error: "rate-limited"
-                };
-                else {
-                    reply = await handleLanPairRequest(req, {
+                    const client = {
                         key: conn.clientKey,
                         fingerprint: conn.clientFingerprint,
                         host: ip,
                         port: conn.clientPort,
                         sas: conn.sas
-                    }, config, identity, env);
+                    };
+                    reply = op === 'pair' ? handleLanPair(req, client, config, identity, env)
+                        : await handleLanPairRequest(req, client, config, identity, env);
                 }
-                log(`pair-request from ${ip} fp=${conn.clientFingerprint.slice(0, 16)}: ${reply.ok ? "paired" : String(reply.error)}`);
+                log(`${op} from ${ip} fp=${conn.clientFingerprint.slice(0, 16)}: ${reply.ok ? "paired" : String(reply.error)}`);
             } else if (peer === null || findPeerByFingerprint(conn.clientFingerprint, env) === null) {
                 reply = {
                     ok: false,
@@ -269,7 +261,7 @@ export async function startLanServer(input) {
                 };
                 log(`rate-limited ${op} from ${peer.label}`);
             } else {
-                if (conn.clientPort !== null) notePeerAddress(peer.fingerprint, `${ip}:${conn.clientPort}`, env);
+                if (conn.clientPort !== null) notePeerAddress(peer.fingerprint, formatHostPort(ip, conn.clientPort), env);
                 if (op === "ping") reply = {
                     ok: true,
                     name: config.name
@@ -280,8 +272,9 @@ export async function startLanServer(input) {
                     entries: await lanWhoEntries(env)
                 };
                 else if (op === "dm" || op === "dm-quiet") {
-                    reply = await handleLanDm(req, peer, input.lang, env, () =>
-                        quota.admit(peer.fingerprint, Buffer.byteLength(req.body, "utf8"), () => consumePeerUse(peer.fingerprint, env)));
+                    reply = await handleLanDm(req, peer, input.lang, env, replay =>
+                        replay ? findPeerByFingerprint(peer.fingerprint, env) !== null :
+                        quota.admit(peer.fingerprint, Buffer.byteLength(req.body, "utf8"), () => consumePeerUse(peer.fingerprint, env, true)));
                     log(`dm from ${peer.label}: ${reply.ok ? (reply.stored === null ? "unknown" : "stored") : String(reply.error)}`);
                 } else reply = {
                     ok: false,
@@ -348,6 +341,7 @@ export async function runLanDaemon(version, lang, env = process.env) {
     }, env, log) : null;
     writeDaemonState({
         pid: process.pid,
+        process_identity: processIdentity(process.pid),
         port: server.port,
         bind: config.bind,
         name: config.name,

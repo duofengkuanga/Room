@@ -13,16 +13,13 @@ export class LanClientError extends Error {
         this.name = "LanClientError";
     }
 }
-function listenPort(env) {
-    return liveDaemonState(env)?.port ?? null;
-}
 async function tryConnect(addrs, identity, expect, env, mismatches) {
     for (const addr of addrs){
         const parsed = parseHostPort(addr);
         if (parsed === null) continue;
         try {
             const conn = await connectSecure(parsed, identity, expect, {
-                listenPort: listenPort(env)
+                listenPort: liveDaemonState(env)?.port ?? null
             });
             return {
                 conn,
@@ -51,12 +48,17 @@ export async function connectPeer(peer, identity, env = process.env, options = {
     if (hit === null) {
         throw new LanClientError("offline", `peer ${peer.label} is not reachable`, mismatches);
     }
-    notePeerAddress(peer.fingerprint, hit.addr, env);
-    return hit.conn;
+    try {
+        notePeerAddress(peer.fingerprint, hit.addr, env);
+        return hit.conn;
+    } catch (error) {
+        hit.conn.channel.destroy();
+        throw error;
+    }
 }
 async function request(conn, body, timeoutMs) {
-    conn.channel.send(body);
     try {
+        conn.channel.send(body);
         const reply = await conn.channel.receive(timeoutMs);
         if (typeof reply !== "object" || reply === null || typeof reply.ok !== "boolean") {
             throw new LanProtocolError("bad-frame", "malformed reply");
@@ -83,7 +85,7 @@ export async function pairWithCode(code, identity, options, env = process.env) {
         const wanted = base32(prefix).slice(0, 12);
         addrs = found.filter((instance)=>instance.fingerprint.startsWith(wanted)).map((i)=>`${i.host}:${i.port}`).slice(0, 4);
         if (addrs.length === 0) {
-            throw new LanClientError("not-found", "no ocs instance with that pairing code answered on the LAN");
+            throw new LanClientError("not-found", "no Room instance with that pairing code answered on the LAN");
         }
     }
     const mismatches = [];
@@ -104,31 +106,32 @@ export async function pairWithCode(code, identity, options, env = process.env) {
         name: loadLanConfig(env).name
     }, LAN_REQUEST_TIMEOUT_MS);
     if (reply.ok !== true) throw new LanClientError(String(reply.error ?? "failed"), `pairing refused: ${String(reply.error)}`);
+    return savePairedPeer(hit, reply, options.label, env);
+}
+function savePairedPeer({conn, addr}, reply, label, env) {
     const peer = trustPeer({
-        key: hit.conn.serverKey,
-        name: typeof reply.name === "string" ? reply.name : hit.conn.serverName,
-        ...options.label === undefined ? {} : {
-            label: options.label
-        },
-        addr: hit.addr,
+        key: conn.serverKey,
+        name: typeof reply.name === 'string' ? reply.name : conn.serverName,
+        label,
+        addr,
         terms: replyTerms(reply)
     }, env);
-    return {
-        peer,
-        addr: hit.addr
-    };
+    return {peer, addr};
 }
-export function replyTerms(reply, now = Date.now()) {
-    const expires = typeof reply.expires_at === "string" ? Date.parse(reply.expires_at) : Number.NaN;
-    const uses = reply.uses;
-    return {
-        ...Number.isFinite(expires) && expires > now ? {
-            expires_at: new Date(expires).toISOString()
-        } : {},
-        ...Number.isInteger(uses) && uses > 0 && uses <= 1000 ? {
-            uses_left: uses
-        } : {}
-    };
+export function replyTerms(reply) {
+    const terms = {};
+    if (reply.expires_at !== undefined) {
+        const expires = typeof reply.expires_at === 'string' ? Date.parse(reply.expires_at) : NaN;
+        if (!Number.isFinite(expires)) throw new LanProtocolError('bad-frame', 'invalid pairing expiry');
+        terms.expires_at = new Date(expires).toISOString();
+    }
+    if (reply.uses !== undefined) {
+        if (!Number.isSafeInteger(reply.uses) || reply.uses < 0 || reply.uses > 1000) {
+            throw new LanProtocolError('bad-frame', 'invalid pairing use limit');
+        }
+        terms.uses_left = reply.uses;
+    }
+    return terms;
 }
 export const PAIR_TARGET_RE = /^[a-z2-7]{16,52}$/;
 export async function pairByRequest(target, identity, options, env = process.env) {
@@ -164,19 +167,7 @@ export async function pairByRequest(target, identity, options, env = process.env
         const code = reply.error === "unpaired" ? "old-peer" : typeof reply.error === "string" && /^[a-z-]{1,32}$/.test(reply.error) ? reply.error : "failed";
         throw new LanClientError(code, `pairing refused: ${code}`);
     }
-    const peer = trustPeer({
-        key: hit.conn.serverKey,
-        name: typeof reply.name === "string" ? reply.name : hit.conn.serverName,
-        ...options.label === undefined ? {} : {
-            label: options.label
-        },
-        addr: hit.addr,
-        terms: replyTerms(reply)
-    }, env);
-    return {
-        peer,
-        addr: hit.addr
-    };
+    return savePairedPeer(hit, reply, options.label, env);
 }
 export function cleanText(value, max) {
     return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, max);
@@ -197,7 +188,8 @@ export async function remoteWho(peer, identity, env = process.env) {
     }
     const clean = (value, max)=>typeof value === "string" ? cleanText(value, max) : undefined;
     const entries = [];
-    for (const raw of reply.entries.slice(0, 200)){
+    const visible = reply.entries.slice(0, 200);
+    for (const raw of visible){
         const e = raw;
         if (!raw || typeof raw !== "object" || typeof e.address !== "string" || e.address.startsWith("lan:")) continue;
         let address;
@@ -223,6 +215,7 @@ export async function remoteWho(peer, identity, env = process.env) {
     }
     return {
         name: clean(reply.name, 64) ?? peer.name,
+        ...(reply.truncated === true || visible.length < reply.entries.length ? {truncated:true} : {}),
         entries
     };
 }

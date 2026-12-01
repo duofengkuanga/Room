@@ -1,16 +1,15 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from "node:path";
-import { lanDir } from "./lan-store.mjs";
-import { readFileSync } from "node:fs";
 import { lanMessages } from "./i18n-lan.mjs";
 import { encodePairingCode, fingerprintDigest, formatSas, shortFingerprint } from "./lan-crypto.mjs";
 import { LAN_DAEMON_COMMAND, LAN_DAEMON_ENV_STRIP } from "./lan-daemon.mjs";
 import { autostartPlan, autostartState, disableAutostart, enableAutostart } from "./lan-autostart.mjs";
 import { localIpv4Addresses, scanLan } from "./lan-discovery.mjs";
+import { formatHostPort } from './lan-wire.mjs';
 import { LanClientError, pairByRequest, pairWithCode, PAIR_TARGET_RE, remoteWho } from "./lan-client.mjs";
-import { activePeers, createPairOffer, decidePairRequest, DEFAULT_PEER_GRANT, grantTerms, peerActive, peerExpiringSoon, peerInactiveReason, setPeerTerms, daemonLogPath, closePairOffer, findPeer, liveDaemonState, listPeers, loadLanConfig, loadOrCreateIdentity, loadPairOffer, openPairOffers, PAIR_OFFER_TTL_MS, PEER_LABEL_RE, removePeer, saveLanConfig, LanStateError } from "./lan-store.mjs";
+import { createPairOffer, decidePairRequest, DEFAULT_PEER_GRANT, grantTerms, peerActive, peerExpiringSoon, peerInactiveReason, setPeerTerms, daemonLogPath, closePairOffer, findPeer, lanDir, liveDaemonState, listPeers, loadLanConfig, loadOrCreateIdentity, loadPairOffer, openPairOffers, PAIR_OFFER_TTL_MS, PEER_LABEL_RE, removePeer, saveLanConfig, LanStateError } from "./lan-store.mjs";
 function flagString(ctx, name) {
     const value = ctx.flags.get(name);
     return typeof value === "string" ? value : undefined;
@@ -49,13 +48,12 @@ export function expiringNote(lang, peer, now = Date.now()) {
     if (!peerExpiringSoon(peer, now)) return null;
     return lanMessages(lang).peerExpiringSoon(peer.label, formatSpan(Date.parse(peer.expires_at) - now), formatStamp(peer.expires_at));
 }
-function rejectedMessage(lang, peer, prefixed = true) {
+function rejectedMessage(lang, peer) {
     let me = "?";
     try {
         me = loadLanConfig().name;
     } catch  {}
-    const text = lanMessages(lang).rejectedByPeer(peer.label, me);
-    return prefixed ? `lan: ${text}` : text;
+    return lanMessages(lang).rejectedByPeer(peer.label, me);
 }
 const DURATION_RE = /^(\d{1,4})(m|h|d)$/;
 const DURATION_UNIT_MS = {
@@ -99,16 +97,6 @@ function describeTerms(lang, terms, now = Date.now()) {
     if (terms.uses_left !== undefined) parts.push(terms.uses_left > 0 ? L.termsUses(terms.uses_left) : L.termsUsedUp);
     return parts.length === 0 ? L.termsForever : parts.join(L.termsJoin);
 }
-function describeGrant(lang, grant) {
-    return describeTerms(lang, grantTerms(grant));
-}
-function describeClientError(ctx, peer, error) {
-    const L = lanMessages(ctx.lang);
-    if (error instanceof LanClientError && error.mismatches.length > 0) {
-        return L.keyMismatch(peer, error.mismatches.join(", "));
-    }
-    return L.offline(peer, error instanceof Error ? error.message : String(error));
-}
 async function lanUp(ctx) {
     const L = lanMessages(ctx.lang);
     const running = liveDaemonState();
@@ -130,6 +118,7 @@ async function lanUp(ctx) {
         if (!PEER_LABEL_RE.test(name)) ctx.fail(L.badLabel(name));
         config.name = name;
     }
+    if (ctx.flags.has("no-discover") && ctx.flags.has("discover")) ctx.fail(L.usage);
     if (ctx.flags.has("no-discover")) config.discover = false;
     if (ctx.flags.has("discover")) config.discover = true;
     saveLanConfig(config);
@@ -187,7 +176,9 @@ function lanStatus(ctx) {
     const L = lanMessages(ctx.lang);
     const state = liveDaemonState();
     const id = identity(ctx);
-    const peers = guarded(ctx, ()=>activePeers());
+    const allPeers = guarded(ctx, ()=>listPeers());
+    const now = Date.now();
+    const peers = allPeers.filter(peer => peerActive(peer, now));
     const offers = openPairOffers();
     if (ctx.flags.has("json")) {
         console.log(JSON.stringify({
@@ -218,7 +209,7 @@ function lanStatus(ctx) {
     }));
     console.log(L.statusIdentity(id.fingerprint));
     console.log(L.statusPeers(peers.length));
-    const inactive = guarded(ctx, ()=>listPeers()).length - peers.length;
+    const inactive = allPeers.length - peers.length;
     if (inactive > 0) console.log(L.statusInactivePeers(inactive));
     if (offers.length > 0) console.log(L.statusOffers(offers.length));
     const plan = autostartPlan(process.platform, ctx.selfCommand);
@@ -275,18 +266,21 @@ async function lanPairIssue(ctx) {
         grant
     });
     const minutes = Math.round(PAIR_OFFER_TTL_MS / 60000);
-    const addrs = localIpv4Addresses().filter((ip)=>!ip.startsWith("169.254.")).map((ip)=>`${ip}:${state.port}`);
+    const hosts = !state.bind || state.bind === '0.0.0.0' || state.bind === '::'
+        ? localIpv4Addresses().filter(ip => !ip.startsWith('169.254.')) : [state.bind];
+    const addrs = hosts.map(host => formatHostPort(host, state.port));
+    const terms = describeTerms(ctx.lang, grantTerms(grant));
     if (mode === "code") {
         const code = encodePairingCode(fingerprintDigest(id.publicKey), token);
         console.log(L.pairIssued(code, minutes));
         if (addrs.length > 0) console.log(L.pairAddrHint(addrs.join(", ")));
-        console.log(L.pairTermsLine(describeGrant(ctx.lang, grant)));
+        console.log(L.pairTermsLine(terms));
     } else {
         console.log(L.pairInvite({
             name: state.name,
             target: id.fingerprint.slice(0, 20),
             addrs,
-            terms: describeGrant(ctx.lang, grant),
+            terms,
             minutes
         }));
     }
@@ -489,143 +483,69 @@ function lanUnpair(ctx, query) {
     removePeer(peer.fingerprint);
     console.log(lanMessages(ctx.lang).unpaired(peer.label));
 }
-export const LAN_LOOKUP_TIMEOUT_MS = 3000;
-export async function findLanAgents(address, options = {}) {
-    let peers;
-    try {
-        peers = options.peers ?? activePeers();
-    } catch  {
-        return [];
-    }
-    if (peers.length === 0) return [];
-    const who = options.who ?? (()=>{
-        const id = loadOrCreateIdentity();
-        return (peer)=>remoteWho(peer, id);
-    })();
-    const wanted = address.toLowerCase();
-    const lookups = peers.map(async (peer)=>{
-        try {
-            const roster = await who(peer);
-            return roster.entries.some((entry)=>entry.address.toLowerCase() === wanted) ? [
-                `${address}@${peer.label}`
-            ] : [];
-        } catch  {
-            return [];
-        }
-    });
-    const timeout = new Promise((resolve)=>{
-        const timer = setTimeout(()=>resolve([]), options.timeoutMs ?? LAN_LOOKUP_TIMEOUT_MS);
-        timer.unref?.();
-    });
-    const settled = [];
-    await Promise.race([
-        Promise.all(lookups.map((lookup)=>lookup.then((hit)=>{
-                settled.push(hit);
-            }))),
-        timeout
-    ]);
-    return settled.flat().sort();
-}
 function isRejected(error) {
     return error instanceof LanClientError && error.code === "unpaired";
 }
-async function whoJsonRow(peer, id) {
-    const expires = peer.expires_at === undefined ? {} : {
-        expires_at: peer.expires_at
-    };
-    if (!peerActive(peer)) {
-        return {
-            peer: peer.label,
-            ...expires,
-            error: peerInactiveReason(peer) === "expired" ? "trust-expired" : "trust-used-up"
-        };
-    }
-    try {
-        const who = await remoteWho(peer, id);
-        return {
-            peer: peer.label,
-            ...expires,
-            name: who.name,
-            entries: who.entries.map((entry)=>({
-                    ...entry,
-                    address: `${entry.address}@${peer.label}`
-                }))
-        };
-    } catch (error) {
-        return {
-            peer: peer.label,
-            ...expires,
-            error: isRejected(error) ? "rejected" : "unavailable"
-        };
-    }
-}
-export async function lanWhoJson() {
-    const peers = listPeers();
+async function queryRosters(peers, now) {
     if (peers.length === 0) return [];
     const id = loadOrCreateIdentity();
-    return Promise.all(peers.map((peer)=>whoJsonRow(peer, id)));
+    return Promise.all(peers.map(async peer => {
+        const inactive = peerInactiveReason(peer, now);
+        if (inactive) return {peer, inactive};
+        try {
+            return {peer, who: await remoteWho(peer, id)};
+        } catch (error) {
+            return {peer, error};
+        }
+    }));
+}
+function whoJsonRow({peer, inactive, who, error}) {
+    const row = {peer: peer.label};
+    if (peer.expires_at !== undefined) row.expires_at = peer.expires_at;
+    if (inactive) return {...row, error: inactive === 'expired' ? 'trust-expired' : 'trust-used-up'};
+    if (!who) return {...row, error: isRejected(error) ? 'rejected' : 'unavailable'};
+    return {
+        ...row, ...who,
+        entries: who.entries.map(entry => ({...entry, address: `${entry.address}@${peer.label}`}))
+    };
+}
+export async function lanWhoJson() {
+    return (await queryRosters(listPeers(), Date.now())).map(whoJsonRow);
 }
 export async function printLanWho(ctx, only) {
     const L = lanMessages(ctx.lang);
     let peers;
     try {
-        peers = only === undefined ? listPeers() : [
-            only
-        ];
+        peers = only === undefined ? listPeers() : [only];
     } catch (error) {
         ctx.fail(L.stateError(error instanceof Error ? error.message : String(error)));
     }
-    if (peers.length === 0) {
-        console.log(ctx.flags?.has("json") ? JSON.stringify({
-            v: 1,
-            peers: []
-        }) : L.whoNoPeers);
-        return;
-    }
-    const id = loadOrCreateIdentity();
-    if (ctx.flags?.has("json")) {
-        console.log(JSON.stringify({
-            v: 1,
-            peers: await Promise.all(peers.map((peer)=>whoJsonRow(peer, id)))
-        }));
-        return;
-    }
     const now = Date.now();
-    const results = await Promise.all(peers.map(async (peer)=>{
-        if (!peerActive(peer, now)) return {
-            peer,
-            inactive: true
-        };
-        try {
-            return {
-                peer,
-                who: await remoteWho(peer, id)
-            };
-        } catch (error) {
-            return {
-                peer,
-                error
-            };
-        }
-    }));
-    for (const result of results){
-        if ("inactive" in result) {
-            const p = result.peer;
-            console.log(peerInactiveReason(p, now) === "expired" ? L.whoExpired(p.label, formatStamp(p.expires_at)) : L.whoUsedUp(p.label));
+    const results = await queryRosters(peers, now);
+    if (ctx.flags?.has("json")) {
+        console.log(JSON.stringify({v: 1, peers: results.map(whoJsonRow)}));
+        return;
+    }
+    if (results.length === 0) console.log(L.whoNoPeers);
+    for (const {peer, inactive, who, error} of results) {
+        if (inactive) {
+            console.log(inactive === 'expired' ? L.whoExpired(peer.label, formatStamp(peer.expires_at)) : L.whoUsedUp(peer.label));
             continue;
         }
-        const note = expiringNote(ctx.lang, result.peer, now);
+        const note = expiringNote(ctx.lang, peer, now);
         if (note !== null) console.log(note);
-        if ("error" in result) {
-            const e = result.error;
-            console.log(e instanceof LanClientError && e.mismatches.length > 0 ? L.keyMismatch(result.peer.label, e.mismatches.join(", ")) : isRejected(e) ? L.whoRejected(result.peer.label, rejectedMessage(ctx.lang, result.peer, false)) : L.whoOffline(result.peer.label, e instanceof Error ? e.message : String(e)));
+        if (!who) {
+            if (error instanceof LanClientError && error.mismatches.length) console.log(L.keyMismatch(peer.label, error.mismatches.join(', ')));
+            else if (isRejected(error)) console.log(L.whoRejected(peer.label, rejectedMessage(ctx.lang, peer)));
+            else console.log(L.whoOffline(peer.label, error instanceof Error ? error.message : String(error)));
             continue;
         }
-        console.log(L.whoHeader(result.peer.label, result.who.name));
-        if (result.who.entries.length === 0) console.log(L.whoEmpty);
-        for (const e of result.who.entries){
-            console.log(L.whoEntry(`${e.address}@${result.peer.label}`, e.kind, e.status ?? "", e.label ?? ""));
+        console.log(L.whoHeader(peer.label, who.name));
+        if (who.entries.length === 0) console.log(L.whoEmpty);
+        for (const e of who.entries) {
+            console.log(L.whoEntry(`${e.address}@${peer.label}`, e.kind, e.status ?? '', e.label ?? ''));
         }
+        if (who.truncated) console.log(L.whoTruncated);
     }
 }
 export async function cmdLan(ctx) {
@@ -638,7 +558,7 @@ export async function cmdLan(ctx) {
             ...extra
         ].join(""));
     }
-    if (extra.length > 0) ctx.fail(L.usage);
+    if (extra.length > 0 || (arg !== undefined && ['reject', 'up', 'down', 'status', 'peers', 'scan'].includes(sub))) ctx.fail(L.usage);
     switch(sub){
         case "reject":
             return lanDecide(ctx, false, "");

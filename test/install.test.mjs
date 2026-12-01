@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,13 +11,13 @@ const windows = process.platform === 'win32';
 const script = fileURLToPath(new URL(windows ? '../install.ps1' : '../install.sh', import.meta.url));
 const tag = 'v0.3.1';
 
-function installer(t) {
+function installer(t, releaseTag = tag) {
   const root = mkdtempSync(join(tmpdir(), 'room-offline-install-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const release = join(root,'release'), prefix = join(root,'installation with spaces'), marker = join(root,'calls');
   const asset = 'room-' + process.platform + '-' + process.arch + (windows ? '.exe' : '');
-  mkdirSync(join(release,tag), { recursive: true });
-  const source = join(release,tag,asset);
+  mkdirSync(join(release,releaseTag), { recursive: true });
+  const source = join(release,releaseTag,asset);
   const contents = Buffer.from('#!/bin/sh\nprintf "%s\\n" "$*" >> "$ROOM_TEST_LOG"\n');
   const digest = createHash('sha256').update(contents).digest('hex');
   writeFileSync(source, contents);
@@ -61,6 +61,19 @@ test('offline installer verifies bytes before installing and preserves unrelated
   assert.deepEqual(readFileSync(s.target),s.contents);
 });
 
+test('installer accepts prerelease and build identifiers together and rejects malformed tags', t => {
+  const version = '1.2.3-rc.4+build.007';
+  const s = installer(t, 'v' + version);
+  const env = {ROOM_INSTALL_DIR:s.prefix, ROOM_ASSET_DIR:s.release};
+  const valid = s.run([], {...env, ROOM_VERSION:version});
+  assert.equal(valid.status, 0, valid.stderr);
+  for (const value of ['01.2.3', '1.2.3-00', '1.2.3-rc..2', '1.2.3+foo_bar', '1.2.3-rc/4']) {
+    const invalid = s.run([], {...env, ROOM_VERSION:value});
+    assert.notEqual(invalid.status, 0, value);
+    assert.match(invalid.stderr, /invalid release tag/i);
+  }
+});
+
 test('POSIX skills require opt-in and release tag paths are validated', {skip:windows}, t => {
   const s=installer(t);
   const env={ROOM_INSTALL_DIR:s.prefix,ROOM_ASSET_DIR:s.release,ROOM_VERSION:tag};
@@ -69,6 +82,13 @@ test('POSIX skills require opt-in and release tag paths are validated', {skip:wi
   assert.equal(readFileSync(s.marker,'utf8'),'skill install\n');
   assert.equal(s.run(['--binary-only'],{...env,ROOM_INSTALL_SKILLS:'1'}).status,0);
   assert.equal(readFileSync(s.marker,'utf8'),'skill install\n');
+  chmodSync(s.target,0o600);
+  const refused=s.run(['--binary-only'],env);
+  assert.notEqual(refused.status,0);
+  assert.match(refused.stderr,/not executable.*--replace/);
+  const repaired=s.run(['--replace','--with-skills'],env);
+  assert.equal(repaired.status,0,repaired.stderr);
+  assert.equal(readFileSync(s.marker,'utf8'),'skill install\nskill install\n');
   assert.notEqual(s.run([],{...env,ROOM_VERSION:'../bad'}).status,0);
 });
 

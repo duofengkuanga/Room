@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Room } from '../lib/room.mjs';
-import { dmChannel, batchBody } from '../lib/channels.mjs';
+import { Channels, dmChannel, batchBody } from '../lib/channels.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'room-channel-'));
@@ -24,6 +24,10 @@ test('channel fanout uses one post, deduplicates registered mentions and replies
   const post = await a.channels.send('dev', body, {id:'request'});
   assert.equal(post.seq, 1);
   assert.deepEqual(post.deliveries.map(x => x.recipient), [b.session, c.session]);
+  assert.deepEqual(a.channels.read('dev', {peek:true})[0].delivery, [
+    {to:b.session, status:'stored'}, {to:c.session, status:'stored'},
+  ]);
+  assert.ok(!Object.hasOwn(b.channels.read('dev', {peek:true})[0], 'delivery'));
   const repeat = await a.channels.send('dev',body,{id:'request'});
   assert.deepEqual(repeat.deliveries.map(m=>m.id),post.deliveries.map(m=>m.id));
   const notification = b.take();
@@ -64,6 +68,20 @@ test('silent records, explicit targets, batch and per-recipient outbox idempoten
   assert.throws(()=>batchBody(join(dir,'batch')),/non-empty/);
 });
 
+test('unread threads report the last visible post in each channel', async t => {
+  const {a,b,c} = fixture(t);
+  const other = await a.channels.send('ops', 'another @tool:b');
+  await a.channels.send('dev', 'first @tool:b');
+  const latest = await c.channels.send('dev', 'second @tool:b');
+  await a.channels.send('dev', 'no mention');
+  await b.channels.send('dev', 'own post');
+
+  assert.deepEqual(b.channels.inbox().map(row => ({ ...row })), [
+    { channel: 'dev', unread: 2, lastSeq: 2, lastFrom: c.session, lastAt: latest.ts },
+    { channel: 'ops', unread: 1, lastSeq: 1, lastFrom: a.session, lastAt: other.ts },
+  ]);
+});
+
 test('DM historical logs, cursors and quiet replies are confined to the same participants', async t => {
   const {a,b,outsider}=fixture(t);
   const first=await a.send(b.session,'message one','one',{noWake:true});
@@ -99,6 +117,11 @@ test('watch starts at the tail, supports cancellation and does not advance a rea
   abort.abort();
   assert.equal((await watcher.next()).done,true);
   assert.equal(b.channels.read('dev').length,2);
+  const replayAbort = new AbortController();
+  const replay = b.channels.watch('dev', {since: 0, signal: replayAbort.signal});
+  assert.equal((await replay.next()).value.seq, 1);
+  replayAbort.abort();
+  assert.equal((await replay.next()).done, true);
 });
 
 test('legacy messages gain symmetric private channels with intact reply pointers', t => {
@@ -108,10 +131,31 @@ test('legacy messages gain symmetric private channels with intact reply pointers
     db.prepare('INSERT INTO messages(id,sender,recipient,body) VALUES(?,?,?,?)').run('old-a',a.session,b.session,'old');
     db.prepare('INSERT INTO messages(id,sender,recipient,body,reply_to) VALUES(?,?,?,?,?)').run('old-b',b.session,a.session,'answer','old-a');
   } finally { db.close(); }
+  const legacy = b.inbox().find(message => message.id === 'old-a');
+  assert.equal(legacy.body, 'old');
+  assert.ok(!Object.hasOwn(legacy, 'channel'));
   const later=new Room(outsider.session,dir);
   try { assert.deepEqual(later.channels.inbox(),[]); } finally { later.close(); }
   const history=a.channels.read(dmChannel(a.session,b.session));
   assert.deepEqual(history.map(m=>[m.seq,m.id,m.reply_to]),[[1,'old-a',undefined],[2,'old-b',1]]);
+});
+
+test('flat mailbox adoption bootstraps existing rows and tracks late legacy inserts by ID', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE messages (id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, body TEXT,
+    created_at TEXT, reply_to TEXT, delivery TEXT, detail TEXT)`);
+  const insert = db.prepare("INSERT INTO messages(rowid,id,sender,recipient,body,created_at,delivery) VALUES(?,?,'old:a','old:b','text','2026-11-26','stored')");
+  insert.run(40, 'before-upgrade');
+  new Channels(db, 'old:b');
+  const pending = db.prepare('SELECT message_id FROM room_flat_pending ORDER BY message_id');
+  assert.deepEqual(pending.all(), []);
+  insert.run(5, 'late');
+  insert.run(60, 'removed');
+  db.prepare("DELETE FROM messages WHERE id='removed'").run();
+  const reopened = new Channels(db, 'old:b');
+  assert.deepEqual(reopened.read(dmChannel('old:a','old:b'), {peek:true}).map(m => m.id), ['before-upgrade','late']);
+  assert.deepEqual(pending.all(), []);
 });
 
 test('fanout survives a committed claim with unknown outcome and a process restart', async t => {

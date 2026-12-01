@@ -8,7 +8,7 @@ room dm <peer> <text> | send <channel> <text> [--reply-to N] | reply <message-id
 room read <message-id|channel> [--since N] [--peek] | watch <channel> | inbox [--json]
 room stats [channel] | activity idle|busy|offline | notify-when-idle <peer>
 room peers | join | take | sessions | codex-sessions [--limit N]
-room doctor [--fix] | skill install | upgrade [--check] | version
+room doctor [--fix] | skill install | upgrade [--check | --apply] [--json] | version
 room lan <action> | agy <action> | cmux join|list|leave
 room activity busy --endpoint <loopback-ws-url> --turn-id <native-turn>
 Use --human for terminal output or --json for machine-readable receipts.`;
@@ -40,6 +40,7 @@ const boolFlags = [
   'notify-when-idle',
   'fix',
   'check',
+  'apply',
   'channel'
 ];
 const flags = Object.fromEntries([
@@ -55,7 +56,6 @@ function showPost(row, includeSelf) {
   const body = row.self && !includeSelf ? '(own message)' : terminal(row.body);
   console.log('#' + terminal(row.channel) + ' ' + row.seq + ' ' + terminal(row.from) + ' ' + body);
 }
-let jsonOutput = false;
 function exact(args, n) {
   if (args.length !== n) throw new Error(usage);
 }
@@ -64,16 +64,6 @@ function number(value, min) {
   const n = Number(value);
   if (!Number.isSafeInteger(n) || n < min) throw new Error('Invalid numeric option: ' + value);
   return n;
-}
-function wakeState(msg) {
-  return (
-    { stored: 'parked', queued: 'accepted', submitted: 'accepted', unavailable: 'failed' }[msg.delivery] ??
-    msg.delivery
-  );
-}
-function worst(states) {
-  const order = ['unknown', 'failed', 'parked', 'deferred', 'accepted', 'skipped', 'none'];
-  return order.find((s) => states.includes(s)) ?? 'none';
 }
 function source(override) {
   const native = currentSession();
@@ -113,11 +103,11 @@ async function main() {
     values: v,
     positionals: [command, ...args]
   } = parseArgs({ args: raw, options: flags, allowPositionals: true });
-  jsonOutput = Boolean(v.json);
   const human = !v.json && (v.human || process.stdout.isTTY);
   if (v.help) return console.log(usage);
+  if (v.apply && command !== 'upgrade') throw new Error('--apply requires room upgrade.');
   const { version, doctor, installSkills, upgrade, codexHistory } = await import('../lib/maintenance.mjs');
-  if (command === 'version' || raw[0] === '--version')
+  if (command === 'version')
     return v.json ? out({ name: 'room', version }) : console.log(version);
   if (command === 'skill') {
     if (args.length !== 1 || args[0] !== 'install') throw new Error('Use room skill install.');
@@ -125,7 +115,8 @@ async function main() {
   }
   if (command === 'upgrade') {
     exact(args, 0);
-    const check = Boolean(v.check || v.json);
+    if (v.check && v.apply) throw new Error('Choose --check or --apply.');
+    const check = Boolean(v.check || (v.json && !v.apply));
     try { return out(await upgrade(check)); }
     catch(error) {
       if (!check) throw error;
@@ -140,8 +131,9 @@ async function main() {
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major < 22 || (major === 22 && minor < 19)) throw new Error('Room requires Node.js 22.19 or later.');
   const { Room } = await import('../lib/room.mjs');
-  const { batchBody } = await import('../lib/channels.mjs');
-  const room = new Room(source(v.as));
+  const { batchBody, wakeState } = await import('../lib/channels.mjs');
+  const session = source(v.as);
+  const room = new Room(session);
   try {
     const catalog = room.catalog;
     if (v.as && room.session !== 'human:' + v.as && catalog.resolve(v.as) !== room.session) {
@@ -189,9 +181,8 @@ async function main() {
         if (v.endpoint || v['turn-id']) {
           if (args[0] !== 'busy' || !v.endpoint || !v['turn-id'])
             throw new Error('Use activity busy --endpoint <url> --turn-id <id>.');
-          return out(await room.reportTurn({ endpoint: v.endpoint, turnId: v['turn-id'] }));
+          return out(room.reportTurn({ endpoint: v.endpoint, turnId: v['turn-id'] }));
         }
-        if (args[0] === 'idle' && room.session.startsWith('codex:')) await room.reportTurn(null);
         return out(await catalog.activity(args[0]));
       case 'doctor':
         exact(args, 0);
@@ -207,11 +198,11 @@ async function main() {
         return out(room.take());
       case 'read': {
         exact(args, 1);
-        if (!v.channel && !v.peek && v.since === undefined) {
+        if (session && !v.channel && !v.peek && v.since === undefined) {
           try {
             return out(room.read(args[0]));
           } catch (error) {
-            if (error.message !== 'Message not found in this session.') throw error;
+            if (error.code !== 'ROOM_MESSAGE_NOT_FOUND') throw error;
           }
         }
         const rows = room.channels.read(args[0], { since: number(v.since, 0), peek: v.peek });
@@ -266,32 +257,32 @@ async function main() {
       throw new Error('Channel addressing options require send <channel>.');
     if (v['codex-source']) {
       const src = catalog.resolve(v['codex-source']);
-      if (!src || src !== room.session) throw new Error('Select the current Codex source session.');
+      if (!src?.startsWith('codex:') || src !== room.session) throw new Error('Select the current Codex source session.');
     }
-    let result, wake;
+    let result;
     if (remote) {
       const { remoteDm } = await import('../integrations/lan/index.mjs');
       result = await remoteDm(room, target, body, opts);
-      wake = result.wake ?? wakeState(result);
-    } else if (direct || command === 'reply') {
-      let to = direct ? catalog.resolve(target) : null;
-      if (direct && (!to || !room.peers().includes(to)) && /^(?:codex[-:]|[a-f0-9]{8}-)/i.test(target)) {
+    } else if (command === 'reply') {
+      result = await room.reply(target, body, v.id, opts);
+    } else if (direct) {
+      let to = catalog.resolve(target);
+      if (/^(?:codex[-:]|[a-f0-9]{8}-)/i.test(target) && (!to || !room.peers().includes(to))) {
         catalog.discoverCodex();
         to = catalog.resolve(target);
       }
-      if (direct && (!to || !room.peers().includes(to)) && /^grok[-:]/i.test(target)) {
+      if (/^grok[-:]/i.test(target) && (!to || !room.peers().includes(to))) {
         await catalog.discoverGrok();
         to = catalog.resolve(target);
       }
-      if (direct && !to) throw new Error('Unknown recipient: ' + target);
-      if (v['notify-when-idle'] && direct && to === room.session)
+      if (!to) throw new Error('Unknown recipient: ' + target);
+      if (v['notify-when-idle'] && to === room.session)
         throw new Error('Choose another session for idle notifications.');
       if (command === 'dm' && target.includes(':') && !target.startsWith('lan:')) {
         result = await room.parkDm(to,body,v.id,opts);
       } else {
-        result = direct ? await room.send(to, body, v.id, opts) : await room.reply(target, body, v.id, opts);
+        result = await room.send(to, body, v.id, opts);
       }
-      wake = wakeState(result);
     } else {
       const extraTargets = [];
       if (v.codex) {
@@ -304,12 +295,8 @@ async function main() {
         replyTo: number(v['reply-to'], 1),
         extraTargets
       });
-      wake = worst([
-        ...result.deliveries.map(wakeState),
-        ...(!v['no-wake'] && result.unmatched?.length ? ['failed'] : []),
-        ...(v['no-wake'] ? ['skipped'] : [])
-      ]);
     }
+    const wake = wakeState(result.wake ?? result.delivery);
     const exit = wake === 'unknown' ? 3 : wake === 'failed' ? 2 : 0;
     process.exitCode = exit;
     if (v.json)
@@ -330,7 +317,7 @@ async function main() {
 main().catch((error) => {
   const receipt = error.stored === true ? { id: error.id, channel: error.channel, seq: error.seq } : null;
   const exit = receipt ? 3 : 1;
-  if (jsonOutput || process.argv.includes('--json'))
+  if (process.argv.includes('--json'))
     out({
       v: 1,
       stored: Boolean(receipt),

@@ -29,7 +29,12 @@ export default function roomExtension(pi) {
   pi.on('session_start', async (_event, ctx) => {
     await stopReceiver?.();
     const room = openSession(ctx);
-    await room.catalog.activity(ctx.isIdle() ? 'idle' : 'busy', ctx.cwd, process.pid);
+    try {
+      await room.catalog.activity(ctx.isIdle() ? 'idle' : 'busy', ctx.cwd, process.pid);
+    } catch (error) {
+      room.close();
+      throw error;
+    }
     const drain = () => {
       try {
         const message = room.take();

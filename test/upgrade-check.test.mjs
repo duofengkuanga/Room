@@ -1,10 +1,28 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+
+test('upgrade preserves check-only JSON scripts and accepts an explicit apply operation', t => {
+  const root = mkdtempSync(join(tmpdir(), 'room-upgrade-cli-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  mkdirSync(join(root, 'bin'));
+  mkdirSync(join(root, 'lib'));
+  const cli = join(root, 'bin', 'room.mjs');
+  copyFileSync(new URL('../bin/room.mjs', import.meta.url), cli);
+  copyFileSync(new URL('../lib/identity.mjs', import.meta.url), join(root, 'lib', 'identity.mjs'));
+  writeFileSync(join(root, 'lib', 'maintenance.mjs'), 'export function upgrade(check) { return {check}; }');
+  for (const [flags, check] of [[[], false], [['--json'], true], [['--check', '--json'], true], [['--apply', '--json'], false]]) {
+    const stdout = execFileSync(process.execPath, [cli, 'upgrade', ...flags], {encoding:'utf8'});
+    assert.deepEqual(JSON.parse(stdout), {check});
+  }
+  const conflict = spawnSync(process.execPath, [cli, 'upgrade', '--check', '--apply', '--json'], {encoding:'utf8'});
+  assert.equal(conflict.status, 1);
+  assert.match(JSON.parse(conflict.stdout).error, /Choose --check or --apply/);
+});
 
 test('release check can use the public API without gh and never suggests a downgrade', t => {
   const root = mkdtempSync(join(tmpdir(),'room-release-check-'));
@@ -20,10 +38,21 @@ test('release check can use the public API without gh and never suggests a downg
     'console.log(JSON.stringify(await upgrade(true)));',
   ].join('\n');
   const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>key.toLowerCase()!=='path'));
-  for(const [tag,available] of [['v1.1.99',false],['v1.2.0-beta.11',false],['v1.2.1',true]]) {
+  for(const [tag,available] of [['v1.1.99',false],['v1.2.0-beta.11',false],['v1.2.1',true],
+    ['v1.2.0-rc.1+build.07',false],['1.2.1-0.01rc+build.07',true],['v1.2.0+build.03',false]]) {
     const text=execFileSync(process.execPath,['--input-type=module','-e',program],{
       cwd:root,env:{...env,PATH:root,TAG:tag},encoding:'utf8'
     });
     assert.equal(JSON.parse(text).update_available,available);
   }
+  const runtime = join(root, process.platform === 'win32' ? 'room.exe' : 'room');
+  const guard = [
+    "import assert from 'node:assert/strict';",
+    'const {upgrade}=await import('+JSON.stringify(pathToFileURL(file).href)+');',
+    'process.execPath = ' + JSON.stringify(runtime) + ';',
+    "const name = 'room-' + process.platform + '-' + process.arch + (process.platform === 'win32' ? '.exe' : '');",
+    "globalThis.fetch = async () => ({ok:true, json: async () => ({tag_name:'v2.0.0', assets:[{name, id:1, digest:'sha256:'+'a'.repeat(64)}]})});",
+    'await assert.rejects(upgrade(false), /install manager/);',
+  ].join('\n');
+  execFileSync(process.execPath, ['--input-type=module','-e',guard], {cwd:root, env:{...env, PATH:root}});
 });

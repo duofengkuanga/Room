@@ -1,5 +1,5 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
-import { connect } from "node:net";
+import { connect, isIPv6 } from "node:net";
 import { AeadStream, fingerprintDigest, fingerprintOf, LanProtocolError, respondServerHandshake, sasCode, startClientHandshake } from "./lan-crypto.mjs";
 export const HANDSHAKE_FRAME_MAX = 1024;
 export const RECORD_FRAME_MAX = 1024 * 1024;
@@ -124,13 +124,20 @@ export class SecureChannel {
         this.socket.destroy();
     }
 }
+export function formatHostPort(host, port) {
+    return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+}
 export function parseHostPort(addr) {
-    const match = /^(\[[0-9a-fA-F:.]+\]|[^\s:]+):(\d{1,5})$/.exec(addr);
+    const match = /^(.+):(\d{1,5})$/.exec(addr);
     if (match === null) return null;
+    const host = match[1].replace(/^\[(.*)\]$/, '$1');
+    // Older daemons stored IPv6 return addresses without brackets.
+    if (!host || /[\s\[\]]/.test(host)) return null;
+    if ((host !== match[1] || host.includes(':')) && !isIPv6(host)) return null;
     const port = Number(match[2]);
     if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
     return {
-        host: match[1].replace(/^\[|\]$/g, ""),
+        host,
         port
     };
 }
