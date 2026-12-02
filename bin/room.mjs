@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { currentSession, assertAllowedHost, assertAllowedRuntime } from '../lib/identity.mjs';
 
 const usage = `room who [--json] [--lan] | whoami | rename <name> [--force] | rename --clear
-room dm <peer> <text> | send <channel> <text> [--reply-to N] | reply <message-id> <text>
+room dm <address|name|host.project> <text> | send <channel> <text> [--reply-to N] | reply <message-id> <text>
   [--as name] [--id id] [--no-wake] [--batch file] [--notify-when-idle] [--json]
 room read <message-id|channel> [--since N] [--peek] | watch <channel> | inbox [--json]
 room stats [channel] | activity idle|busy|offline | notify-when-idle <peer>
@@ -59,6 +59,10 @@ function showPost(row, includeSelf) {
 function exact(args, n) {
   if (args.length !== n) throw new Error(usage);
 }
+function requireRoomRuntime() {
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 19)) throw new Error('Room requires Node.js 22.19 or later.');
+}
 function number(value, min) {
   if (value === undefined) return undefined;
   const n = Number(value);
@@ -111,6 +115,7 @@ async function main() {
     return v.json ? out({ name: 'room', version }) : console.log(version);
   if (command === 'skill') {
     if (args.length !== 1 || args[0] !== 'install') throw new Error('Use room skill install.');
+    requireRoomRuntime();
     return out(installSkills());
   }
   if (command === 'upgrade') {
@@ -128,8 +133,7 @@ async function main() {
     exact(args, 0);
     return out(codexHistory(number(v.limit, 1)));
   }
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major < 22 || (major === 22 && minor < 19)) throw new Error('Room requires Node.js 22.19 or later.');
+  requireRoomRuntime();
   const { Room } = await import('../lib/room.mjs');
   const { batchBody, wakeState } = await import('../lib/channels.mjs');
   const session = source(v.as);
@@ -146,9 +150,7 @@ async function main() {
       case 'who':
       case 'sessions': {
         exact(args, 0);
-        catalog.discoverCodex();
-        await catalog.discoverGrok();
-        const peers = catalog.list();
+        const peers = await catalog.discover();
         if (v.lan) {
           const { remoteRoster } = await import('../integrations/lan/index.mjs');
           return out({ entries: peers, peers: await remoteRoster() });
@@ -156,7 +158,8 @@ async function main() {
         if (human) {
           for (const p of peers)
             console.log(
-              [p.self ? '*' : '-', p.name ?? p.id, p.status, ...(v.verbose ? [p.address, p.cwd] : [])]
+              [p.self ? '*' : '-', p.name ?? p.id, p.status, ...(p.project ? ['[' + p.project + ']'] : []),
+                ...(v.verbose ? [p.address, p.cwd] : [])]
                 .map(terminal)
                 .join(' ')
             );
@@ -265,24 +268,13 @@ async function main() {
       result = await remoteDm(room, target, body, opts);
     } else if (command === 'reply') {
       result = await room.reply(target, body, v.id, opts);
+    } else if (command === 'dm') {
+      result = await room.dm(target, body, v.id, opts);
     } else if (direct) {
-      let to = catalog.resolve(target);
-      if (/^(?:codex[-:]|[a-f0-9]{8}-)/i.test(target) && (!to || !room.peers().includes(to))) {
-        catalog.discoverCodex();
-        to = catalog.resolve(target);
-      }
-      if (/^grok[-:]/i.test(target) && (!to || !room.peers().includes(to))) {
-        await catalog.discoverGrok();
-        to = catalog.resolve(target);
-      }
-      if (!to) throw new Error('Unknown recipient: ' + target);
+      const to = await catalog.resolveDirect(target);
       if (v['notify-when-idle'] && to === room.session)
         throw new Error('Choose another session for idle notifications.');
-      if (command === 'dm' && target.includes(':') && !target.startsWith('lan:')) {
-        result = await room.parkDm(to,body,v.id,opts);
-      } else {
-        result = await room.send(to, body, v.id, opts);
-      }
+      result = await room.send(to, body, v.id, opts);
     } else {
       const extraTargets = [];
       if (v.codex) {

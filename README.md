@@ -8,7 +8,21 @@ Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可�
 
 ## 在聊天里用 Room
 
-安装 `room` 后运行一次 `room skill install`，然后让宿主加载新资源。
+你可以在 Codex、Pi 或 OpenCode 的聊天里这样派任务。
+
+> 找个 Pi 帮我审查这个项目最近一次提交，把结论回到这里。
+
+Room 技能会查找可用会话。只有一个符合条件的接收方时，agent 直接派任务。有多个时，会列出名称和工作目录让你选。对方按原消息回信，结果回到发起任务的聊天。想先看看有哪些会话，可以说「用 Room 看看谁在线」。
+
+**首次安装只需在本仓库根目录运行下表中的一条命令。**
+
+| 使用方式 | 运行一次 |
+| --- | --- |
+| 直接使用这份源码，已安装 Node.js 22.19 或更高版本 | `node ./bin/room.mjs skill install` |
+| 从正式 Release 安装到 macOS / Linux | `sh install.sh` |
+| 从正式 Release 安装到 Windows PowerShell | `.\install.ps1` |
+
+安装器默认将程序放到用户目录的 `.local/bin`，并安装 Codex 技能、Pi 扩展和 OpenCode 插件。源码安装会在技能里记住本次使用的 Node 和 Room 路径，请保留这份源码。安装后让宿主重新加载资源，已经打开的 Pi 输入 `/reload`。也可以用下列入口显式选择技能。
 
 | 在哪里输入 | 怎么用 |
 | --- | --- |
@@ -25,7 +39,11 @@ Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可�
 
 在 Pi 中还可以输入 `/room inbox` 看收件箱，或输入 `/room reply <消息ID> <结果>` 回到原会话。Codex 桌面的菜单会列出已启用的技能。[Codex 桌面斜杠菜单](https://learn.chatgpt.com/docs/reference/slash-commands#use-a-slash-command)
 
+除 Codex、Pi 外，Room 还接入了 OpenCode V2、Hermes、Grok Build 和 Antigravity CLI。cmux 可以给已接入的终端会话绑定地址。项目记录的实机双向往返是 Codex 桌面与 Pi，其他适配已有 SDK 或协议测试。[各宿主的用法](integrations/hosts/README.md) · [验证范围](docs/functional-parity.md)
+
 ## 频道和会话寻址
+
+`room who` 显示已知项目。可以直接用 `room dm pi.Room '请审查最近一次提交，并回复结果'` 寻找 Room 项目里另一个活跃的 Pi。Git 工作树使用主仓库的名称，普通目录使用目录名。这个写法用于本机私信，匹配已报告项目的活跃会话。有多个候选时，请从列表中选完整地址。升级前已经设置的同名会话别名仍优先。
 
 在接收方会话运行 `room rename reviewer` 后，其他会话可以用 `room dm reviewer '请检查改动'` 发私信。在共享频道运行 `room send design '请复核 @reviewer'` 可以通知指定会话。用 `room send design '审查结果' --reply-to 1` 回复第一条消息并通知原作者。
 
@@ -45,9 +63,9 @@ Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可�
 
 `room upgrade --check` 查询更新，`room upgrade` 应用可用更新。脚本可以显式使用 `--check --json` 或 `--apply --json`。已有的 `room upgrade --json` 脚本继续只查询更新。
 
-## 在 Codex 和 Pi 之间试用
+## 用命令行验证 Codex 和 Pi 收发
 
-在仓库根目录运行以下命令。要在其他工作目录使用 `room`，可在本仓库执行 `npm link` 注册到当前 Node 环境。Codex 里的命令从该聊天的工具环境读取完整 thread ID，Pi 扩展从当前终端会话读取原生会话 ID。每个会话先登记自己的地址。
+以下步骤适合从源码检查每一段收发。在仓库根目录运行命令。如需在其他目录直接输入 `room`，可用 `npm link` 注册到当前 Node 环境。Codex 从当前聊天的工具环境读取 thread ID，Pi 扩展加载时自动登记其原生会话 ID。
 
 1. 在已有 Codex 聊天里运行 `./bin/room.mjs join`。若终端默认用旧版 Node，可用合适版本的 `node ./bin/room.mjs join` 执行同一入口。
 2. 用 `pi -e ./integrations/pi.js` 启动 Pi，或在已安装本仓库扩展的 Pi 会话里执行 `/reload`。扩展随会话登记地址，并提供 `room_peers`、`room_send`、`room_reply`、`room_inbox` 和 `room_read` 工具。

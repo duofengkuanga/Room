@@ -31,6 +31,8 @@ export default function fixture(pi) {
           if(!match)throw new Error('Room envelope has no message ID.');
           result={type:'toolCall',id:'offline-fixture-reply',name:'room_reply',
             arguments:{messageId:match[1],text:'ROOM-OFFLINE-ANSWER'}};
+        } else if(last.role==='user' && text.includes('帮我查看同行')) {
+          result={type:'toolCall',id:'offline-fixture-peers',name:'room_peers',arguments:{verbose:true}};
         }
         message.content.push(result);
         if(result.type==='toolCall') {

@@ -41,6 +41,16 @@ function fail(error) {
   process.stdin.destroy();
   input.close();
 }
+function forget(id) {
+  const session = sessions.get(id);
+  if (!session) return;
+  sessions.delete(id);
+  try {
+    session.room.catalog.receiverDisconnected();
+  } finally {
+    session.room.close();
+  }
+}
 process.stdout.on('drain', () => { writable = true; });
 process.stdout.on('error', fail);
 input.on('line', line => {
@@ -49,11 +59,14 @@ input.on('line', line => {
     if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9:_-]{0,255}$/.test(id)) throw new Error('Invalid session ID.');
     const session = sessions.get(id);
     if (op === 'observe') {
-      if (!session) sessions.set(id, { room: new Room('hermes:' + id), pending: null });
+      if (!session) {
+        const room = new Room('hermes:' + id);
+        sessions.set(id, { room, pending: null });
+        room.catalog.receiverConnected(null);
+      }
       process.stdout.write(JSON.stringify({ op:'observed', id }) + '\n');
-    } else if (op === 'forget' && session) {
-      session.room.close();
-      sessions.delete(id);
+    } else if (op === 'forget') {
+      forget(id);
     } else if (op === 'result' && session && session.pending === message) {
       if (queued === true) session.room.submitted(message);
       session.pending = null;
@@ -64,7 +77,6 @@ input.on('line', line => {
 });
 input.on('close', () => {
   clearInterval(timer);
-  for (const { room } of sessions.values()) room.close();
-  sessions.clear();
+  for (const id of sessions.keys()) forget(id);
   process.stdin.destroy();
 });

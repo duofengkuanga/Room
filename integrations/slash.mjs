@@ -1,4 +1,5 @@
 const help = [
+  '/room 找个 Pi 审查这次改动，把结论回到这里',
   '/room who',
   '/room inbox',
   '/room dm <地址或名字> <正文>',
@@ -10,8 +11,7 @@ export async function sendDirect(room, to, text, id, { noWake, local } = {}) {
   if (to.includes('@') && !to.startsWith('lan:') && !local) {
     return (await import('./lan/index.mjs')).remoteDm(room, to, text, { id, noWake });
   }
-  if (to.includes(':') && !to.startsWith('lan:')) return room.parkDm(to, text, id, { noWake });
-  return room.send(to, text, id, { noWake });
+  return room.dm(to, text, id, { noWake });
 }
 
 export async function runRoomSlash(room, args = '') {
@@ -19,10 +19,10 @@ export async function runRoomSlash(room, args = '') {
   const [, verb = '', rest = ''] = /^(\S+)(?:\s+([\s\S]*))?$/.exec(input) ?? [];
   if (verb === 'ask' && !rest) throw new Error('/room ask <任务>');
   if (verb === 'ask' || /^\p{Script=Han}/u.test(input)) {
-    return { prompt: '请使用 Room 工具处理我的请求。\n\n' + (verb === 'ask' ? rest : input) };
+    return { prompt: '请使用 Room 技能和当前 Pi 会话的 Room 工具处理我的请求。\n\n' + (verb === 'ask' ? rest : input) };
   }
   if (!input || (!rest && ['who', 'help'].includes(verb))) {
-    const peers = room.catalog.list().filter(p => !p.self).map(p => p.name ? p.name + ' · ' + p.address : p.address);
+    const peers = (await room.catalog.discover()).filter(p => !p.self).map(p => p.name ? p.name + ' · ' + p.address : p.address);
     const lines = ['本会话 ' + room.session, '已登记的同行', ...(peers.length ? peers : ['暂无'])];
     if (verb !== 'who') lines.push('', help);
     return { text: lines.join('\n') };

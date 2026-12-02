@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { Room } from '../lib/room.mjs';
 
 const bin = fileURLToPath(new URL('../bin/room.mjs', import.meta.url));
 function sandbox(t) {
@@ -15,6 +16,8 @@ function sandbox(t) {
     ...process.env,
     ROOM_HOME: join(dir, 'room'),
     CODEX_HOME: join(dir, 'codex'),
+    GROK_HOME: join(dir, 'grok'),
+    GROK_LEADER_SOCKET: '',
     PI_CODING_AGENT_DIR: join(dir, 'pi'),
     OPENCODE_CONFIG_DIR: join(dir, 'oc'),
     CODEX_THREAD_ID: '',
@@ -57,6 +60,53 @@ test('read resolves a visible message ID before a channel with the same name', t
   assert.equal(call('test:reader', 'read', 'news').body, 'private update');
   assert.equal(call('test:reader', 'read', 'news', '--channel')[0].body, 'public update');
   assert.equal(call('test:other', 'read', 'news')[0].body, 'public update');
+});
+
+test('project DMs select one active peer across worktrees and preserve old aliases', t => {
+  let first, second;
+  t.after(() => { first?.close(); second?.close(); });
+  const {dir, env, call} = sandbox(t);
+  const project = join(dir, 'ReviewApp'), worktree = join(dir, 'bugfix');
+  execFileSync('git', ['init', '--quiet', project]);
+  execFileSync('git', ['-C', project, '-c', 'user.email=room@example.invalid', '-c', 'user.name=Room',
+    '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '--quiet', '-m', 'fixture']);
+  execFileSync('git', ['-C', project, 'worktree', 'add', '--quiet', '--detach', worktree]);
+  const subdir = join(worktree, 'src');
+  mkdirSync(subdir);
+  first = new Room('pi:first', env.ROOM_HOME);
+  second = new Room('pi:second', env.ROOM_HOME);
+  first.catalog.receiverConnected(subdir);
+  call('sample:pi.ReviewApp', 'join');
+  const actor = 'sample:sender';
+  const post = (...args) => spawnSync(process.execPath, [bin, 'dm', 'pi.ReviewApp', 'review', '--no-wake', '--json', ...args],
+    {env:{...env, ROOM_SESSION:actor}, encoding:'utf8'});
+  const peers = call(actor, 'who', '--json').entries;
+  assert.equal(peers.find(row => row.address === first.session).project, 'ReviewApp');
+  assert.equal(peers.find(row => row.address === second.session).active, false);
+  const sent = JSON.parse(post('--id', 'review-job').stdout);
+  assert.equal(sent.recipient, first.session);
+  second.catalog.receiverConnected(project);
+  const ambiguous = JSON.parse(post().stdout);
+  assert.equal(ambiguous.stored, false);
+  assert.match(ambiguous.error, /pi:first.*pi:second/);
+  assert.deepEqual(JSON.parse(post('--id', 'review-job').stdout), sent);
+  const conflict = spawnSync(process.execPath, [bin, 'dm', 'pi.ReviewApp', 'different', '--no-wake', '--id', 'review-job', '--json'],
+    {env:{...env, ROOM_SESSION:actor}, encoding:'utf8'});
+  assert.match(JSON.parse(conflict.stdout).error, /already in use/);
+  assert.equal(first.inbox().length, 1);
+  assert.equal(second.inbox().length, 0);
+  assert.equal(call(first.session, 'dm', 'pi.ReviewApp', 'another peer', '--no-wake').recipient, second.session);
+  first.catalog.receiverDisconnected();
+  second.catalog.receiverDisconnected();
+  assert.equal(JSON.parse(post().stdout).stored, false);
+  assert.deepEqual(JSON.parse(post('--id', 'review-job').stdout), sent);
+  assert.throws(() => second.catalog.rename('pi.ReviewApp'), /reserved/);
+  second.catalog.db.prepare('INSERT INTO room_names(address,name) VALUES(?,?)').run(second.session, 'pi.ReviewApp');
+  assert.equal(JSON.parse(post().stdout).recipient, second.session);
+  const old = call(actor, 'dm', second.session, 'review', '--id', 'legacy-alias', '--no-wake', '--json');
+  assert.deepEqual(JSON.parse(post('--id', 'legacy-alias').stdout), old);
+  second.catalog.rename(null, {clear:true});
+  assert.deepEqual(JSON.parse(post('--id', 'legacy-alias').stdout), old);
 });
 
 test('named peers, channel cursors, unread threads, DM JSON, silent batches and stats work via CLI', (t) => {
@@ -148,10 +198,15 @@ test('mixed parked and deferred deliveries have the same outcome in the CLI and 
   assert.equal(stats.deliveryOutcomes.parked, 1);
 });
 test('doctor repair installs only managed resources and Codex history is distinct from the roster', (t) => {
-  const { call, env } = sandbox(t);
+  const { call, env, dir } = sandbox(t);
   const state = call('', 'doctor', '--fix');
   assert.ok(state.ok && state.skills.every((s) => existsSync(s.path)));
   const skill = join(env.CODEX_HOME, 'skills', 'room', 'SKILL.md');
+  const command = JSON.parse(readFileSync(skill, 'utf8').split('\n').find(line => line.startsWith('["')));
+  assert.deepEqual(command, [process.execPath, bin]);
+  assert.equal(JSON.parse(execFileSync(command[0], [...command.slice(1), 'version', '--json'], {
+    env, cwd:dir, encoding:'utf8',
+  })).name, 'room');
   writeFileSync(skill, 'my unmanaged skill');
   const bad = spawnSync(process.execPath, [bin, 'skill', 'install'], {
     env: { ...env, ROOM_SESSION: '' },
@@ -194,19 +249,28 @@ test('Codex discovery queries live holder PIDs once regardless of the number of 
   const day = join(env.CODEX_HOME, 'sessions', '2026', '11', '26');
   mkdirSync(day, {recursive:true});
   const realDay = realpathSync(day);
-  const rollout = index => join(realDay, 'rollout-2026-11-26T12-00-00-' +
-    index.toString(16).padStart(8, '0') + '-aaaa-4bbb-8ddd-123456789abc.jsonl');
+  const threadId = index => index.toString(16).padStart(8, '0') + '-aaaa-4bbb-8ddd-123456789abc';
+  const rollout = index => join(realDay, 'rollout-2026-11-26T12-00-00-' + threadId(index) + '.jsonl');
   for (let i = 1; i <= 300; i++) writeFileSync(rollout(i), '');
+  const cwd = join(dir, '项目 A');
+  const meta = (index, path) => JSON.stringify({type:'session_meta', payload:{id:threadId(index), cwd:path}});
+  writeFileSync(rollout(1), meta(1, cwd) + '\n' + meta(1, '/later') + '\n');
+  writeFileSync(rollout(3), meta(1, cwd) + '\n');
+  writeFileSync(rollout(4), '{"type":"event_msg"}\n' + meta(4, cwd) + '\n');
+  writeFileSync(rollout(5), meta(5, 'relative') + '\n');
+  writeFileSync(rollout(6), ' '.repeat(1024 * 1024) + meta(6, cwd) + '\n');
   writeFileSync(join(dir, 'ps'), "#!/bin/sh\nprintf '%s\\n' '40 1 /bin/codex' '41 40 worker' '90 1 other'\n", {mode:0o700});
   writeFileSync(join(dir, 'lsof'), '#!/bin/sh\necho "$*" >> "$CALLS"\ncat "$FIELDS"\nexit 1\n', {mode:0o700});
   const fields = join(dir, 'fields'), calls = join(dir, 'calls');
-  writeFileSync(fields, 'p41\0\nf2\0n' + rollout(301) + '\0\nf3\0n' + rollout(1) + '\0\nf4\0n' + join(dir, 'outside.jsonl') +
-    '\0\np90\0\nf5\0n' + rollout(2) + '\0\n');
+  const held = [301, 1, 3, 4, 5, 6, 7];
+  writeFileSync(fields, 'p41\0' + held.map(i => '\nf' + i + '\0n' + rollout(i) + '\0').join('') +
+    '\nf8\0n' + join(dir, 'outside.jsonl') + '\0\np90\0\nf5\0n' + rollout(2) + '\0\n');
   const discovery = new URL('../lib/codex-discovery.mjs', import.meta.url).href;
   const result = execFileSync(process.execPath, ['--input-type=module', '-e',
     'import {liveCodexSessions} from ' + JSON.stringify(discovery) + '; console.log(JSON.stringify(liveCodexSessions()))'], {
     env: {...env, PATH: dir + ':' + env.PATH, CALLS: calls, FIELDS: fields}, encoding:'utf8',
   });
-  assert.deepEqual(JSON.parse(result).map(row => [row.path, row.pid]), [[rollout(1), 41]]);
+  assert.deepEqual(JSON.parse(result).map(row => [row.path, row.pid, row.cwd]),
+    [1, 3, 4, 5, 6, 7].map(i => [rollout(i), 41, i === 1 ? cwd : null]));
   assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n'), ['-nP -F0pn -p 40,41']);
 });

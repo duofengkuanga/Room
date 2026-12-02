@@ -181,6 +181,20 @@ test('fanout survives a committed claim with unknown outcome and a process resta
   } finally { restarted.close(); }
 });
 
+test('a concurrent project DM keeps the first recipient and never dispatches its retry', async t => {
+  const {a,b,c} = fixture(t);
+  const deliveries = [];
+  const channels = new Channels(a.catalog.db, a.session, async m => deliveries.push(m.recipient));
+  const options = {selector:'pi.review'};
+  const first = await channels.direct(b.session, 'review', 'same-job', null, options);
+  const race = await channels.direct(c.session, 'review', 'same-job', null, options);
+  assert.deepEqual(race, first);
+  assert.deepEqual(deliveries, [b.session]);
+  assert.equal(c.inbox().length, 0);
+  await assert.rejects(channels.direct(c.session, 'review', 'same-job', null, {...options, noWake:true}), /already in use/);
+  await assert.rejects(channels.direct(c.session, 'review', 'same-job', null, {selector:'pi.another'}), /already in use/);
+});
+
 test('concurrent writers allocate each channel sequence once and roll back incompatible retries', async t => {
   const {dir,a}=fixture(t);
   const bin=fileURLToPath(new URL('../bin/room.mjs',import.meta.url));

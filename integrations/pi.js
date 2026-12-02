@@ -123,16 +123,16 @@ export default function roomExtension(pi) {
 
   tool(
     'room_peers',
-    'List registered Room session addresses.',
-    { lan: Type.Optional(Type.Boolean()) },
-    async (room, p) =>
-      p.lan
-        ? { local: room.peers(), peers: await (await import('./lan/index.mjs')).remoteRoster() }
-        : room.peers()
+    'List Room session addresses. Set verbose to discover peers with host, project, working directory, active and self.',
+    { lan: Type.Optional(Type.Boolean()), verbose: Type.Optional(Type.Boolean()) },
+    async (room, p) => {
+      const local = p.verbose ? await room.catalog.discover() : room.peers();
+      return p.lan ? { local, peers: await (await import('./lan/index.mjs')).remoteRoster() } : local;
+    }
   );
   tool(
     'room_send',
-    'Send a new task to an exact Room session address.',
+    'Send one task to a Room address, name or host.project.',
     {
       to: Type.String(),
       text: Type.String(),

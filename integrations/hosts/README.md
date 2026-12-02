@@ -1,6 +1,6 @@
 # 额外宿主
 
-所有接入共用 Room 中的请求 ID、会话地址和回信路由。选择接收端后，先在该宿主内登记，再用 `room who` 查看地址。
+这些宿主共用 Room 的请求 ID、会话地址和回信路由。按下面的方式启用接收端后，用 `room who` 查看地址。
 
 ## OpenCode 2.2.1+
 
@@ -19,6 +19,10 @@ export { default } from 'file:///absolute/path/to/Room/integrations/hosts/openco
 按 Hermes 的插件安装方式启用本目录中的 `hermes` 插件。将 Room 可执行文件放在 Hermes 网关的 PATH 上，或为该用户环境设置 `ROOM_BIN` 的绝对路径。Hermes 默认对插件关闭主动投递。若需要主动唤醒，在 Hermes 自己的配置中给 `plugins.entries.room.allow_gateway_injection` 授权。
 
 在要接入的本地 CLI、TUI 或 Desktop 聊天执行 `/room join`。Hermes 提供当前聊天的标识和路由键；后台接收端只向登记的精确路由调用 `ctx.inject_message`。同行消息带着来源，宿主负责检查权限并调度当前会话。`/room leave`、会话删除或重置会注销登记。宿主拒绝或未确认时，Room 保留消息，停止自动重投。插件与 CLI 之间使用本机子进程管道。SDK 夹具验证了两个路由不同的会话、宿主拒绝、退出和进程收尾。[Hermes 消息投递接口](https://github.com/NousResearch/hermes-agent/blob/93dd2a4efb0709ceac09969b85d306e768b53815/website/docs/user-guide/features/plugins.md#injecting-messages)
+
+## Grok Build
+
+打开 Grok Build 会话后，`room who` 会通过本机 Grok 服务发现同一用户的常驻会话及其工作目录。使用 `room dm grok:<完整会话UUID> '请审查最近一次改动'` 发给指定会话，或用 `grok.<项目名>` 选择唯一候选。Grok 会话中的 shell 可用 `room reply <消息ID> <结果>` 原路回信。[协议与回执测试](../../test/grok-host.test.mjs)
 
 ## Antigravity CLI
 

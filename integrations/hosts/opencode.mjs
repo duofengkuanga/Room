@@ -19,7 +19,11 @@ export default {
       const session = sessions.get(id);
       if (!session) return;
       sessions.delete(id);
-      if (!session.busy) session.room?.close();
+      try {
+        session.room?.catalog.receiverDisconnected();
+      } finally {
+        if (!session.busy) session.room?.close();
+      }
     }
     async function observe(id) {
       if (stopped || !valid(id)) return;
@@ -33,6 +37,7 @@ export default {
             if (sessions.get(id) !== session || stopped) return;
             if (!info || info.time?.archived) { forget(id); return; }
             session.room = new Room('opencode:' + id);
+            session.room.catalog.receiverConnected(info.directory);
           } catch (error) {
             if (sessions.get(id) === session) forget(id);
             throw error;

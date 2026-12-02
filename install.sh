@@ -4,18 +4,19 @@ set -eu
 usage() {
   cat <<'USAGE'
 Install Room from a verified GitHub release.
-  sh install.sh --user [--version vX.Y.Z] [--with-skills]
-  sh install.sh --install-dir /absolute/bin [--version vX.Y.Z] [--binary-only]
+  sh install.sh [--user | --install-dir /absolute/bin] [--version vX.Y.Z]
+  Defaults to ~/.local/bin and installs chat skills. Use --binary-only to skip
+  skills, or --with-skills to enable them explicitly.
   --replace allows replacement of a different existing room binary.
   ROOM_INSTALL_DIR, ROOM_VERSION, ROOM_INSTALL_SKILLS=0|1 are also supported.
   For an offline release use --asset-dir DIR --version TAG. Place the asset
-  and its .sha256 in DIR/TAG/. Without a destination nothing is installed.
+  and its .sha256 in DIR/TAG/.
 USAGE
 }
 fail() { echo "room install: $*" >&2; exit 1; }
 destination=${ROOM_INSTALL_DIR:-}
 version=${ROOM_VERSION:-}
-skills=${ROOM_INSTALL_SKILLS:-0}
+skills=${ROOM_INSTALL_SKILLS:-1}
 asset_dir=${ROOM_ASSET_DIR:-}
 replace=0
 while [ "$#" -gt 0 ]; do
@@ -33,7 +34,7 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-if [ -z "$destination" ]; then usage; exit 0; fi
+if [ -z "$destination" ]; then destination="$HOME/.local/bin"; fi
 case "$destination" in /*) ;; *) fail 'install directory must be an absolute path' ;; esac
 case "$skills" in 0|1) ;; *) fail 'ROOM_INSTALL_SKILLS must be 0 or 1' ;; esac
 [ -z "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_CODE_SESSION_ID:-}" ] || fail 'Claude Code is excluded.'
@@ -132,4 +133,11 @@ if [ "$state" != same ]; then
 fi
 [ -x "$target" ] || fail 'installed file is not executable; check the destination permissions'
 printf 'Room %s available at %s\n' "$version" "$target"
-if [ "$skills" = 1 ]; then "$target" skill install; fi
+if [ "$skills" = 1 ]; then
+  "$target" skill install >/dev/null || fail 'Room is installed but skill setup failed.'
+  echo 'Reload your agent (Pi: /reload), then ask Room to find a peer to review your changes.'
+fi
+case ":${PATH:-}:" in
+  *":$destination:"*) ;;
+  *) printf 'Add %s to PATH to run room by name.\n' "$destination" ;;
+esac

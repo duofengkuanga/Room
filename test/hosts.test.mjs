@@ -68,6 +68,7 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
   const native = [];
   const archived = new Set();
   let archiveChecked = false;
+  let finishLookup;
   const events = new EventEmitter();
   const commands = new Map();
   const ctx = {
@@ -78,7 +79,8 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
     session: {
       get: ({sessionID}) => {
         if (sessionID === 'ses_unavailable') throw new Error('session lookup failed');
-        if (!archived.has(sessionID)) return { time:{} };
+        if (sessionID === 'ses_pending') return new Promise(resolve => { finishLookup = resolve; });
+        if (!archived.has(sessionID)) return { time:{}, directory:sessionID === 'ses_A' ? home : 'relative' };
         archiveChecked = true;
         return { time:{archived:1} };
       },
@@ -105,6 +107,7 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
     }},
   };
   const caller = new Room('test:sender',home);
+  const entry = id => caller.catalog.list().find(row => row.address === id);
   const stop = await openCode.setup(ctx);
   try {
     await assert.rejects(callbacks.get('prompt')({sessionID:'ses_unavailable'}), /session lookup failed/);
@@ -120,7 +123,16 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
     assert.deepEqual(native.shift(),{...prompt,sessionID:'ses_B',delivery:'steer'});
     const ids = await Promise.all(['ses_A','ses_B'].map(sessionID=>tool.execute({}, {sessionID})));
     assert.deepEqual(ids,['opencode:ses_A','opencode:ses_B']);
-    await eventually(()=>caller.peers().includes('opencode:ses_B'));
+    assert.equal(entry(ids[0]).cwd, home);
+    assert.equal(entry(ids[1]).cwd, null);
+    assert.ok(ids.every(id => entry(id).status === 'available' && entry(id).pid === process.pid));
+    const shell = new Room(ids[0],home);
+    try {
+      await shell.catalog.activity('busy',join(home, 'different'));
+      assert.equal(entry(ids[0]).status, 'busy');
+      assert.equal(entry(ids[0]).cwd, home);
+      assert.equal(entry(ids[0]).pid, process.pid);
+    } finally { shell.close(); }
     const one = await caller.send(ids[0], 'first');
     const two = await caller.send(ids[1], 'second');
     await eventually(()=>native.length===2 && caller.read(one.id).delivery==='queued');
@@ -130,6 +142,14 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
     archived.add('ses_A');
     const pending = await caller.send(ids[0], 'archived before the event');
     await eventually(()=>archiveChecked);
+    assert.equal(entry(ids[0]).status,'offline');
+    const lateShell = new Room(ids[0],home);
+    try {
+      await lateShell.catalog.activity('idle',join(home, 'different'));
+      assert.equal(entry(ids[0]).status, 'offline');
+      assert.equal(entry(ids[0]).pid, null);
+      assert.equal(entry(ids[0]).cwd, home);
+    } finally { lateShell.close(); }
     assert.equal(caller.read(pending.id).delivery,'stored');
     events.emit('event',{ data:{sessionID:'ses_A'} });
     await sleep(100);
@@ -137,6 +157,12 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
     await sleep(500);
     assert.equal(caller.read(parked.id).delivery,'stored');
     assert.equal(native.length,2);
+    const pendingLookup = callbacks.get('prompt')({sessionID:'ses_pending'});
+    await stop();
+    finishLookup({time:{},directory:home});
+    await pendingLookup;
+    assert.equal(entry('opencode:ses_pending'),undefined);
+    assert.equal(entry(ids[1]).status,'offline');
   } finally {
     await stop();
     assert.equal(commands.size,0);

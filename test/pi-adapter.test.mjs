@@ -44,7 +44,7 @@ test('real Pi RPC registers the exact session, defers a channel mention while bu
     const skill=fileURLToPath(new URL('../skills/room/SKILL.md',import.meta.url));
     const child=spawn(process.execPath,[pi.path,'--mode','rpc','--no-session','--no-extensions','--no-skills',
       '--no-context-files','--no-prompt-templates','--skill',skill,'-e',fixture,'-e',extension,'--model','room-offline-fixture/fixture',
-      '--tools','room_reply'],{cwd:root,env,stdio:['pipe','pipe','pipe']});
+      '--tools','room_reply,room_peers'],{cwd:root,env,stdio:['pipe','pipe','pipe']});
     const closed=new Promise(resolve=>child.once('close',resolve));
     let buffer='',stderr='';
     child.stderr.setEncoding('utf8').on('data',data=>{ stderr=(stderr+data).slice(-2000); });
@@ -138,6 +138,9 @@ test('real Pi RPC registers the exact session, defers a channel mention while bu
       const message=events.slice(after).find(e=>e.type==='message_start'&&e.message?.role==='user')?.message;
       assert.ok(message?.content.some(part=>part.type==='text'&&part.text.includes(request)));
     }
+    const roster=events.find(e=>e.type==='tool_execution_end'&&e.toolName==='room_peers')?.result.details;
+    assert.ok(roster?.some(row=>row.self && row.address===peer.address && row.active));
+    assert.ok(roster.some(row=>row.address===room.session && !row.active));
     rpc('stop','/room-fixture-exit');
     await waitFor(()=>child.exitCode!==null || child.signalCode,'exit'); // The deadline also catches failed shutdown hooks.
     assert.equal(await closed,0);assert.equal(status(),'offline');

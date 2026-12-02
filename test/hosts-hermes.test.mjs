@@ -59,12 +59,16 @@ test('Hermes SDK enrolls only the calling local session and uses an explicit nat
   const log=[];
   createInterface({input:child.stdout}).on('line',line=>log.push(JSON.parse(line)));
   const sender=new Room('tester:source',home);
+  t.after(()=>sender.close());
+  const entry=id=>sender.catalog.list().find(row=>row.address==='hermes:'+id);
   let checked=false;
   try {
     await eventually(()=>log.filter(event=>event.join).length===2);
     for (const id of ['ses_a','ses_b']) {
       assert.equal(log.find(event=>event.join===id)?.result,'Room address: hermes:'+id);
-      assert.ok(sender.peers().includes('hermes:'+id));
+      assert.equal(entry(id).status,'available');
+      assert.equal(entry(id).cwd,null);
+      assert.ok(entry(id).pid>0);
     }
     assert.ok(!sender.peers().includes('hermes:ses_m'));
     const a=await sender.send('hermes:ses_a','approved');
@@ -74,18 +78,22 @@ test('Hermes SDK enrolls only the calling local session and uses an explicit nat
     assert.ok(log.find(x=>x.key==='route-a').text.includes('tester:source'));
     assert.equal(log.find(x=>x.key==='route-b').role,'agent');
     child.stdin.write('leave\n');
-    await eventually(()=>log.some(x=>x.left));
+    await eventually(()=>log.some(x=>x.left) && entry('ses_a').status==='offline');
+    assert.equal(entry('ses_b').status,'available');
     const offline=await sender.send('hermes:ses_a','park this');
     await delay(500);
     assert.equal(sender.read(offline.id).delivery,'stored');
     checked=true;
   } finally {
-    sender.close();
     child.stdin.end('stop\n');
     const timer=setTimeout(()=>child.kill(),8000);
     const code=await closed;
     clearTimeout(timer);
-    if (checked) assert.equal(code,0);
+    if (checked) {
+      assert.equal(code,0);
+      assert.equal(entry('ses_b').status,'offline');
+      assert.equal(entry('ses_b').pid,null);
+    }
   }
 });
 

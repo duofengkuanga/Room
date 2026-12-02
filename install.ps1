@@ -10,21 +10,22 @@ param(
     [switch] $Help
 )
 $ErrorActionPreference = 'Stop'
-if ($Help -or (-not $UserInstall -and -not $InstallDir)) {
-    Write-Output 'install.ps1 -UserInstall | -InstallDir <absolute path> [-Version vX.Y.Z] [-WithSkills | -BinaryOnly] [-Replace]'
+if ($Help) {
+    Write-Output 'install.ps1 [-UserInstall | -InstallDir <absolute path>] [-Version vX.Y.Z] [-WithSkills | -BinaryOnly] [-Replace]'
+    Write-Output 'Defaults to .local\bin in your user directory and installs chat skills. Use -BinaryOnly or ROOM_INSTALL_SKILLS=0 to skip skills.'
     Write-Output 'Offline: add -AssetDir <directory> -Version <tag>. Store the binary and its .sha256 under <directory>/<tag>/.'
     return
 }
 if ($UserInstall -and $PSBoundParameters.ContainsKey('InstallDir')) { throw 'Choose one installation directory.' }
-if ($UserInstall) { $InstallDir = Join-Path $HOME '.local\bin' }
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Use install.sh on macOS and Linux.' }
+if ($UserInstall -or -not $InstallDir) { $InstallDir = Join-Path $env:USERPROFILE '.local\bin' }
 if ($InstallDir -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
     throw 'InstallDir must be a fully qualified drive or UNC path.'
 }
 if ($WithSkills -and $BinaryOnly) { throw 'Choose WithSkills or BinaryOnly.' }
 if ($env:ROOM_INSTALL_SKILLS -and $env:ROOM_INSTALL_SKILLS -notin @('0','1')) { throw 'ROOM_INSTALL_SKILLS must be 0 or 1.' }
-$installSkills = ($WithSkills -or $env:ROOM_INSTALL_SKILLS -eq '1') -and -not $BinaryOnly
+$installSkills = ($WithSkills -or $env:ROOM_INSTALL_SKILLS -ne '0') -and -not $BinaryOnly
 if ($env:CLAUDECODE -or $env:CLAUDE_CODE_ENTRYPOINT -or $env:CLAUDE_CODE_SESSION_ID) { throw 'Claude Code is excluded.' }
-if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Use install.sh on macOS and Linux.' }
 $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
 if ($architecture -notin @('x64','arm64')) { throw 'No release target for this architecture.' }
 $asset = "room-win32-$architecture.exe"
@@ -132,8 +133,12 @@ try {
     }
     Write-Output "Room $Version available at $target"
     if ($installSkills) {
-        & $target skill install
+        & $target skill install | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Room is installed; skill installation failed.' }
+        Write-Output 'Reload your agent (Pi: /reload), then ask Room to find a peer to review your changes.'
+    }
+    if (($env:PATH -split ';') -notcontains $InstallDir) {
+        Write-Output "Add $InstallDir to PATH to run room by name."
     }
 } finally {
     if ($stage -and [IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
