@@ -110,7 +110,6 @@ Trust: ${i.terms}. This invitation expires in ${i.minutes} min.
     stateError: (detail)=>`lan: refusing to use local LAN state: ${detail}`,
     autostartOn: (where)=>`lan: the daemon will start at login (${where}); \`room lan up\` starts it now`,
     autostartOff: (removed)=>removed ? "lan: login autostart removed (a running daemon keeps running; `room lan down` stops it)" : "lan: login autostart was not set",
-    autostartUnsupported: "lan: login autostart is not supported on this platform",
     statusAutostart: (state)=>`  start at login: ${state === "on" ? "on" : state === "stale" ? "stale (points at another room install — run `room lan autostart on`)" : "off (`room lan autostart on`)"}`
 };
 const zh = {
@@ -223,7 +222,6 @@ const zh = {
     stateError: (detail)=>`lan: 本机局域网状态不可信，拒绝使用：${detail}`,
     autostartOn: (where)=>`lan: 登录后会自动启动守护进程（${where}）；现在就要用请跑 \`room lan up\``,
     autostartOff: (removed)=>removed ? "lan: 已取消登录自启（正在跑的守护进程不受影响，停它用 `room lan down`）" : "lan: 本来就没设登录自启",
-    autostartUnsupported: "lan: 这个平台不支持登录自启",
     statusAutostart: (state)=>`  登录自启：${state === "on" ? "开" : state === "stale" ? "失效（指向别处的 room，重跑 `room lan autostart on`）" : "关（`room lan autostart on`）"}`
 };
 export function lanMessages(lang) {

@@ -9,6 +9,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 if (args.length !== 1 && args.length !== 2)
   throw new Error('Use node scripts/build-standalone.mjs <outfile> [bun-target].');
+if (!['darwin', 'linux'].includes(process.platform) || (args[1] && !/^bun-(darwin|linux)-/.test(args[1])))
+  throw new Error('Room builds are supported for macOS and Linux.');
 const output = resolve(args[0]),
   dir = mkdtempSync(join(tmpdir(), 'room-build-'));
 const files = {};
@@ -19,7 +21,7 @@ function collect(path) {
     if (entry.isDirectory()) collect(relative);
     else if (
       entry.isFile() &&
-      (entry.name === 'LICENSE.upstream' || /\.(?:mjs|js|md|json|yaml|py|ps1|cs)$/i.test(entry.name))
+      (entry.name === 'LICENSE.upstream' || /\.(?:mjs|js|md|json|yaml|py)$/i.test(entry.name))
     ) {
       files[relative] = readFileSync(join(root, relative)).toString('base64');
     }
@@ -28,14 +30,6 @@ function collect(path) {
 try {
 for (const folder of ['bin', 'lib', 'skills', 'integrations']) collect(folder);
 files['package.json'] = readFileSync(join(root, 'package.json')).toString('base64');
-const windowsTarget = args[1] ? args[1].includes('windows') : process.platform === 'win32';
-if (windowsTarget) {
-  if (process.platform !== 'win32') throw new Error('Build Windows releases on a Windows runner to embed the verified update worker.');
-  const { compileWindowsUpgradeHelper } = await import('../lib/windows-upgrade.mjs');
-  const helper = join(dir, 'windows-upgrade-helper.exe');
-  compileWindowsUpgradeHelper(helper);
-  files['lib/windows-upgrade-helper.exe'] = readFileSync(helper).toString('base64');
-}
 const payload = JSON.stringify(files),
   id = createHash('sha256').update(payload).digest('hex');
 const bootstrap = `
@@ -47,7 +41,7 @@ const files=${payload};
 const cache=join(process.env.ROOM_RUNTIME_CACHE || join(homedir(),'.cache','room','runtime'));
 mkdirSync(cache,{recursive:true,mode:0o700});
 const st=lstatSync(cache);
-if(!st.isDirectory() || (process.platform!=='win32' && process.getuid && (st.uid!==process.getuid() || (st.mode&0o022)))) throw Error('Unsafe Room runtime cache.');
+if(!st.isDirectory() || st.uid!==process.getuid() || (st.mode&0o022)) throw Error('Unsafe Room runtime cache.');
 const dest=join(cache,'${id}');
 if(!existsSync(dest)) {
  const stage=mkdtempSync(join(cache,'unpack-'));

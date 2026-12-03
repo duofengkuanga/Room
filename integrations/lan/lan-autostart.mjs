@@ -6,13 +6,8 @@ import { dirname, join } from "node:path";
 import { LAN_DAEMON_COMMAND } from "./lan-daemon.mjs";
 import { ROOM_HOME_ENV } from "./state-lock.mjs";
 export const AUTOSTART_LABEL = "com.duofengkuanga.room.lan";
-const WINDOWS_RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const WINDOWS_RUN_VALUE = "room-lan";
 function xmlEscape(value) {
     return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-function quoteWindows(arg) {
-    return /[\s"]/.test(arg) ? '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1') + '"' : arg;
 }
 function quoteSystemd(arg) {
     return /[\s"\\]/.test(arg) ? `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : arg;
@@ -51,13 +46,6 @@ ${envBlock}  <key>RunAtLoad</key>
             content
         };
     }
-    if (platform === "win32") {
-        const args = [...selfCommand];
-        if (roomHome) args.push("--room-home", roomHome);
-        args.push("up");
-        return { kind: "registry", key: WINDOWS_RUN_KEY, value: WINDOWS_RUN_VALUE,
-            data: args.map(quoteWindows).join(" ") };
-    }
     if (platform === "linux") {
         const envLine = typeof roomHome === "string" && roomHome !== "" ? `Environment=${quoteSystemd(`${ROOM_HOME_ENV}=${roomHome}`)}\n` : "";
         const content = `[Unit]
@@ -85,111 +73,54 @@ WantedBy=default.target
             ]
         };
     }
-    return null;
+    throw new Error('Room LAN autostart requires macOS or Linux.');
 }
 export function enableAutostart(plan) {
-    if (plan.kind === "file") {
-        mkdirSync(dirname(plan.path), {
-            recursive: true
-        });
-        writeFileSync(plan.path, plan.content, {
-            mode: 0o644
-        });
-        if (plan.activate !== undefined) {
-            const [cmd, ...args] = plan.activate;
-            const result = spawnSync(cmd, args, {encoding:"utf8"});
-            if (result.status !== 0) throw new Error("systemd could not enable Room LAN autostart.");
-        }
-        return plan.path;
-    }
-    const out = spawnSync("reg", [
-        "add",
-        plan.key,
-        "/v",
-        plan.value,
-        "/t",
-        "REG_SZ",
-        "/d",
-        plan.data,
-        "/f"
-    ], {
-        encoding: "utf8",
-        windowsHide: true
+    mkdirSync(dirname(plan.path), {
+        recursive: true
     });
-    if (out.status !== 0) throw new Error(`reg add failed: ${out.stderr ?? out.error}`);
-    return `${plan.key}\\${plan.value}`;
+    writeFileSync(plan.path, plan.content, {
+        mode: 0o644
+    });
+    if (plan.activate !== undefined) {
+        const [cmd, ...args] = plan.activate;
+        const result = spawnSync(cmd, args, {encoding:"utf8"});
+        if (result.status !== 0) throw new Error("systemd could not enable Room LAN autostart.");
+    }
+    return plan.path;
 }
 export function disableAutostart(plan) {
-    if (plan.kind === "file") {
-        if (plan.activate !== undefined) {
-            try {
-                lstatSync(plan.path);
-            } catch (error) {
-                if (error.code === 'ENOENT') return false;
-                throw error;
-            }
-            const result = spawnSync('systemctl', ['--user', 'disable', 'room-lan.service'], {stdio:'ignore'});
-            if (result.error) throw result.error;
-            if (result.status !== 0) throw new Error('systemd could not disable Room LAN autostart.');
-        }
+    if (plan.activate !== undefined) {
         try {
-            unlinkSync(plan.path);
-            return true;
+            lstatSync(plan.path);
         } catch (error) {
             if (error.code === 'ENOENT') return false;
             throw error;
         }
+        const result = spawnSync('systemctl', ['--user', 'disable', 'room-lan.service'], {stdio:'ignore'});
+        if (result.error) throw result.error;
+        if (result.status !== 0) throw new Error('systemd could not disable Room LAN autostart.');
     }
-    if (autostartState(plan) === 'off') return false;
-    const out = spawnSync("reg", [
-        "delete",
-        plan.key,
-        "/v",
-        plan.value,
-        "/f"
-    ], {
-        windowsHide: true,
-        stdio: "ignore"
-    });
-    if (out.error) throw out.error;
-    if (out.status !== 0) {
-        if (autostartState(plan) === 'off') return false;
-        throw new Error('reg could not remove Room LAN autostart.');
+    try {
+        unlinkSync(plan.path);
+        return true;
+    } catch (error) {
+        if (error.code === 'ENOENT') return false;
+        throw error;
     }
-    return true;
 }
 export function autostartState(plan) {
-    if (plan.kind === "file") {
-        try {
-            if (readFileSync(plan.path, 'utf8') !== plan.content) return 'stale';
-        } catch (error) {
-            if (error.code === 'ENOENT') return 'off';
-            throw error;
-        }
-        if (plan.activate === undefined) return 'on';
-        const result = spawnSync('systemctl', ['--user', 'is-enabled', 'room-lan.service'], {encoding:'utf8'});
-        if (result.error) throw result.error;
-        const state = result.stdout?.trim();
-        if (result.status === 0 && state === 'enabled') return 'on';
-        if (['disabled', 'masked', 'enabled-runtime', 'masked-runtime'].includes(state)) return 'off';
-        throw new Error('systemd could not confirm Room LAN autostart.');
+    try {
+        if (readFileSync(plan.path, 'utf8') !== plan.content) return 'stale';
+    } catch (error) {
+        if (error.code === 'ENOENT') return 'off';
+        throw error;
     }
-    const query = key => spawnSync('reg', ['query', key], {encoding:'utf8', windowsHide:true});
-    const out = query(plan.key);
-    if (out.error) throw out.error;
-    if (out.status !== 0) {
-        // reg reports the same status for a missing key and denied access.
-        const parent = query(plan.key.slice(0, plan.key.lastIndexOf('\\')));
-        if (parent.error) throw parent.error;
-        const fullKey = plan.key.replace(/^HKCU\\/i, 'HKEY_CURRENT_USER\\').toLowerCase();
-        if (parent.status === 0 && !parent.stdout.split(/\r?\n/).some(line => line.trim().toLowerCase() === fullKey)) return 'off';
-        throw new Error('reg could not read Room LAN autostart.');
-    }
-    for (const line of out.stdout.split(/\r?\n/)) {
-        const row = /^\s*(.*?)\s+(REG_\w+)(?:\s+(.*))?$/.exec(line);
-        if (row && row[1].toLowerCase() === plan.value.toLowerCase()) {
-            return row[2] === 'REG_SZ' && row[3] === plan.data ? 'on' : 'stale';
-        }
-    }
-    return 'off';
+    if (plan.activate === undefined) return 'on';
+    const result = spawnSync('systemctl', ['--user', 'is-enabled', 'room-lan.service'], {encoding:'utf8'});
+    if (result.error) throw result.error;
+    const state = result.stdout?.trim();
+    if (result.status === 0 && state === 'enabled') return 'on';
+    if (['disabled', 'masked', 'enabled-runtime', 'masked-runtime'].includes(state)) return 'off';
+    throw new Error('systemd could not confirm Room LAN autostart.');
 }

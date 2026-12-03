@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { deliverGrok, findGrokLeaders, listGrokSessions } from '../integrations/hosts/grok.mjs';
-import { selectWindowsGrokPipe, streamFromVerifiedPipe, sidToString } from '../integrations/hosts/grok-win.mjs';
 
 const uuid = 'e094f851-f11c-4de0-867d-2e11b2fd0e41';
 
@@ -25,43 +24,6 @@ test('Linux rejects a same-UID socket and lock owned by a non-Grok executable', 
   chmodSync(socket,0o600);
   writeFileSync(join(home,'leader.lock'),String(process.pid),{mode:0o600});
   assert.deepEqual(findGrokLeaders({GROK_HOME:home}),[]);
-});
-
-test('Windows Grok pipe authenticates the exact retained handle before any frame is written', async()=>{
-  const user='S-1-5-21-777';
-  const facts={serverPid:123,pipeOwnerSid:user,serverUserSid:user,serverImagePath:'C:\\tools\\grok.exe'};
-  const name='grok-leader-0000000000000123', other='grok-leader-0000000000000124';
-  function fixture(values) {
-    const closed=[],writes=[];
-    const api={currentUserSid:()=>user, open(path) {
-      const key=path.split('\\').at(-1), identity=values[key];
-      if (!identity) return null;
-      return {facts:()=>identity,close:()=>closed.push(key),available:()=>0,
-        write(data) {const taken=Math.min(data.length,2);writes.push([key,data.subarray(0,taken).toString()]);return taken;}};
-    }};
-    return {closed,writes,api};
-  }
-  for(const delta of [{serverPid:456},{serverUserSid:'S-1-5-21-99'},{pipeOwnerSid:'S-1-5-21-99'},
-    {serverImagePath:'C:\\tools\\other.exe'},{serverImagePath:null},{pipeOwnerSid:null}]) {
-    const f=fixture({[name]:{...facts,...delta}});
-    assert.throws(()=>selectWindowsGrokPipe(123,f.api,[name]),/No unique/);
-    assert.deepEqual(f.closed,[name]);
-    assert.deepEqual(f.writes,[]);
-  }
-  const duplicates=fixture({[name]:facts,[other]:facts});
-  assert.throws(()=>selectWindowsGrokPipe(123,duplicates.api,[name,other]),/No unique/);
-  assert.deepEqual(duplicates.closed,[name,other]);
-  assert.deepEqual(duplicates.writes,[]);
-  const valid=fixture({[name]:{...facts,pipeOwnerSid:'S-1-5-32-544'},[other]:{...facts,serverPid:987}});
-  const handle=selectWindowsGrokPipe(123,valid.api,['another-application',other,name]);
-  assert.deepEqual(valid.closed,[other]);
-  const socket=streamFromVerifiedPipe(handle);
-  await new Promise((ok,fail)=>socket.write(Buffer.from('abc'),err=>err?fail(err):ok()));
-  assert.deepEqual(valid.writes,[[name,'ab'],[name,'c']]);
-  const done=once(socket,'close');socket.destroy();await done;
-  assert.deepEqual(valid.closed,[other,name]);
-  assert.equal(sidToString(Buffer.from([1,2,0,0,0,0,0,5,32,0,0,0,32,2,0,0]),0),'S-1-5-32-544');
-  assert.equal(sidToString(Buffer.alloc(5),0),null);
 });
 
 // Use the real OS PID/name, lock and socket checks; no host files or installed Grok are used.
@@ -93,9 +55,7 @@ const childProgram = [
   'process.on("SIGTERM",()=>server.close(()=>process.exit(0)));',
 ].join('\n');
 
-test('Grok leader adapter uses a resident same-user session and an exact correlated queue receipt', {
-  skip: process.platform === 'win32',
-}, async t => {
+test('Grok leader adapter uses a resident same-user session and an exact correlated queue receipt', async t => {
   const base = Buffer.byteLength(tmpdir()) < 65 ? tmpdir() : '/tmp';
   const home = mkdtempSync(join(base,'room-grok-')), exe = join(home,'grok');
   copyFileSync(realpathSync(process.execPath),exe,constants.COPYFILE_FICLONE);

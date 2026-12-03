@@ -135,7 +135,6 @@ async function lanUp(ctx) {
     ], {
         stdio: "ignore",
         env,
-        windowsHide: true,
         detached: true
     });
     child.unref();
@@ -213,7 +212,7 @@ function lanStatus(ctx) {
     if (inactive > 0) console.log(L.statusInactivePeers(inactive));
     if (offers.length > 0) console.log(L.statusOffers(offers.length));
     const plan = autostartPlan(process.platform, ctx.selfCommand);
-    if (plan !== null) console.log(L.statusAutostart(autostartState(plan)));
+    console.log(L.statusAutostart(autostartState(plan)));
 }
 function lanPeers(ctx) {
     const L = lanMessages(ctx.lang);
@@ -590,7 +589,6 @@ export async function cmdLan(ctx) {
             {
                 if (arg !== "on" && arg !== "off") ctx.fail(L.usage);
                 const plan = autostartPlan(process.platform, ctx.selfCommand);
-                if (plan === null) ctx.fail(L.autostartUnsupported);
                 if (arg === "on") console.log(L.autostartOn(enableAutostart(plan)));
                 else console.log(L.autostartOff(disableAutostart(plan)));
                 return;

@@ -242,9 +242,7 @@ test('a local address containing @ cannot capture a DM intended for a remote pee
   );
 });
 
-test('Codex discovery queries live holder PIDs once regardless of the number of archived rollouts', {
-  skip: process.platform === 'win32',
-}, t => {
+test('Codex discovery queries live holder PIDs once regardless of the number of archived rollouts', t => {
   const {dir, env} = sandbox(t);
   const day = join(env.CODEX_HOME, 'sessions', '2026', '11', '26');
   mkdirSync(day, {recursive:true});

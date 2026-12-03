@@ -45,12 +45,12 @@ test('release check can use the public API without gh and never suggests a downg
     });
     assert.equal(JSON.parse(text).update_available,available);
   }
-  const runtime = join(root, process.platform === 'win32' ? 'room.exe' : 'room');
+  const runtime = join(root, 'room');
   const guard = [
     "import assert from 'node:assert/strict';",
     'const {upgrade}=await import('+JSON.stringify(pathToFileURL(file).href)+');',
     'process.execPath = ' + JSON.stringify(runtime) + ';',
-    "const name = 'room-' + process.platform + '-' + process.arch + (process.platform === 'win32' ? '.exe' : '');",
+    "const name = 'room-' + process.platform + '-' + process.arch;",
     "globalThis.fetch = async () => ({ok:true, json: async () => ({tag_name:'v2.0.0', assets:[{name, id:1, digest:'sha256:'+'a'.repeat(64)}]})});",
     'await assert.rejects(upgrade(false), /install manager/);',
   ].join('\n');

@@ -20,7 +20,7 @@ test('paired LAN access requires local enrollment, independently of old peers an
   old.prepare('INSERT INTO peers(address) VALUES(?)').run(observed);
   old.close();
   // Existing databases are private, including the pre-migration fixture.
-  if (process.platform !== 'win32') chmodSync(path, 0o600);
+  chmodSync(path, 0o600);
   const local = new Room('fixture:joined', home);
   const db = new DatabaseSync(path);
   const grok = 'grok:22345678-aaaa-4bbb-8ddd-123456789abc';

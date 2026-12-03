@@ -7,37 +7,34 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-const windows = process.platform === 'win32';
-const script = fileURLToPath(new URL(windows ? '../install.ps1' : '../install.sh', import.meta.url));
+const script = fileURLToPath(new URL('../install.sh', import.meta.url));
 const tag = 'v0.3.1';
 
 function installer(t, releaseTag = tag) {
   const root = mkdtempSync(join(tmpdir(), 'room-offline-install-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const release = join(root,'release'), prefix = join(root,'installation with spaces'), marker = join(root,'calls');
-  const asset = 'room-' + process.platform + '-' + process.arch + (windows ? '.exe' : '');
+  const asset = 'room-' + process.platform + '-' + process.arch;
   mkdirSync(join(release,releaseTag), { recursive: true });
   const source = join(release,releaseTag,asset);
   const contents = Buffer.from('#!/bin/sh\nprintf "%s\\n" "$*" >> "$ROOM_TEST_LOG"\n');
   const digest = createHash('sha256').update(contents).digest('hex');
   writeFileSync(source, contents);
   writeFileSync(source + '.sha256', digest + '  ' + asset + '\n');
-  const target = join(prefix,windows ? 'room.exe' : 'room');
-  const env = { ...process.env, HOME:root, USERPROFILE:root, ROOM_INSTALL_DIR:'', ROOM_VERSION:'', ROOM_ASSET_DIR:'',
+  const target = join(prefix,'room');
+  const env = { ...process.env, HOME:root, ROOM_INSTALL_DIR:'', ROOM_VERSION:'', ROOM_ASSET_DIR:'',
     ROOM_INSTALL_SKILLS:'', ROOM_TEST_LOG:marker };
-  const run = (args, extra = {}) => spawnSync(windows ? 'powershell.exe' : 'sh',
-    windows ? ['-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',script,...args] : [script,...args],
+  const run = (args, extra = {}) => spawnSync('sh', [script,...args],
     { cwd:root, env:{ ...env,...extra }, encoding:'utf8' });
   return {root,release,prefix,marker,source,target,contents,digest,asset,run};
 }
 
 test('offline installer verifies bytes before installing and preserves unrelated destinations', t => {
   const s=installer(t);
-  const args=windows ? ['-Version','0.3.1','-AssetDir',s.release,'-InstallDir',s.prefix,'-BinaryOnly']
-    : ['--version','0.3.1','--asset-dir',s.release,'--install-dir',s.prefix,'--binary-only'];
+  const args=['--version','0.3.1','--asset-dir',s.release,'--install-dir',s.prefix,'--binary-only'];
   const succeeds = (step, result) => assert.equal(result.status,0,
     step+' failed: '+(result.error?.message||'')+' '+result.stderr+' '+result.stdout);
-  succeeds('installer help',s.run([windows ? '-Help' : '--help']));
+  succeeds('installer help',s.run(['--help']));
   assert.equal(existsSync(s.prefix),false);
   succeeds('first verified installation',s.run(args));
   assert.deepEqual(readFileSync(s.target),s.contents);
@@ -51,13 +48,12 @@ test('offline installer verifies bytes before installing and preserves unrelated
   assert.equal(after.mtimeMs,before.mtimeMs);
   writeFileSync(s.target,'existing other tool');
   assert.notEqual(s.run(args).status,0);
-  const replace=windows?'-Replace':'--replace';
   writeFileSync(s.source + '.sha256','0'.repeat(64));
-  const corrupt=s.run([...args,replace]);
+  const corrupt=s.run([...args,'--replace']);
   assert.notEqual(corrupt.status,0); assert.match(corrupt.stderr,/SHA-256/i);
   assert.equal(readFileSync(s.target,'utf8'),'existing other tool');
   writeFileSync(s.source + '.sha256',s.digest);
-  succeeds('explicit replacement',s.run([...args,replace]));
+  succeeds('explicit replacement',s.run([...args,'--replace']));
   assert.deepEqual(readFileSync(s.target),s.contents);
 });
 
@@ -74,67 +70,25 @@ test('installer accepts prerelease and build identifiers together and rejects ma
   }
 });
 
-test('Windows anonymous pinned installs fetch both assets from the tag and reject a bad checksum', {skip:!windows}, t => {
-  const s = installer(t);
-  const fixture = join(s.root, 'anonymous.ps1');
-  writeFileSync(fixture, [
-    'param([string] $Pin, [switch] $Replace)',
-    "$ErrorActionPreference = 'Stop'",
-    "function global:gh { if ($args[0] -ne 'auth') { throw 'Unexpected gh call' }; $global:LASTEXITCODE = 1 }",
-    "function Stop-RoomRest { throw 'Unexpected GitHub REST API call' }",
-    'function Get-RoomFixture([string] $Uri, [string] $OutFile, [switch] $UseBasicParsing) {',
-    '    if ($Uri -ceq $env:ROOM_TEST_URL) { [IO.File]::Copy($env:ROOM_TEST_SOURCE, $OutFile) }',
-    '    elseif ($Uri -ceq "$env:ROOM_TEST_URL.sha256") { [IO.File]::Copy("$env:ROOM_TEST_SOURCE.sha256", $OutFile) }',
-    '    else { throw "Unexpected download URL: $Uri" }',
-    '}',
-    'Set-Alias -Name Invoke-RestMethod -Value Stop-RoomRest',
-    'Set-Alias -Name Invoke-WebRequest -Value Get-RoomFixture',
-    '$installArgs = @{ BinaryOnly = $true; Replace = $Replace }',
-    "if ($Pin) { $installArgs['Version'] = $Pin }",
-    '& $env:ROOM_TEST_INSTALLER @installArgs',
-  ].join('\n'));
-  const run = (args, version = '') => spawnSync('powershell.exe',
-    ['-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',fixture,...args], {
-      encoding:'utf8', cwd:s.root, env:{...process.env, ROOM_ASSET_DIR:'', ROOM_INSTALL_DIR:s.prefix,
-        ROOM_VERSION:version, ROOM_TEST_INSTALLER:script, ROOM_TEST_SOURCE:s.source,
-        ROOM_TEST_URL:'https://github.com/duofengkuanga/Room/releases/download/' + tag + '/' + s.asset},
-    });
-  const installed = run(['-Pin', tag.slice(1)]);
-  assert.equal(installed.status, 0, installed.stderr);
-  assert.deepEqual(readFileSync(s.target), s.contents);
-  writeFileSync(s.source + '.sha256', '0'.repeat(64));
-  const corrupt = run(['-Replace'], tag);
-  assert.notEqual(corrupt.status, 0);
-  assert.match(corrupt.stderr, /SHA-256 digest mismatch/i);
-  assert.deepEqual(readFileSync(s.target), s.contents);
-});
-
 test('default user install registers skills and explicit preferences override the default', t => {
   const s = installer(t);
-  if (windows) {
-    // Use a native test executable that records a real "skill install" invocation.
-    const bytes = readFileSync(process.execPath);
-    writeFileSync(s.source, bytes);
-    writeFileSync(s.source + '.sha256', createHash('sha256').update(bytes).digest('hex'));
-    writeFileSync(join(s.root, 'skill'), 'require("node:fs").appendFileSync(process.env.ROOM_TEST_LOG, "skill " + process.argv.slice(2).join(" ") + "\\n");');
-  }
   const env = {ROOM_ASSET_DIR:s.release, ROOM_VERSION:tag};
   const installed = s.run([], env);
   assert.equal(installed.status, 0, installed.stderr);
-  assert.ok(existsSync(join(s.root, '.local', 'bin', windows ? 'room.exe' : 'room')));
+  assert.ok(existsSync(join(s.root, '.local', 'bin', 'room')));
   assert.match(installed.stdout, /PATH/);
   assert.equal(readFileSync(s.marker, 'utf8'), 'skill install\n');
   const optOut = s.run([], {...env, ROOM_INSTALL_SKILLS:'0'});
   assert.equal(optOut.status, 0, optOut.stderr);
-  const binaryOnly = s.run([windows ? '-BinaryOnly' : '--binary-only'], {...env, ROOM_INSTALL_SKILLS:'1'});
+  const binaryOnly = s.run(['--binary-only'], {...env, ROOM_INSTALL_SKILLS:'1'});
   assert.equal(binaryOnly.status, 0, binaryOnly.stderr);
   assert.equal(readFileSync(s.marker, 'utf8'), 'skill install\n');
-  const withSkills = s.run([windows ? '-WithSkills' : '--with-skills'], {...env, ROOM_INSTALL_SKILLS:'0'});
+  const withSkills = s.run(['--with-skills'], {...env, ROOM_INSTALL_SKILLS:'0'});
   assert.equal(withSkills.status, 0, withSkills.stderr);
   assert.equal(readFileSync(s.marker, 'utf8'), 'skill install\nskill install\n');
 });
 
-test('POSIX installer repairs permissions only with explicit replacement', {skip:windows}, t => {
+test('POSIX installer repairs permissions only with explicit replacement', t => {
   const s=installer(t);
   const env={ROOM_INSTALL_DIR:s.prefix,ROOM_ASSET_DIR:s.release,ROOM_VERSION:tag};
   const r=s.run(['--with-skills'],env);
@@ -149,7 +103,7 @@ test('POSIX installer repairs permissions only with explicit replacement', {skip
   assert.equal(readFileSync(s.marker,'utf8'),'skill install\nskill install\n');
 });
 
-test('private release uses existing gh login and downloads the selected immutable asset', {skip:windows}, t => {
+test('private release uses existing gh login and downloads the selected immutable asset', t => {
   const s=installer(t);
   const bin=join(s.root,'bin'), audit=join(s.root,'gh-calls'); mkdirSync(bin);
   writeFileSync(join(bin,'gh'),[
@@ -170,7 +124,7 @@ test('private release uses existing gh login and downloads the selected immutabl
   assert.equal(readFileSync(s.marker, 'utf8'), 'skill install\n');
 });
 
-test('POSIX first install never clobbers a different binary created between validation and publication', {skip:windows}, t=>{
+test('POSIX first install never clobbers a different binary created between validation and publication', t=>{
   const s=installer(t);
   const bin=join(s.root,'race-bin'); mkdirSync(bin);
   // Inject the competing writer immediately after the stage is ready, before its atomic publication.
@@ -213,7 +167,7 @@ esac
   return {s, run, audit, releases, assetUrl};
 }
 
-test('anonymous POSIX install pins both public assets without a release API or a latest lookup', {skip:windows}, t => {
+test('anonymous POSIX install pins both public assets without a release API or a latest lookup', t => {
   const {s, run, audit, assetUrl} = publicInstaller(t);
   const result = run(['--version', tag]);
   assert.equal(result.status, 0, result.stderr);
@@ -222,7 +176,7 @@ test('anonymous POSIX install pins both public assets without a release API or a
   assert.equal(readFileSync(s.marker, 'utf8'), 'skill install\n');
 });
 
-test('latest public installation follows only a valid release tag in this repository', {skip:windows}, t => {
+test('latest public installation follows only a valid release tag in this repository', t => {
   const {s, run, releases, audit, assetUrl} = publicInstaller(t, 'v1.2.3+build.7');
   for (const redirect of ['', 'https://example.org/tag/v1.2.3', 'https://github.com/other/Room/releases/tag/v1.2.3',
     releases + '/tag/v1.2.3/extra', releases + '/tag/v1.2.3?download=1']) {
@@ -238,7 +192,7 @@ test('latest public installation follows only a valid release tag in this reposi
   assert.deepEqual(readFileSync(s.target), s.contents);
 });
 
-test('missing or mismatched public checksums leave the installed executable intact', {skip:windows}, t => {
+test('missing or mismatched public checksums leave the installed executable intact', t => {
   const {s, run} = publicInstaller(t);
   mkdirSync(s.prefix);
   writeFileSync(s.target, 'existing binary');

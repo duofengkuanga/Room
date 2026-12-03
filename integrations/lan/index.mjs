@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { basename, isAbsolute } from 'node:path';
+import { basename } from 'node:path';
 import { Room } from '../../lib/room.mjs';
 import { wakeState } from '../../lib/channels.mjs';
 import { assertAllowedHost, assertAllowedRuntime } from '../../lib/identity.mjs';
@@ -17,11 +17,6 @@ export { lanWhoJson, lanWhoJson as remoteRoster };
 
 export async function lanCommand(argv) {
   assertAllowedRuntime();
-  if (argv[0] === '--room-home') {
-    if (!argv[1] || !isAbsolute(argv[1])) throw new Error('Absolute Room home path required.');
-    process.env.ROOM_HOME = argv[1];
-    argv = argv.slice(2);
-  }
   const lang = (process.env.ROOM_LANG || process.env.LANG || '').startsWith('zh') ? 'zh' : 'en';
   if (argv.length === 1 && argv[0] === LAN_DAEMON_COMMAND) return runLanDaemon(version, lang);
   const options = Object.fromEntries(['port', 'bind', 'name', 'label', 'addr', 'for'].map(k => [k, {type: 'string'}]));
@@ -29,7 +24,7 @@ export async function lanCommand(argv) {
   const {values, positionals} = parseArgs({ args: argv, options, allowPositionals: true });
   if (values.help) { console.log(lanMessages(lang).help); return; }
   const standalone = Boolean(process.versions.bun && process.env.ROOM_STANDALONE === '1' &&
-    !/^bun(?:\.exe)?$/i.test(basename(process.execPath)));
+    basename(process.execPath).toLowerCase() !== 'bun');
   await cmdLan({ lang, positional: positionals, flags: new Map(Object.entries(values)), standalone,
     selfCommand: standalone ? [process.execPath, 'lan'] : [process.execPath, runner],
     fail(message) { throw new Error(message); } });

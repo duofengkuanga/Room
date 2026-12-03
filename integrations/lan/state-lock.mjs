@@ -13,7 +13,7 @@ export function roomHome(env = process.env) {
         mode: 0o700
     });
     const dir = lstatSync(home);
-    if (!dir.isDirectory() || process.getuid && (dir.uid !== process.getuid() || dir.mode & 0o022)) throw new Error("ROOM_HOME must be controlled by the current user.");
+    if (!dir.isDirectory() || dir.uid !== process.getuid() || (dir.mode & 0o022) !== 0) throw new Error("ROOM_HOME must be controlled by the current user.");
     return home;
 }
 const LOCK_TIMEOUT_ENV = "ROOM_LOCK_TIMEOUT_MS", LOCK_TIMEOUT_MS = 5000, LOCK_RETRY_MS = 25, LOCK_STALE_MIN_MS = 1000;

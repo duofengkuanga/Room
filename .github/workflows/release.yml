@@ -46,15 +46,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15,        os: darwin, arch: arm64, suffix: '' }
-          - { runner: macos-15-intel,  os: darwin, arch: x64,   suffix: '' }
-          - { runner: ubuntu-24.04,    os: linux,  arch: x64,   suffix: '' }
-          - { runner: ubuntu-24.04-arm, os: linux, arch: arm64, suffix: '' }
-          - { runner: windows-2025,    os: win32,  arch: x64,   suffix: '.exe' }
-          - { runner: windows-11-arm,  os: win32,  arch: arm64, suffix: '.exe' }
+          - { runner: macos-15,         os: darwin, arch: arm64 }
+          - { runner: macos-15-intel,   os: darwin, arch: x64 }
+          - { runner: ubuntu-24.04,     os: linux,  arch: x64 }
+          - { runner: ubuntu-24.04-arm, os: linux,  arch: arm64 }
     runs-on: ${{ matrix.runner }}
     env:
-      ROOM_ASSET: room-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.suffix }}
+      ROOM_ASSET: room-${{ matrix.os }}-${{ matrix.arch }}
       TARGET_OS: ${{ matrix.os }}
       TARGET_ARCH: ${{ matrix.arch }}
     steps:
@@ -179,12 +177,11 @@ jobs:
           assets=()
           notes="$RUNNER_TEMP/room-release-notes.md"
           printf '### macOS signing\n\n' > "$notes"
-          for os in darwin linux win32; do
+          for os in darwin linux; do
             for arch in x64 arm64; do
               asset="room-$os-$arch"
               prefix=build
               if [[ "$os" == darwin ]]; then prefix=signed; fi
-              if [[ "$os" == win32 ]]; then asset="$asset.exe"; fi
               source="downloads/$prefix-$asset"
               expected=$(awk 'NR==1 {print $1}' "$source/$asset.sha256")
               [[ "$expected" =~ ^[0-9a-f]{64}$ ]]

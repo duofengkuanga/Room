@@ -36,7 +36,7 @@ test('real Pi RPC registers the exact session, defers a channel mention while bu
     const root=mkdtempSync(join(tmpdir(),'room-real-pi-')), home=join(root,'mail');
     const room=new Room('fixture:origin',home);
     const events=[];
-    const env=Object.fromEntries(['PATH','HOME','USER','USERPROFILE','SYSTEMROOT','WINDIR','TMPDIR','TEMP','TMP','LANG','TERM']
+    const env=Object.fromEntries(['PATH','HOME','USER','TMPDIR','TEMP','TMP','LANG','TERM']
       .filter(key=>process.env[key]).map(key=>[key,process.env[key]]));
     Object.assign(env,{ROOM_HOME:home,PI_CODING_AGENT_DIR:join(root,'pi'),PI_OFFLINE:'1',NO_COLOR:'1'});
     const fixture=fileURLToPath(new URL('./fixtures/pi/offline-provider.js',import.meta.url));

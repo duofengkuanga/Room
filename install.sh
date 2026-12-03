@@ -38,7 +38,7 @@ if [ -z "$destination" ]; then destination="$HOME/.local/bin"; fi
 case "$destination" in /*) ;; *) fail 'install directory must be an absolute path' ;; esac
 case "$skills" in 0|1) ;; *) fail 'ROOM_INSTALL_SKILLS must be 0 or 1' ;; esac
 [ -z "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_CODE_SESSION_ID:-}" ] || fail 'Claude Code is excluded.'
-case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; *) fail 'use install.ps1 on Windows' ;; esac
+case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; *) fail 'Room requires macOS or Linux' ;; esac
 case "$(uname -m)" in arm64|aarch64) arch=arm64 ;; x86_64|amd64) arch=x64 ;; *) fail 'no release target for this architecture' ;; esac
 asset="room-$os-$arch"
 repo=duofengkuanga/Room

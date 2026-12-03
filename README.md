@@ -14,11 +14,11 @@ Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可�
 
 Room 技能会查找可用会话。只有一个符合条件的接收方时，agent 直接派任务。有多个时，会列出名称和工作目录让你选。对方按原消息回信，结果回到发起任务的聊天。想先看看有哪些会话，可以说「用 Room 看看谁在线」。
 
-**在 macOS 或 Linux 上安装 v0.1.0**。该版本发布后，在任意目录运行下面的命令即可。匿名安装直接从该版本的 GitHub Release 下载程序与校验文件，核对 SHA-256 后安装。
+**在 macOS 或 Linux 上安装 v0.1.1**。在终端的任意目录运行下面的命令即可。匿名安装直接从该版本的 GitHub Release 下载程序与校验文件，核对 SHA-256 后安装。
 
 ```sh
-room_installer=$(curl -fsSL 'https://raw.githubusercontent.com/duofengkuanga/Room/v0.1.0/install.sh') &&
-  sh -c "$room_installer" install.sh --version v0.1.0
+room_installer=$(curl -fsSL 'https://raw.githubusercontent.com/duofengkuanga/Room/v0.1.1/install.sh') &&
+  sh -c "$room_installer" install.sh --version v0.1.1
 ```
 
 如果已经检出仓库，可以在仓库根目录选择一种方式。
@@ -26,8 +26,7 @@ room_installer=$(curl -fsSL 'https://raw.githubusercontent.com/duofengkuanga/Roo
 | 使用方式 | 运行一次 |
 | --- | --- |
 | 直接使用这份源码，已安装 Node.js 22.19 或更高版本 | `node ./bin/room.mjs skill install` |
-| 在 macOS / Linux 安装 v0.1.0 Release | `sh install.sh --version v0.1.0` |
-| 在 Windows PowerShell 安装 v0.1.0 Release | `.\install.ps1 -Version v0.1.0` |
+| 在 macOS / Linux 安装 v0.1.1 Release | `sh install.sh --version v0.1.1` |
 
 安装器默认将程序放到用户目录的 `.local/bin`，并安装 Codex 技能、Pi 扩展和 OpenCode 插件。源码安装会在技能里记住本次使用的 Node 和 Room 路径，请保留这份源码。安装后让宿主重新加载资源，已经打开的 Pi 输入 `/reload`。也可以用下列入口显式选择技能。
 
@@ -64,7 +63,7 @@ room_installer=$(curl -fsSL 'https://raw.githubusercontent.com/duofengkuanga/Roo
 
 ## 安装、检查和构建
 
-源码检出后运行 `npm test`。本地已有 Bun 时，运行 `npm run build:standalone -- dist/room` 可以构建当前平台的单文件程序。安装器支持校验指定版本制品，请运行 `sh install.sh --help` 或查看 PowerShell 安装脚本的参数。正式发布由维护者单独触发。[发布与签名](docs/release.md)
+源码检出后运行 `npm test`。本地已有 Bun 时，运行 `npm run build:standalone -- dist/room` 可以构建当前平台的单文件程序。安装器支持校验指定版本制品，运行 `sh install.sh --help` 可查看参数。正式发布由维护者单独触发。[发布与签名](docs/release.md)
 
 `room doctor` 检查数据库和宿主资源。`room skill install` 安装 Room 自己维护的操作说明及 Pi、OpenCode 加载入口，`room doctor --fix` 安装后复查。其他宿主的接入和验证范围见[宿主接入说明](integrations/hosts/README.md)。
 

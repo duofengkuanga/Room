@@ -15,11 +15,11 @@ def room_binary():
     if not candidate:
         candidate = Path(__file__).resolve().parents[3] / "bin" / "room.mjs"
     path = Path(candidate)
-    if not path.is_absolute() or path.name.lower() not in ("room", "room.mjs", "room.exe"):
+    if not path.is_absolute() or path.name.lower() not in ("room", "room.mjs"):
         raise ValueError("Set ROOM_BIN to the absolute path of the Room executable.")
     if not path.is_file() or any("claude-code" == part.lower() for part in path.resolve().parts):
         raise ValueError("Room executable unavailable.")
-    if path.resolve().name.lower() not in ("room", "room.mjs", "room.exe"):
+    if path.resolve().name.lower() not in ("room", "room.mjs"):
         raise ValueError("Unexpected Room executable.")
     return str(path)
 

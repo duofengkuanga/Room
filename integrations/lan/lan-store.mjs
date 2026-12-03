@@ -21,17 +21,17 @@ function ensureDir(path) {
         mode: 0o700
     });
     const dir = lstatSync(path);
-    if (!dir.isDirectory() || typeof process.getuid === "function" && (dir.uid !== process.getuid() || (dir.mode & 0o077) !== 0)) throw new LanStateError("LAN state directory is not private: " + path);
+    if (!dir.isDirectory() || dir.uid !== process.getuid() || (dir.mode & 0o077) !== 0) throw new LanStateError("LAN state directory is not private: " + path);
 }
 export class LanStateError extends Error {
 }
 function assertPrivateFile(path) {
     const stat = lstatSync(path);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new LanStateError(`${path} is not a regular file`);
-    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    if (stat.uid !== process.getuid()) {
         throw new LanStateError(`${path} is not owned by the current user`);
     }
-    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
+    if ((stat.mode & 0o077) !== 0) {
         throw new LanStateError(`${path} is accessible by other users (mode ${(stat.mode & 0o777).toString(8)}); run: chmod 600 ${path}`);
     }
 }

@@ -13,7 +13,7 @@ import { Room } from '../lib/room.mjs';
 import { DatabaseSync } from '../lib/sqlite.mjs';
 import { remoteDm } from '../integrations/lan/index.mjs';
 import { startLanServer } from '../integrations/lan/lan-daemon.mjs';
-import { autostartPlan, autostartState, disableAutostart } from '../integrations/lan/lan-autostart.mjs';
+import { autostartPlan, autostartState, disableAutostart, enableAutostart } from '../integrations/lan/lan-autostart.mjs';
 import { createPairOffer, closePairOffer, decidePairRequest, loadPairOffer, findPeer, listPeers, loadLanConfig, loadOrCreateIdentity,
   grantTerms, settlePairRequest, submitPairRequest,
   saveLanConfig, setPeerTerms, trustPeer, writeDaemonState } from '../integrations/lan/lan-store.mjs';
@@ -27,7 +27,9 @@ const runner = fileURLToPath(new URL('../integrations/lan/runner.mjs', import.me
 
 test('autostart distinguishes absent configuration from file and manager failures', t => {
   const home = mkdtempSync(join(tmpdir(), 'room-lan-autostart-'));
-  const plan = {kind:'file', path:join(home, 'unit'), content:'unit'};
+  const command = ['/opt/room bin/room', 'lan'];
+  const plan = autostartPlan('darwin', command, {}, home);
+  const linux = autostartPlan('linux', command, {}, home);
   let respond;
   const manager = t.mock.method(childProcess, 'spawnSync', (cmd, args) => respond(cmd, args));
   syncBuiltinESMExports();
@@ -38,36 +40,32 @@ test('autostart distinguishes absent configuration from file and manager failure
   });
   assert.equal(autostartState(plan), 'off');
   assert.equal(disableAutostart(plan), false);
-  fs.mkdirSync(plan.path);
+  fs.mkdirSync(plan.path, {recursive:true});
   assert.throws(() => autostartState(plan));
   assert.throws(() => disableAutostart(plan));
   fs.rmdirSync(plan.path);
 
-  fs.writeFileSync(plan.path, plan.content);
-  const linux = {...plan, activate:['systemctl', '--user', 'enable', 'room-lan.service']};
+  assert.equal(enableAutostart(plan), plan.path);
+  assert.equal(autostartState(plan), 'on');
+  assert.equal(disableAutostart(plan), true);
+
+  respond = (cmd, args) => {
+    assert.equal(cmd, 'systemctl');
+    assert.deepEqual(args, ['--user', 'enable', 'room-lan.service']);
+    return {status:0};
+  };
+  assert.equal(enableAutostart(linux), linux.path);
   respond = () => ({status:1, stdout:'disabled\n'});
   assert.equal(autostartState(linux), 'off');
   respond = () => ({status:1, stdout:''});
   assert.throws(() => autostartState(linux), /could not confirm/);
   assert.throws(() => disableAutostart(linux), /could not disable/);
-  assert.equal(fs.readFileSync(plan.path, 'utf8'), plan.content);
+  assert.equal(fs.readFileSync(linux.path, 'utf8'), linux.content);
   respond = () => ({status:0, stdout:'enabled\n'});
   assert.equal(autostartState(linux), 'on');
   assert.equal(disableAutostart(linux), true);
 
-  const win = autostartPlan('win32', ['room', 'lan'], {}, home);
-  const key = win.key.replace('HKCU', 'HKEY_CURRENT_USER');
-  const present = {status:0, stdout:key + '\r\n    room-lan    REG_SZ    ' + win.data + '\r\n'};
-  respond = () => present;
-  assert.equal(autostartState(win), 'on');
-  respond = (_cmd, args) => args[0] === 'query' ? present : {status:1};
-  assert.throws(() => disableAutostart(win), /could not remove/);
-  respond = (_cmd, args) => args[1] === win.key ? {status:1} : {status:0, stdout:key + '\r\n'};
-  assert.throws(() => autostartState(win), /could not read/);
-  respond = (_cmd, args) => args[1] === win.key ? {status:1} : {status:0, stdout:''};
-  assert.equal(autostartState(win), 'off');
-  respond = () => ({status:0, stdout:key + '\r\n'});
-  assert.equal(disableAutostart(win), false);
+  assert.throws(() => autostartPlan('win32', command, {}, home), /macOS or Linux/);
 });
 
 test('concurrent first use creates one durable LAN identity', async t => {

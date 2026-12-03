@@ -23,7 +23,7 @@ async function eventually(predicate) {
 }
 
 test('Hermes SDK enrolls only the calling local session and uses an explicit native route', {
-  skip: process.platform==='win32' || spawnSync('python3',['--version']).status!==0,
+  skip: spawnSync('python3',['--version']).status!==0,
 }, async t => {
   const home=mkdtempSync(join(tmpdir(),'room-host-hermes-'));
   t.after(()=>rmSync(home,{force:true,recursive:true}));
@@ -103,22 +103,18 @@ test('cmux routes an explicitly registered surface to an exact underlying Room s
   const previous=Object.fromEntries(['ROOM_HOME','CMUX_SURFACE_ID','CMUX_WORKSPACE_ID','ROOM_CMUX_BIN','ROOM_SESSION'].map(k=>[k,process.env[k]]));
   t.after(()=>{for(const [key,v] of Object.entries(previous)) { if(v==null)delete process.env[key];else process.env[key]=v; }});
   Object.assign(process.env,{ROOM_HOME:home,CMUX_SURFACE_ID:'12345678-aaaa-4bbb-8ddd-123456789abc',ROOM_SESSION:'studio:test'});
-  if (process.platform!=='win32') {
-    const cmux=join(home,'cmux');
-    Object.assign(process.env,{ROOM_CMUX_BIN:cmux,CMUX_WORKSPACE_ID:'44444444-0000-4000-8000-000000000000'});
-    writeFileSync(cmux,'#!'+process.execPath+'\nconsole.log(JSON.stringify({caller:{workspace_id:process.env.CMUX_WORKSPACE_ID,surface_id:process.env.CMUX_SURFACE_ID,surface_ref:"surface:7"}}));',
-      {mode:0o700});
-  }
+  const cmux=join(home,'cmux');
+  Object.assign(process.env,{ROOM_CMUX_BIN:cmux,CMUX_WORKSPACE_ID:'44444444-0000-4000-8000-000000000000'});
+  writeFileSync(cmux,'#!'+process.execPath+'\nconsole.log(JSON.stringify({caller:{workspace_id:process.env.CMUX_WORKSPACE_ID,surface_id:process.env.CMUX_SURFACE_ID,surface_ref:"surface:7"}}));',
+    {mode:0o700});
   const {surface,ref}=cmuxCommand(['join']);
   assert.equal(resolveCmuxTarget(surface),'studio:test');
-  if (process.platform!=='win32') {
-    assert.equal(ref,'surface:7');
-    assert.equal(resolveCmuxTarget(ref),'studio:test');
-    const id=process.env.CMUX_SURFACE_ID;
-    process.env.CMUX_SURFACE_ID='xxxxxxxx';
-    assert.equal(resolveCmuxTarget(ref),null);
-    process.env.CMUX_SURFACE_ID=id;
-  }
+  assert.equal(ref,'surface:7');
+  assert.equal(resolveCmuxTarget(ref),'studio:test');
+  const id=process.env.CMUX_SURFACE_ID;
+  process.env.CMUX_SURFACE_ID='xxxxxxxx';
+  assert.equal(resolveCmuxTarget(ref),null);
+  process.env.CMUX_SURFACE_ID=id;
   assert.equal(resolveCmuxTarget('surface:other'),null);
   process.env.ROOM_SESSION='claude-code:other';
   assert.throws(()=>cmuxCommand(['join']),/excludes Claude Code/);

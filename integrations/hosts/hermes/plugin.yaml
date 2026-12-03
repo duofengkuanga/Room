@@ -1,5 +1,5 @@
 name: room
-version: "0.1.0"
+version: "0.1.1"
 description: Exchange tasks with explicitly enrolled local Hermes sessions.
 provides_hooks:
   - on_session_reset

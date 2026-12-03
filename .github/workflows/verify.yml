@@ -1,4 +1,4 @@
-name: Verify Room on three platforms
+name: Verify Room on macOS and Linux
 
 on: [push, workflow_dispatch]
 
@@ -14,10 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: ubuntu-24.04, binary: room }
-          - { runner: windows-2025, binary: room.exe }
-          - { runner: macos-15, binary: room }
+        runner: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
@@ -38,7 +35,7 @@ jobs:
         if: ${{ !cancelled() && (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure') }}
         shell: bash
         env:
-          ARTIFACT: dist/${{ matrix.binary }}
+          ARTIFACT: dist/room
         run: |
           set -euo pipefail
           node scripts/build-standalone.mjs "$ARTIFACT"

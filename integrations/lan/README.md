@@ -9,7 +9,7 @@
 
 接收端在一条新消息即将提交时扣减一次限次授权。SQLite 明确回滚时会退还次数。对已经保存的相同请求，接收端核对有效授权后返回原回执。授权文件与消息数据库分别落盘，如果进程恰好在扣减与提交之间退出，这一次会保持已用，可在核对收件记录后用 `room lan trust` 续授。
 
-`room lan status` 检查监听状态，`peers` 检查信任期限，`scan` 查询发现应答，`trust` 更新本机授权，`unpair` 撤销授权，`down` 停止服务。`autostart on` 与 `autostart off` 管理当前用户的登录启动项。`--bind 127.0.0.1 --port 0 --no-discover` 适用于本机隔离测试。Room 默认使用 TCP 47890 和 UDP 47891，显式关闭发现时可通过对端地址配对。
+`room lan status` 检查监听状态，`peers` 检查信任期限，`scan` 查询发现应答，`trust` 更新本机授权，`unpair` 撤销授权，`down` 停止服务。`autostart on` 与 `autostart off` 在 macOS 上管理当前用户的 LaunchAgent，在 Linux 上管理 systemd 用户服务。`--bind 127.0.0.1 --port 0 --no-discover` 适用于本机隔离测试。Room 默认使用 TCP 47890 和 UDP 47891，显式关闭发现时可通过对端地址配对。
 
 升级后，需要接收 LAN 消息的会话可运行 `room join` 或加载本宿主的 Room 适配器。普通 `who` 自动发现的会话保留在本机名册，实际登记后才对已配对设备可见。
 

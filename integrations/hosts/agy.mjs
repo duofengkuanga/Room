@@ -17,11 +17,10 @@ const address = 'agy:receiver';
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 function executable() {
-  const name = process.platform === 'win32' ? 'agy.exe' : 'agy';
   const paths = process.env.ROOM_AGY_BIN ? [process.env.ROOM_AGY_BIN] :
-    (process.env.PATH || '').split(delimiter).filter(isAbsolute).map(dir => join(dir, name));
+    (process.env.PATH || '').split(delimiter).filter(isAbsolute).map(dir => join(dir, 'agy'));
   for (const path of paths) {
-    if (!isAbsolute(path) || basename(path).toLowerCase() !== name) continue;
+    if (!isAbsolute(path) || basename(path).toLowerCase() !== 'agy') continue;
     try { accessSync(path, constants.X_OK); } catch { continue; }
     const resolved = realpathSync(path);
     assertAllowedExecutable(resolved);
@@ -62,7 +61,6 @@ function mayHoldDatabase(pid, wanted) {
       });
     } catch { return true; }
   }
-  if (process.platform !== 'darwin') return true;
   const list = spawnSync('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-d', '0-2147483647', '-F0pftiD'],
     {encoding:'utf8', timeout:1000});
   if (list.status !== 0 || list.stderr || !list.stdout) return true;
@@ -127,7 +125,7 @@ function execute(binary, message, context, options, signal) {
   if (context) args.push('--conversation', context);
   return new Promise((accept, reject) => {
     const child = spawn(binary, args, { cwd: options.cwd, env: { ...process.env, ROOM_SESSION: address },
-      stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32', windowsHide: true });
+      stdio: ['ignore', 'pipe', 'ignore'], detached: true });
     let failure;
     let bytes = 0;
     const chunks = [];
@@ -135,12 +133,7 @@ function execute(binary, message, context, options, signal) {
       if (failure) return;
       failure = reason;
       if (!child.pid) return;
-      if (process.platform === 'win32') {
-        spawnSync(join(process.env.SystemRoot || 'C:\\Windows','System32','taskkill.exe'),
-          ['/pid',String(child.pid),'/t','/f'], { windowsHide:true, stdio:'ignore', timeout:3000 });
-      } else {
-        try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') child.kill('SIGKILL'); }
-      }
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') child.kill('SIGKILL'); }
     }
     const abort = () => terminate('Receiver stopped; the task outcome is unknown.');
     const timeout = setTimeout(() => terminate('agy exceeded the turn deadline.'), options.timeout * 1000);
@@ -166,7 +159,7 @@ function boundedReply(text, replyId, home) {
   const directory = join(home,'agy-results');
   mkdirSync(directory,{mode:0o700, recursive:true});
   const stat = lstatSync(directory);
-  if (!stat.isDirectory() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077)))) {
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077)) {
     throw new Error('Room needs a private directory for long agy results.');
   }
   const target = join(directory, replyId + '.txt');
@@ -266,7 +259,7 @@ async function serve(options) {
 
 async function start(args) {
   const child = spawn(process.execPath, [self, 'serve', ...args], {
-    detached:true, stdio:['ignore','ignore','ignore','ipc'], windowsHide:true,
+    detached:true, stdio:['ignore','ignore','ignore','ipc'],
   });
   return new Promise((accept, reject) => {
     const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error('agy startup timed out.')); }, 10000);

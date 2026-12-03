@@ -170,9 +170,7 @@ test('OpenCode V2 registers exact observed sessions, isolates shell identity and
   }
 });
 
-test('opt-in agy executes serial CLI turns, preserves a conversation, replies to the author and stops', {
-  skip:process.platform==='win32',
-}, async t => {
+test('opt-in agy executes serial CLI turns, preserves a conversation, replies to the author and stops', async t => {
   const home = mkdtempSync(join(tmpdir(),'room-host-agy-'));
   const worker = fileURLToPath(new URL('../integrations/hosts/agy.mjs',import.meta.url));
   t.after(()=>rmSync(home,{recursive:true,force:true}));

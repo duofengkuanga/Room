@@ -105,9 +105,7 @@ test('admission excludes Claude Code and forwarding while allowing other hosts a
   } finally { allowed.close(); }
 });
 
-test('Codex native queue reports acceptance or uncertainty and never replays either outcome', {
-  skip: process.platform === 'win32',
-}, async t => {
+test('Codex native queue reports acceptance or uncertainty and never replays either outcome', async t => {
   const home = workspace(t);
   await command(home, '', ['join'], { CODEX_THREAD_ID: thread });
   const fake = join(home, 'codex');
@@ -153,7 +151,7 @@ test('long UTF-8 messages have a bounded wake note and remain readable in full',
   } finally { a.close(); b.close(); }
 });
 
-test('a Codex binary redirected to an excluded executable is never invoked', { skip: process.platform === 'win32' }, async t => {
+test('a Codex binary redirected to an excluded executable is never invoked', async t => {
   const home = workspace(t);
   await command(home, '', ['join'], { CODEX_THREAD_ID: thread });
   const disallowed = join(home, 'claude');

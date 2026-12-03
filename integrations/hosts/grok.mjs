@@ -14,7 +14,7 @@ const GROK_EXECUTABLE = /^grok(?:-\d[^/]*)?$/;
 
 function owned(path, type) {
   const stat = lstatSync(path);
-  return !stat.isSymbolicLink() && (process.platform === 'win32' || (stat.uid === process.getuid() && !(stat.mode & 0o022))) &&
+  return !stat.isSymbolicLink() && stat.uid === process.getuid() && !(stat.mode & 0o022) &&
     (type === 'dir' ? stat.isDirectory() : type === 'socket' ? stat.isSocket() : stat.isFile() && stat.size <= 32);
 }
 
@@ -33,8 +33,6 @@ function isGrokProcess(pid) {
 }
 
 export function findGrokLeaders(env = process.env) {
-  const windows = process.platform === 'win32';
-  if (windows ? !process.versions.bun : !process.getuid) return [];
   const root = env.GROK_HOME || join(homedir(), '.grok');
   const paths = new Set();
   try {
@@ -48,10 +46,10 @@ export function findGrokLeaders(env = process.env) {
     try {
       if (!isAbsolute(path) || !path.endsWith('.sock')) continue;
       const lock = path.slice(0,-5) + '.lock';
-      if (!owned(dirname(path),'dir') || !owned(lock,'lock') || (!windows && !owned(path,'socket'))) continue;
+      if (!owned(dirname(path),'dir') || !owned(lock,'lock') || !owned(path,'socket')) continue;
       const pid = Number(readFileSync(lock,'utf8').trim());
       if (!Number.isSafeInteger(pid) || pid <= 1) continue;
-      if (!windows && !isGrokProcess(pid)) continue;
+      if (!isGrokProcess(pid)) continue;
       leaders.push({path,pid});
     } catch { /* Concurrent leader shutdown. */ }
   }
@@ -167,9 +165,7 @@ async function inspect(options, visit) {
   try {
     const candidates = findGrokLeaders(options.env || process.env);
     for (const candidate of candidates) {
-      const socket = process.platform === 'win32'
-        ? await (await import('./grok-win.mjs')).connectWindowsGrok(candidate)
-        : connect(candidate.path);
+      const socket = connect(candidate.path);
       const leader = new Leader(socket,options.timeoutMs ?? 4000);
       leaders.push(leader);
       await leader.register();
