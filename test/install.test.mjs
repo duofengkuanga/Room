@@ -14,7 +14,7 @@ function installer(t, releaseTag = tag) {
   const root = mkdtempSync(join(tmpdir(), 'room-offline-install-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const release = join(root,'release'), prefix = join(root,'installation with spaces'), marker = join(root,'calls');
-  const asset = 'room-' + process.platform + '-' + process.arch;
+  const asset = 'room-darwin-arm64';
   mkdirSync(join(release,releaseTag), { recursive: true });
   const source = join(release,releaseTag,asset);
   const contents = Buffer.from('#!/bin/sh\nprintf "%s\\n" "$*" >> "$ROOM_TEST_LOG"\n');
@@ -28,6 +28,23 @@ function installer(t, releaseTag = tag) {
     { cwd:root, env:{ ...env,...extra }, encoding:'utf8' });
   return {root,release,prefix,marker,source,target,contents,digest,asset,run};
 }
+
+test('installer rejects Intel, Rosetta and non-macOS systems before fetching a release', t => {
+  const s = installer(t);
+  const bin = join(s.root, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'uname'), '#!/bin/sh\ncase "$1" in -s) echo "$ROOM_TEST_OS" ;; -m) echo "$ROOM_TEST_ARCH" ;; esac\n', {mode:0o700});
+  for (const tool of ['gh', 'curl']) {
+    writeFileSync(join(bin, tool), '#!/bin/sh\necho download >> "$ROOM_TEST_LOG"\nexit 1\n', {mode:0o700});
+  }
+  for (const [os, arch, reason] of [['Darwin', 'x86_64', /native arm64 shell.*Rosetta/], ['Linux', 'aarch64', /Apple Silicon Mac/]]) {
+    const result = s.run(['--install-dir', s.prefix], {PATH:bin + ':' + process.env.PATH, ROOM_TEST_OS:os, ROOM_TEST_ARCH:arch});
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, reason);
+    assert.equal(existsSync(s.marker), false);
+    assert.equal(existsSync(s.prefix), false);
+  }
+});
 
 test('offline installer verifies bytes before installing and preserves unrelated destinations', t => {
   const s=installer(t);
@@ -120,6 +137,7 @@ test('private release uses existing gh login and downloads the selected immutabl
     ROOM_TEST_AUDIT:audit,ROOM_TEST_ASSET:s.source,ROOM_TEST_SHA:s.digest});
   assert.equal(result.status,0,result.stderr);
   assert.deepEqual(readFileSync(s.target),s.contents);
+  assert.match(readFileSync(audit,'utf8'),/select\(\.name=="room-darwin-arm64"\)/);
   assert.match(readFileSync(audit,'utf8'),/application\/octet-stream.*releases\/assets\/42/);
   assert.equal(readFileSync(s.marker, 'utf8'), 'skill install\n');
 });

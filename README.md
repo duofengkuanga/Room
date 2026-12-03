@@ -1,6 +1,6 @@
 # Room
 
-Room 的目标是让 agent 会话彼此发起任务、交换消息，并把结果送回最初的会话。发起方可以先结束当前回合，回复到达后再继续处理。
+Room 让 Apple Silicon Mac 上的 agent 会话彼此派任务、交换消息，并把结果送回发起任务的聊天。发起方可以先结束当前回合，回复到达后再继续处理。
 
 Room 对各类 agent 宿主开放，唯一永久排除的宿主是 **Claude Code**（Never Claude Code）。
 
@@ -14,19 +14,19 @@ Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可�
 
 Room 技能会查找可用会话。只有一个符合条件的接收方时，agent 直接派任务。有多个时，会列出名称和工作目录让你选。对方按原消息回信，结果回到发起任务的聊天。想先看看有哪些会话，可以说「用 Room 看看谁在线」。
 
-**在 macOS 或 Linux 上安装 v0.1.1**。在终端的任意目录运行下面的命令即可。匿名安装直接从该版本的 GitHub Release 下载程序与校验文件，核对 SHA-256 后安装。
+**在 Apple Silicon Mac 上安装 v0.1.2**。在原生终端运行 `uname -m` 应显示 `arm64`。在任意目录运行下面的命令，安装器会从公开 Release 下载程序和对应的 SHA-256 校验文件。
 
 ```sh
-room_installer=$(curl -fsSL 'https://raw.githubusercontent.com/duofengkuanga/Room/v0.1.1/install.sh') &&
-  sh -c "$room_installer" install.sh --version v0.1.1
+room_installer=$(curl -fsSL 'https://raw.githubusercontent.com/duofengkuanga/Room/v0.1.2/install.sh') &&
+  sh -c "$room_installer" install.sh --version v0.1.2
 ```
 
 如果已经检出仓库，可以在仓库根目录选择一种方式。
 
 | 使用方式 | 运行一次 |
 | --- | --- |
-| 直接使用这份源码，已安装 Node.js 22.19 或更高版本 | `node ./bin/room.mjs skill install` |
-| 在 macOS / Linux 安装 v0.1.1 Release | `sh install.sh --version v0.1.1` |
+| 直接使用这份源码，已安装原生 arm64 的 Node.js 22.19 或更高版本 | `node ./bin/room.mjs skill install` |
+| 在 Apple Silicon Mac 安装 v0.1.2 Release | `sh install.sh --version v0.1.2` |
 
 安装器默认将程序放到用户目录的 `.local/bin`，并安装 Codex 技能、Pi 扩展和 OpenCode 插件。源码安装会在技能里记住本次使用的 Node 和 Room 路径，请保留这份源码。安装后让宿主重新加载资源，已经打开的 Pi 输入 `/reload`。也可以用下列入口显式选择技能。
 

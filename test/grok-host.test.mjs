@@ -10,9 +10,7 @@ import { deliverGrok, findGrokLeaders, listGrokSessions } from '../integrations/
 
 const uuid = 'e094f851-f11c-4de0-867d-2e11b2fd0e41';
 
-test('Linux rejects a same-UID socket and lock owned by a non-Grok executable', {
-  skip: process.platform !== 'linux',
-}, async t => {
+test('a socket and lock owned by the current user still require a Grok executable', async t => {
   const home = mkdtempSync(join('/tmp','room-grok-identity-'));
   const socket = join(home,'leader.sock');
   const server = createServer();
@@ -29,7 +27,6 @@ test('Linux rejects a same-UID socket and lock owned by a non-Grok executable', 
 // Use the real OS PID/name, lock and socket checks; no host files or installed Grok are used.
 const childProgram = [
   "const net=require('node:net'),fs=require('node:fs'),p=require('node:path');",
-  "if(process.platform==='linux') process.title='fixture-worker';",
   'const dir=process.cwd(), uuid=process.env.FIXTURE_ID; let mode="queued", prompts=0, unexpected=0, received={};',
   'const path=p.join(dir,"leader.sock"); const server=net.createServer(sock=>{',
   'let bytes=Buffer.alloc(0); sock.on("error",()=>{});',

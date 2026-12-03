@@ -1,12 +1,13 @@
 // Adapted from Open Cross-session src/grok.ts, Copyright (c) 2026 leeguooooo (MIT; see ../lan/LICENSE.upstream).
 // Grok Build leader protocol v1: only resident local sessions; UI retains approval and cancellation.
 import { randomUUID } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { envelope } from '../../lib/delivery.mjs';
+import { isSupportedPlatform } from '../../lib/identity.mjs';
 
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const MAX_FRAME = 4 * 1024 * 1024;
@@ -19,20 +20,13 @@ function owned(path, type) {
 }
 
 function isGrokProcess(pid) {
-  if (process.platform === 'linux') {
-    // Linux comm is a mutable task label, often "MainThread" for a Node-backed fixture.
-    // procfs reports the executable that was actually loaded and the kernel-assigned effective UID.
-    const proc = '/proc/' + pid;
-    const uid = /^Uid:\s+\d+\s+(\d+)\s+/m.exec(readFileSync(proc + '/status','utf8'));
-    return Boolean(uid) && Number(uid[1]) === process.getuid() &&
-      GROK_EXECUTABLE.test(basename(readlinkSync(proc + '/exe')));
-  }
   const ps = spawnSync('ps',['-p',String(pid),'-o','uid=,comm='],{encoding:'utf8',timeout:1000});
   const match = ps.stdout?.trim().match(/^(\d+)\s+(.+)$/);
   return Boolean(match) && Number(match[1]) === process.getuid() && GROK_EXECUTABLE.test(basename(match[2]));
 }
 
 export function findGrokLeaders(env = process.env) {
+  if (!isSupportedPlatform()) return [];
   const root = env.GROK_HOME || join(homedir(), '.grok');
   const paths = new Set();
   try {

@@ -3,7 +3,7 @@ import fs, { mkdtempSync, rmSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import childProcess, { execFile } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from 'node:net';
@@ -25,19 +25,11 @@ import { version } from '../lib/maintenance.mjs';
 const execute = promisify(execFile);
 const runner = fileURLToPath(new URL('../integrations/lan/runner.mjs', import.meta.url));
 
-test('autostart distinguishes absent configuration from file and manager failures', t => {
+test('LaunchAgent distinguishes absent, matching and stale configuration from file failures', t => {
   const home = mkdtempSync(join(tmpdir(), 'room-lan-autostart-'));
   const command = ['/opt/room bin/room', 'lan'];
   const plan = autostartPlan('darwin', command, {}, home);
-  const linux = autostartPlan('linux', command, {}, home);
-  let respond;
-  const manager = t.mock.method(childProcess, 'spawnSync', (cmd, args) => respond(cmd, args));
-  syncBuiltinESMExports();
-  t.after(() => {
-    manager.mock.restore();
-    syncBuiltinESMExports();
-    rmSync(home, {recursive:true, force:true});
-  });
+  t.after(() => rmSync(home, {recursive:true, force:true}));
   assert.equal(autostartState(plan), 'off');
   assert.equal(disableAutostart(plan), false);
   fs.mkdirSync(plan.path, {recursive:true});
@@ -47,25 +39,10 @@ test('autostart distinguishes absent configuration from file and manager failure
 
   assert.equal(enableAutostart(plan), plan.path);
   assert.equal(autostartState(plan), 'on');
+  fs.writeFileSync(plan.path, plan.content + ' ');
+  assert.equal(autostartState(plan), 'stale');
   assert.equal(disableAutostart(plan), true);
-
-  respond = (cmd, args) => {
-    assert.equal(cmd, 'systemctl');
-    assert.deepEqual(args, ['--user', 'enable', 'room-lan.service']);
-    return {status:0};
-  };
-  assert.equal(enableAutostart(linux), linux.path);
-  respond = () => ({status:1, stdout:'disabled\n'});
-  assert.equal(autostartState(linux), 'off');
-  respond = () => ({status:1, stdout:''});
-  assert.throws(() => autostartState(linux), /could not confirm/);
-  assert.throws(() => disableAutostart(linux), /could not disable/);
-  assert.equal(fs.readFileSync(linux.path, 'utf8'), linux.content);
-  respond = () => ({status:0, stdout:'enabled\n'});
-  assert.equal(autostartState(linux), 'on');
-  assert.equal(disableAutostart(linux), true);
-
-  assert.throws(() => autostartPlan('win32', command, {}, home), /macOS or Linux/);
+  assert.throws(() => autostartPlan('linux', command, {}, home), /Apple Silicon Mac/);
 });
 
 test('concurrent first use creates one durable LAN identity', async t => {

@@ -3,7 +3,7 @@ set -eu
 
 usage() {
   cat <<'USAGE'
-Install Room from a verified GitHub release.
+Install Room on an Apple Silicon Mac from a verified GitHub release.
   sh install.sh [--user | --install-dir /absolute/bin] [--version vX.Y.Z]
   Defaults to ~/.local/bin and installs chat skills. Use --binary-only to skip
   skills, or --with-skills to enable them explicitly.
@@ -38,9 +38,9 @@ if [ -z "$destination" ]; then destination="$HOME/.local/bin"; fi
 case "$destination" in /*) ;; *) fail 'install directory must be an absolute path' ;; esac
 case "$skills" in 0|1) ;; *) fail 'ROOM_INSTALL_SKILLS must be 0 or 1' ;; esac
 [ -z "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_CODE_SESSION_ID:-}" ] || fail 'Claude Code is excluded.'
-case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; *) fail 'Room requires macOS or Linux' ;; esac
-case "$(uname -m)" in arm64|aarch64) arch=arm64 ;; x86_64|amd64) arch=x64 ;; *) fail 'no release target for this architecture' ;; esac
-asset="room-$os-$arch"
+[ "$(uname -s)" = Darwin ] || fail 'Room requires an Apple Silicon Mac.'
+[ "$(uname -m)" = arm64 ] || fail 'Room requires an Apple Silicon Mac running a native arm64 shell. On Apple Silicon, reopen your terminal without Rosetta.'
+asset=room-darwin-arm64
 repo=duofengkuanga/Room
 
 valid_tag() {
@@ -58,8 +58,7 @@ else
   selector=latest
 fi
 hash_file() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{ print $1 }'
-  else shasum -a 256 "$1" | awk '{ print $1 }'; fi
+  shasum -a 256 "$1" | awk '{ print $1 }'
 }
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/room-install.XXXXXXXX")
 stage_dir=

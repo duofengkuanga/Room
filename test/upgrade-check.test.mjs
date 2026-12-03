@@ -31,6 +31,7 @@ test('release check can use the public API without gh and never suggests a downg
   writeFileSync(join(root,'package.json'), JSON.stringify({version:'1.2.0'}));
   const file=join(root,'lib','maintenance.mjs');
   copyFileSync(new URL('../lib/maintenance.mjs',import.meta.url),file);
+  copyFileSync(new URL('../lib/identity.mjs',import.meta.url),join(root,'lib','identity.mjs'));
   const program=[
     'const {upgrade}=await import('+JSON.stringify(pathToFileURL(file).href)+');',
     'globalThis.fetch=async url=>{if(!url.endsWith("/repos/duofengkuanga/Room/releases/latest"))throw Error("unexpected URL");',
@@ -50,9 +51,21 @@ test('release check can use the public API without gh and never suggests a downg
     "import assert from 'node:assert/strict';",
     'const {upgrade}=await import('+JSON.stringify(pathToFileURL(file).href)+');',
     'process.execPath = ' + JSON.stringify(runtime) + ';',
-    "const name = 'room-' + process.platform + '-' + process.arch;",
+    "const name = 'room-darwin-arm64';",
     "globalThis.fetch = async () => ({ok:true, json: async () => ({tag_name:'v2.0.0', assets:[{name, id:1, digest:'sha256:'+'a'.repeat(64)}]})});",
     'await assert.rejects(upgrade(false), /install manager/);',
   ].join('\n');
   execFileSync(process.execPath, ['--input-type=module','-e',guard], {cwd:root, env:{...env, PATH:root}});
+  const unsupported = [
+    "import assert from 'node:assert/strict';",
+    'const {upgrade}=await import('+JSON.stringify(pathToFileURL(file).href)+');',
+    "globalThis.fetch = () => assert.fail('Unexpected release lookup');",
+    "for (const [platform,arch] of [['darwin','x64'],['linux','arm64']]) {",
+    "  Object.defineProperty(process, 'platform', {value:platform});",
+    "  Object.defineProperty(process, 'arch', {value:arch});",
+    '  await assert.rejects(upgrade(true), /Apple Silicon Mac/);',
+    '  await assert.rejects(upgrade(false), /Apple Silicon Mac/);',
+    '}',
+  ].join('\n');
+  execFileSync(process.execPath, ['--input-type=module','-e',unsupported], {cwd:root, env:{...env, PATH:root}});
 });

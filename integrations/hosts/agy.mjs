@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, lstatSync, mkdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import { transaction } from '../../lib/sqlite.mjs';
 import { StringDecoder } from 'node:string_decoder';
@@ -51,16 +51,6 @@ function database(directory) {
 
 // A legacy worker holds its main SQLite descriptor for the lifetime of its lease.
 function mayHoldDatabase(pid, wanted) {
-  if (process.platform === 'linux') {
-    const dir = '/proc/' + pid + '/fd';
-    try {
-      const fds = readdirSync(dir);
-      return !fds.length || fds.some(fd => {
-        const open = statSync(join(dir, fd), {bigint:true});
-        return open.dev === wanted.dev && open.ino === wanted.ino;
-      });
-    } catch { return true; }
-  }
   const list = spawnSync('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-d', '0-2147483647', '-F0pftiD'],
     {encoding:'utf8', timeout:1000});
   if (list.status !== 0 || list.stderr || !list.stdout) return true;

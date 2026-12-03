@@ -4,13 +4,14 @@ import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { isSupportedPlatform } from '../lib/identity.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 if (args.length !== 1 && args.length !== 2)
   throw new Error('Use node scripts/build-standalone.mjs <outfile> [bun-target].');
-if (!['darwin', 'linux'].includes(process.platform) || (args[1] && !/^bun-(darwin|linux)-/.test(args[1])))
-  throw new Error('Room builds are supported for macOS and Linux.');
+if (!isSupportedPlatform() || (args[1] !== undefined && args[1] !== 'bun-darwin-arm64'))
+  throw new Error('Room builds require an Apple Silicon Mac and target bun-darwin-arm64.');
 const output = resolve(args[0]),
   dir = mkdtempSync(join(tmpdir(), 'room-build-'));
 const files = {};
@@ -69,7 +70,7 @@ await import(pathToFileURL(entry).href);
   mkdirSync(dirname(output), { recursive: true });
   execFileSync(
     'bun',
-    ['build', '--compile', ...(args[1] ? ['--target=' + args[1]] : []), entry, '--outfile', output],
+    ['build', '--compile', '--target=bun-darwin-arm64', entry, '--outfile', output],
     { stdio: 'inherit' }
   );
 } finally {

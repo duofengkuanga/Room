@@ -1,9 +1,10 @@
 {
   "name": "room-agent-messaging",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
-  "os": ["darwin", "linux"],
+  "os": ["darwin"],
+  "cpu": ["arm64"],
   "files": ["bin", "lib", "integrations", "skills", "scripts", "docs", "install.sh"],
   "bin": {
     "room": "./bin/room.mjs"

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
 const binary = resolve(process.argv[2]);
+assert.equal(execFileSync('/usr/bin/lipo', ['-archs', binary], {encoding:'utf8'}).trim(), 'arm64');
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
 const temporary = mkdtempSync(join(tmpdir(), 'room-artifact-'));
 const env = { ROOM_HOME: join(temporary, 'room'), ROOM_RUNTIME_CACHE: join(temporary, 'runtime') };
