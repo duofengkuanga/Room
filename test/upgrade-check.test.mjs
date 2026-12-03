@@ -13,7 +13,9 @@ test('upgrade preserves check-only JSON scripts and accepts an explicit apply op
   mkdirSync(join(root, 'lib'));
   const cli = join(root, 'bin', 'room.mjs');
   copyFileSync(new URL('../bin/room.mjs', import.meta.url), cli);
-  copyFileSync(new URL('../lib/identity.mjs', import.meta.url), join(root, 'lib', 'identity.mjs'));
+  for (const module of ['identity', 'cli-help', 'session-output', 'terminal-output', 'maintenance-output']) {
+    copyFileSync(new URL('../lib/' + module + '.mjs', import.meta.url), join(root, 'lib', module + '.mjs'));
+  }
   writeFileSync(join(root, 'lib', 'maintenance.mjs'), 'export function upgrade(check) { return {check}; }');
   for (const [flags, check] of [[[], false], [['--json'], true], [['--check', '--json'], true], [['--apply', '--json'], false]]) {
     const stdout = execFileSync(process.execPath, [cli, 'upgrade', ...flags], {encoding:'utf8'});
@@ -32,6 +34,7 @@ test('release check can use the public API without gh and never suggests a downg
   const file=join(root,'lib','maintenance.mjs');
   copyFileSync(new URL('../lib/maintenance.mjs',import.meta.url),file);
   copyFileSync(new URL('../lib/identity.mjs',import.meta.url),join(root,'lib','identity.mjs'));
+  copyFileSync(new URL('../lib/terminal-output.mjs',import.meta.url),join(root,'lib','terminal-output.mjs'));
   mkdirSync(join(root,'integrations','lan'), {recursive:true});
   copyFileSync(new URL('../integrations/lan/state-lock.mjs',import.meta.url),join(root,'integrations','lan','state-lock.mjs'));
   copyFileSync(new URL('../lib/process-owner.mjs',import.meta.url),join(root,'lib','process-owner.mjs'));

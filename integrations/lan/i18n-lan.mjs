@@ -13,7 +13,9 @@ const en = {
       (also renews an expired one without pairing again)
   room lan pair --code … / room lan pair <code>   single-use code pairing
   room lan status | peers | scan | who [<peer>] | unpair <peer> | down | autostart on|off
+  Use --human for a terminal report or --json for a structured result.
       Then: room dm <address>@<peer> <text>; room who --lan lists remote agents.`,
+    running: 'running', stopped: 'stopped', discovery: value => 'Discovery  ' + (value ? 'on' : 'off'),
     usage: "usage: room lan up|down|status|pair [<code>]|join <key>|approve <code>|reject|trust <peer>|peers|scan|who [<peer>]|unpair <peer>|autostart on|off",
     upStarted: (name, port, fp, discover)=>`lan: daemon up as ${name} on port ${port} (key ${fp})${discover ? "" : " — discovery off"}`,
     upAlready: (pid, port)=>`lan: daemon already running (pid ${pid}, port ${port}); \`room lan down\` first to change settings`,
@@ -125,7 +127,9 @@ const zh = {
       （已过期的也能这样续期，不用重新配对）
   room lan pair --code … / room lan pair <配对码>  一次性配对码方式
   room lan status | peers | scan | who [<对端>] | unpair <对端> | down | autostart on|off
+  --human 显示终端摘要，--json 返回结构化结果。
       之后：room dm <地址>@<对端> <内容>；room who --lan 列出远端 agent`,
+    running: '运行中', stopped: '未运行', discovery: value => '设备发现  ' + (value ? '开' : '关'),
     usage: "用法: room lan up|down|status|pair [<配对码>]|join <公钥>|approve <核对码>|reject|trust <对端>|peers|scan|who [<对端>]|unpair <对端>|autostart on|off",
     upStarted: (name, port, fp, discover)=>`lan: 守护进程已启动，实例名 ${name}，端口 ${port}（公钥 ${fp}）${discover ? "" : "，局域网发现已关闭"}`,
     upAlready: (pid, port)=>`lan: 守护进程已在运行（pid ${pid}，端口 ${port}）；要改设置先 \`room lan down\``,

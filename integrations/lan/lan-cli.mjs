@@ -8,8 +8,22 @@ import { LAN_DAEMON_COMMAND, LAN_DAEMON_ENV_STRIP } from "./lan-daemon.mjs";
 import { autostartPlan, autostartState, disableAutostart, enableAutostart } from "./lan-autostart.mjs";
 import { localIpv4Addresses, scanLan } from "./lan-discovery.mjs";
 import { formatHostPort } from './lan-wire.mjs';
+import { singleLine, terminalBody } from '../../lib/terminal-output.mjs';
 import { LanClientError, pairByRequest, pairWithCode, PAIR_TARGET_RE, remoteWho } from "./lan-client.mjs";
 import { createPairOffer, decidePairRequest, DEFAULT_PEER_GRANT, grantTerms, peerActive, peerExpiringSoon, peerInactiveReason, setPeerTerms, daemonLogPath, closePairOffer, findPeer, lanDir, liveDaemonState, listPeers, loadLanConfig, loadOrCreateIdentity, loadPairOffer, openPairOffers, PAIR_OFFER_TTL_MS, PEER_LABEL_RE, removePeer, saveLanConfig, LanStateError } from "./lan-store.mjs";
+function line(text) { console.log(singleLine(text)); }
+
+function report(ctx, result, ...lines) {
+    if (ctx.flags.has('json')) console.log(JSON.stringify(result));
+    else lines.forEach(line);
+}
+
+// Invitations and SAS prompts must be visible while the operation waits. Keep stdout for its JSON receipt.
+function pairingNote(ctx, message) {
+    const stream = ctx.flags.has('json') ? process.stderr : process.stdout;
+    stream.write(terminalBody(message) + '\n');
+}
+
 function flagString(ctx, name) {
     const value = ctx.flags.get(name);
     return typeof value === "string" ? value : undefined;
@@ -101,8 +115,7 @@ async function lanUp(ctx) {
     const L = lanMessages(ctx.lang);
     const running = liveDaemonState();
     if (running !== null) {
-        console.log(L.upAlready(running.pid, running.port));
-        return;
+        return report(ctx, {running:true, already_running:true, pid:running.pid, port:running.port}, L.upAlready(running.pid, running.port));
     }
     const config = guarded(ctx, ()=>loadLanConfig());
     const port = flagString(ctx, "port");
@@ -142,8 +155,8 @@ async function lanUp(ctx) {
     while(Date.now() < deadline){
         const state = liveDaemonState();
         if (state !== null && state.pid === child.pid) {
-            console.log(L.upStarted(state.name, state.port, shortFingerprint(id.fingerprint), state.discover));
-            return;
+            return report(ctx, {running:true, already_running:false, pid:state.pid, name:state.name, port:state.port, bind:state.bind, discover:state.discover},
+                L.upStarted(state.name, state.port, shortFingerprint(id.fingerprint), state.discover));
         }
         if (child.exitCode !== null) break;
         await new Promise((resolve)=>setTimeout(resolve, 100));
@@ -158,8 +171,7 @@ async function lanDown(ctx) {
     const L = lanMessages(ctx.lang);
     const state = liveDaemonState();
     if (state === null) {
-        console.log(L.downNotRunning);
-        return;
+        return report(ctx, {running:false, stopped:false}, L.downNotRunning);
     }
     writeFileSync(join(lanDir(), "stop-" + state.pid), state.started_at, {
         mode: 0o600
@@ -169,7 +181,7 @@ async function lanDown(ctx) {
         await new Promise((resolve)=>setTimeout(resolve, 100));
     }
     if (liveDaemonState() !== null) ctx.fail("Room LAN daemon did not stop.");
-    console.log(L.downDone(state.pid));
+    report(ctx, {running:false, stopped:true, pid:state.pid}, L.downDone(state.pid));
 }
 function lanStatus(ctx) {
     const L = lanMessages(ctx.lang);
@@ -197,7 +209,18 @@ function lanStatus(ctx) {
         }, null, 2));
         return;
     }
-    console.log(state === null ? L.statusStopped : L.statusRunning({
+    if (ctx.human) {
+        const zh = ctx.lang === 'zh';
+        line('Room LAN  ' + (state ? L.running : L.stopped));
+        if (state) {
+            if (state.name) line((zh ? '本机  ' : 'Device  ') + state.name);
+            const endpoint = typeof state.bind === 'string' ? formatHostPort(state.bind, state.port) : 'TCP ' + (state.port ?? '?');
+            line((zh ? '监听  ' : 'Listening  ') + endpoint + '  PID ' + state.pid);
+            if (typeof state.discover === 'boolean') line(L.discovery(state.discover));
+            if (ctx.flags.has('verbose') && state.version) line((zh ? '版本  ' : 'Version  ') + state.version);
+            if (ctx.flags.has('verbose') && state.started_at) line((zh ? '启动时间  ' : 'Started  ') + state.started_at);
+        } else line(zh ? '启动  room lan up' : 'Start  room lan up');
+    } else line(state === null ? L.statusStopped : L.statusRunning({
         pid: state.pid,
         name: state.name,
         bind: state.bind,
@@ -206,13 +229,13 @@ function lanStatus(ctx) {
         version: state.version,
         started: state.started_at
     }));
-    console.log(L.statusIdentity(id.fingerprint));
-    console.log(L.statusPeers(peers.length));
+    line(L.statusIdentity(id.fingerprint));
+    line(L.statusPeers(peers.length));
     const inactive = allPeers.length - peers.length;
-    if (inactive > 0) console.log(L.statusInactivePeers(inactive));
-    if (offers.length > 0) console.log(L.statusOffers(offers.length));
+    if (inactive > 0) line(L.statusInactivePeers(inactive));
+    if (offers.length > 0) line(L.statusOffers(offers.length));
     const plan = autostartPlan(process.platform, ctx.selfCommand);
-    console.log(L.statusAutostart(autostartState(plan)));
+    line(L.statusAutostart(autostartState(plan)));
 }
 function lanPeers(ctx) {
     const L = lanMessages(ctx.lang);
@@ -229,12 +252,12 @@ function lanPeers(ctx) {
         return;
     }
     if (peers.length === 0) {
-        console.log(L.peersNone);
+        line(L.peersNone);
         return;
     }
     for (const p of peers){
-        console.log(L.peerLine(p.label, p.name, shortFingerprint(p.fingerprint), p.addrs[0] ?? "?", p.last_seen ?? "?", describeTerms(ctx.lang, p, now)));
-        if (!peerActive(p, now)) console.log(L.peerRenewHint(p.label));
+        line(L.peerLine(p.label, p.name, shortFingerprint(p.fingerprint), p.addrs[0] ?? "?", p.last_seen ?? "?", describeTerms(ctx.lang, p, now)));
+        if (!peerActive(p, now)) line(L.peerRenewHint(p.label));
     }
 }
 function lanTrust(ctx, query) {
@@ -245,8 +268,8 @@ function lanTrust(ctx, query) {
     const grant = parseGrant(ctx, null);
     const updated = guarded(ctx, ()=>setPeerTerms(peer.fingerprint, grantTerms(grant)));
     if (updated === null) ctx.fail(L.peerNotFound(query));
-    console.log(L.trustUpdated(updated.label, describeTerms(ctx.lang, updated)));
-    console.log(L.trustLocalOnly);
+    report(ctx, {peer:updated.label, expires_at:updated.expires_at ?? null, uses_left:updated.uses_left ?? null},
+        L.trustUpdated(updated.label, describeTerms(ctx.lang, updated)), L.trustLocalOnly);
 }
 async function lanPairIssue(ctx) {
     const L = lanMessages(ctx.lang);
@@ -271,24 +294,25 @@ async function lanPairIssue(ctx) {
     const terms = describeTerms(ctx.lang, grantTerms(grant));
     if (mode === "code") {
         const code = encodePairingCode(fingerprintDigest(id.publicKey), token);
-        console.log(L.pairIssued(code, minutes));
-        if (addrs.length > 0) console.log(L.pairAddrHint(addrs.join(", ")));
-        console.log(L.pairTermsLine(terms));
+        pairingNote(ctx, L.pairIssued(code, minutes));
+        if (addrs.length > 0) pairingNote(ctx, L.pairAddrHint(addrs.map(singleLine).join(", ")));
+        pairingNote(ctx, L.pairTermsLine(terms));
     } else {
-        console.log(L.pairInvite({
-            name: state.name,
+        pairingNote(ctx, L.pairInvite({
+            name: singleLine(state.name),
             target: id.fingerprint.slice(0, 20),
-            addrs,
+            addrs: addrs.map(singleLine),
             terms,
             minutes
         }));
     }
-    console.log(mode === "code" ? L.pairWaiting : L.pairWaitingRequest);
+    pairingNote(ctx, mode === "code" ? L.pairWaiting : L.pairWaitingRequest);
     await waitForOffer(ctx, offer);
 }
 async function waitForOffer(ctx, offer) {
     const L = lanMessages(ctx.lang);
-    const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true;
+    const promptOutput = ctx.flags.has('json') ? process.stderr : process.stdout;
+    const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true && promptOutput.isTTY === true;
     let cancelled = false;
     const cancel = ()=>{
         cancelled = true;
@@ -323,14 +347,14 @@ async function waitForOffer(ctx, offer) {
             if (prompt !== null && request?.id !== prompt.requestId) {
                 prompt.abort();
                 prompt = null;
-                console.log(L.pairRequestWithdrawn);
+                pairingNote(ctx, L.pairRequestWithdrawn);
             }
             if (request !== undefined && current.decision === undefined && request.id !== shown) {
                 shown = request.id;
-                console.log(L.pairRequestShown(request.name, request.addr ?? "?", formatSas(request.sas), shortFingerprint(request.fingerprint)));
+                pairingNote(ctx, L.pairRequestShown(singleLine(request.name), singleLine(request.addr ?? "?"), formatSas(request.sas), shortFingerprint(request.fingerprint)));
                 if (interactive) {
                     const requestId = request.id;
-                    const asked = askYesNo(L.pairAskConfirm);
+                    const asked = askYesNo(L.pairAskConfirm, promptOutput);
                     prompt = {
                         requestId,
                         abort: asked.abort
@@ -339,11 +363,11 @@ async function waitForOffer(ctx, offer) {
                         if (prompt?.requestId !== requestId) return;
                         prompt = null;
                         if (yes === null) return;
-                        if (!decidePairRequest(offer.id, requestId, yes)) console.log(L.pairRequestWithdrawn);
-                        else if (!yes) console.log(L.pairRequestRejected);
+                        if (!decidePairRequest(offer.id, requestId, yes)) pairingNote(ctx, L.pairRequestWithdrawn);
+                        else if (!yes) pairingNote(ctx, L.pairRequestRejected);
                     });
                 } else {
-                    console.log(L.pairApproveHint(request.sas));
+                    pairingNote(ctx, L.pairApproveHint(singleLine(request.sas)));
                 }
             }
             await new Promise((resolve)=>setTimeout(resolve, 250));
@@ -354,19 +378,19 @@ async function waitForOffer(ctx, offer) {
         final = closePairOffer(offer.id);
     }
     if (final?.status === "paired" && final.peer !== undefined) {
-        console.log(L.pairIssuerDone(final.peer.label, final.peer.name, shortFingerprint(final.peer.fingerprint)));
         const peer = findPeer(final.peer.label);
-        if (peer !== null) console.log(L.pairTermsLine(describeTerms(ctx.lang, peer)));
-        return;
+        return report(ctx, {paired:true, peer:final.peer.label, name:final.peer.name, fingerprint:final.peer.fingerprint},
+            L.pairIssuerDone(final.peer.label, final.peer.name, shortFingerprint(final.peer.fingerprint)),
+            ...(peer ? [L.pairTermsLine(describeTerms(ctx.lang, peer))] : []));
     }
     if (stop === "cancelled") {
-        console.log(L.pairCancelled);
+        report(ctx, {paired:false, cancelled:true}, L.pairCancelled);
         process.exitCode = 130;
         return;
     }
     ctx.fail(stop === "burned" ? L.pairBurned : L.pairExpired);
 }
-function askYesNo(question) {
+function askYesNo(question, stream) {
     let settle = ()=>{};
     const answer = new Promise((resolve)=>{
         settle = resolve;
@@ -385,7 +409,7 @@ function askYesNo(question) {
         const nl = buffer.indexOf("\n");
         if (nl >= 0) finish(/^\s*y(es)?\s*$/i.test(buffer.slice(0, nl)));
     };
-    process.stdout.write(question);
+    stream.write(question);
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", onData);
     process.stdin.resume();
@@ -402,7 +426,7 @@ function lanDecide(ctx, approve, given) {
     const offer = approve ? pending.find((o)=>o.request.sas === digits) : pending[0];
     if (offer === undefined) ctx.fail(L.approveMismatch(given));
     if (!decidePairRequest(offer.id, offer.request.id, approve)) ctx.fail(L.pairRequestWithdrawn);
-    console.log(approve ? L.approveDone(offer.request.name) : L.pairRequestRejected);
+    report(ctx, {approved:approve, name:offer.request.name}, approve ? L.approveDone(offer.request.name) : L.pairRequestRejected);
 }
 async function lanPairJoin(ctx, code) {
     const L = lanMessages(ctx.lang);
@@ -418,9 +442,8 @@ async function lanPairJoin(ctx, code) {
                 label
             }
         });
-        console.log(L.pairJoined(peer.label, peer.name, shortFingerprint(peer.fingerprint), used));
-        console.log(L.pairTermsLine(describeTerms(ctx.lang, peer)));
-        console.log(L.pairCheckFingerprint);
+        report(ctx, {paired:true, peer:peer.label, name:peer.name, fingerprint:peer.fingerprint, address:used},
+            L.pairJoined(peer.label, peer.name, shortFingerprint(peer.fingerprint), used), L.pairTermsLine(describeTerms(ctx.lang, peer)), L.pairCheckFingerprint);
     } catch (error) {
         if (error instanceof LanClientError) {
             ctx.fail(error.mismatches.length > 0 ? L.pairFailed(error.code, L.keyMismatch("the code's issuer", error.mismatches.join(", "))) : L.pairFailed(error.code, error.message));
@@ -434,17 +457,17 @@ async function lanJoin(ctx, target) {
     const label = flagString(ctx, "label");
     if (label !== undefined && !PEER_LABEL_RE.test(label)) ctx.fail(L.badLabel(label));
     const addrs = (flagString(ctx, "addr") ?? "").split(",").map((a)=>a.trim()).filter((a)=>a !== "");
-    if (liveDaemonState() === null) console.log(L.joinDaemonHint);
+    if (liveDaemonState() === null) pairingNote(ctx, L.joinDaemonHint);
     try {
         const { peer, addr: used } = await pairByRequest(target, identity(ctx), {
             addrs,
             ...label === undefined ? {} : {
                 label
             },
-            onSas: (sas, serverName)=>console.log(L.joinShowSas(serverName, formatSas(sas)))
+            onSas: (sas, serverName)=>pairingNote(ctx, L.joinShowSas(singleLine(serverName), formatSas(sas)))
         });
-        console.log(L.pairJoined(peer.label, peer.name, shortFingerprint(peer.fingerprint), used));
-        console.log(L.pairTermsLine(describeTerms(ctx.lang, peer)));
+        report(ctx, {paired:true, peer:peer.label, name:peer.name, fingerprint:peer.fingerprint, address:used},
+            L.pairJoined(peer.label, peer.name, shortFingerprint(peer.fingerprint), used), L.pairTermsLine(describeTerms(ctx.lang, peer)));
     } catch (error) {
         if (error instanceof LanClientError) {
             ctx.fail(error.mismatches.length > 0 ? L.pairFailed(error.code, L.keyMismatch(target, error.mismatches.join(", "))) : L.pairFailed(error.code, L.joinErrorHint(error.code) ?? error.message));
@@ -467,12 +490,12 @@ async function lanScan(ctx) {
         return;
     }
     if (found.length === 0) {
-        console.log(L.scanNone);
+        line(L.scanNone);
         return;
     }
     for (const i of found){
         const label = peers.find((p)=>p.fingerprint === i.fingerprint && peerActive(p))?.label ?? null;
-        console.log(L.scanLine(i.name, shortFingerprint(i.fingerprint), i.host, i.port, label));
+        line(L.scanLine(i.name, shortFingerprint(i.fingerprint), i.host, i.port, label));
     }
 }
 function lanUnpair(ctx, query) {
@@ -480,7 +503,7 @@ function lanUnpair(ctx, query) {
         allowExpired: true
     });
     removePeer(peer.fingerprint);
-    console.log(lanMessages(ctx.lang).unpaired(peer.label));
+    report(ctx, {unpaired:true, peer:peer.label}, lanMessages(ctx.lang).unpaired(peer.label));
 }
 function isRejected(error) {
     return error instanceof LanClientError && error.code === "unpaired";
@@ -525,26 +548,26 @@ export async function printLanWho(ctx, only) {
         console.log(JSON.stringify({v: 1, peers: results.map(whoJsonRow)}));
         return;
     }
-    if (results.length === 0) console.log(L.whoNoPeers);
+    if (results.length === 0) line(L.whoNoPeers);
     for (const {peer, inactive, who, error} of results) {
         if (inactive) {
-            console.log(inactive === 'expired' ? L.whoExpired(peer.label, formatStamp(peer.expires_at)) : L.whoUsedUp(peer.label));
+            line(inactive === 'expired' ? L.whoExpired(peer.label, formatStamp(peer.expires_at)) : L.whoUsedUp(peer.label));
             continue;
         }
         const note = expiringNote(ctx.lang, peer, now);
-        if (note !== null) console.log(note);
+        if (note !== null) line(note);
         if (!who) {
-            if (error instanceof LanClientError && error.mismatches.length) console.log(L.keyMismatch(peer.label, error.mismatches.join(', ')));
-            else if (isRejected(error)) console.log(L.whoRejected(peer.label, rejectedMessage(ctx.lang, peer)));
-            else console.log(L.whoOffline(peer.label, error instanceof Error ? error.message : String(error)));
+            if (error instanceof LanClientError && error.mismatches.length) line(L.keyMismatch(peer.label, error.mismatches.join(', ')));
+            else if (isRejected(error)) line(L.whoRejected(peer.label, rejectedMessage(ctx.lang, peer)));
+            else line(L.whoOffline(peer.label, error instanceof Error ? error.message : String(error)));
             continue;
         }
-        console.log(L.whoHeader(peer.label, who.name));
-        if (who.entries.length === 0) console.log(L.whoEmpty);
+        line(L.whoHeader(peer.label, who.name));
+        if (who.entries.length === 0) line(L.whoEmpty);
         for (const e of who.entries) {
-            console.log(L.whoEntry(`${e.address}@${peer.label}`, e.kind, e.status ?? '', e.label ?? ''));
+            line(L.whoEntry(`${e.address}@${peer.label}`, e.kind, e.status ?? '', e.label ?? ''));
         }
-        if (who.truncated) console.log(L.whoTruncated);
+        if (who.truncated) line(L.whoTruncated);
     }
 }
 export async function cmdLan(ctx) {
@@ -589,9 +612,12 @@ export async function cmdLan(ctx) {
             {
                 if (arg !== "on" && arg !== "off") ctx.fail(L.usage);
                 const plan = autostartPlan(process.platform, ctx.selfCommand);
-                if (arg === "on") console.log(L.autostartOn(enableAutostart(plan)));
-                else console.log(L.autostartOff(disableAutostart(plan)));
-                return;
+                if (arg === 'on') {
+                    const path = enableAutostart(plan);
+                    return report(ctx, {enabled:true, path}, L.autostartOn(path));
+                }
+                const removed = disableAutostart(plan);
+                return report(ctx, {enabled:false, removed}, L.autostartOff(removed));
             }
         default:
             ctx.fail(L.usage);

@@ -37,7 +37,7 @@ room doctor                   # 在终端检查所选宿主的安装状态
 | 使用方式 | 运行一次 |
 | --- | --- |
 | 直接使用这份源码，已安装原生 arm64 的 Node.js 22.19 或更高版本 | `node ./bin/room.mjs skill install` |
-| 安装固定版本并指定宿主 | `sh install.sh --version v0.1.3 --agents codex,agy` |
+| 安装固定版本并指定宿主 | `sh install.sh --version v0.1.4 --agents codex,agy` |
 
 源码安装会在技能里记住本次使用的 Node 和 Room 路径，请保留这份源码。安装后让选中的宿主重新加载资源，也可以使用以下入口。
 
@@ -60,6 +60,8 @@ room doctor                   # 在终端检查所选宿主的安装状态
 除 Codex、Pi 外，Room 还接入了 OpenCode V2、Hermes、Grok Build 和 Antigravity CLI。cmux 可以给已接入的终端会话绑定地址。Mac 上已验证 Codex 与 Pi 双向往返，也已从 Codex 向 agy 独立接收端派发设计任务并收到关联回信。[各宿主的用法](integrations/hosts/README.md) · [验证范围](docs/functional-parity.md)
 
 ## 频道和会话寻址
+
+在终端输入 `room help` 可按任务浏览命令。用 `room who` 找会话，用 `room inbox` 看谁发来了什么，用 `room read <消息ID>` 阅读全文。脚本可显式传 `--json`，日志或重定向中想看终端排版时传 `--human`。[终端显示与回执样例](docs/terminal-ui.md)
 
 `room who` 显示已知项目。可以直接用 `room dm pi.Room '请审查最近一次提交，并回复结果'` 寻找 Room 项目里另一个活跃的 Pi。Git 工作树使用主仓库的名称，普通目录使用目录名。这个写法用于本机私信，匹配已报告项目的活跃会话。有多个候选时，请从列表中选完整地址。升级前已经设置的同名会话别名仍优先。
 

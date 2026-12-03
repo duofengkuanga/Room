@@ -7,6 +7,8 @@ import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { agyUsage, showAgy } from '../../lib/host-output.mjs';
+import { outputMode, singleLine } from '../../lib/terminal-output.mjs';
 import { Room } from '../../lib/room.mjs';
 import { envelope } from '../../lib/delivery.mjs';
 import { assertAllowedExecutable, assertAllowedRuntime } from '../../lib/identity.mjs';
@@ -160,7 +162,7 @@ function boundedReply(text, replyId, home) {
   return preview + '\nFull result in receiver Room home: agy-results/' + replyId + '.txt';
 }
 
-async function serve(options) {
+async function serve(options, onReady) {
   const binary = executable();
   const db = database();
   const processStart = processIdentity(process.pid);
@@ -201,9 +203,11 @@ async function serve(options) {
     await setStatus('idle');
     process.on('SIGINT', interrupt);
     process.on('SIGTERM', interrupt);
-    process.send?.({ ready: true, pid: process.pid, target: address });
+    const ready = { ready:true, pid:process.pid, target:address };
+    process.send?.(ready);
+    onReady?.(ready);
     poll = setInterval(() => {
-      try { ingest(); } catch (error) { console.error('Room agy:', error.message); interrupt(); }
+      try { ingest(); } catch (error) { console.error('Room agy:', singleLine(error.message)); interrupt(); }
     }, 200);
     while (!shutdown.signal.aborted) {
       ingest();
@@ -265,25 +269,50 @@ async function start(args) {
   });
 }
 
-export async function agyCommand(args) {
+export async function agyCommand(args, display = false) {
   assertAllowedRuntime();
-  const [command, ...rest] = args;
-  if (command === 'hook' && rest.length === 1) {
-    const { agyHook } = await import('./agy-hooks.mjs');
-    return agyHook(rest[0]);
-  }
-  const { values } = parseArgs({ args: rest, options: {
+  const options = {
     cwd: { type:'string' }, timeout:{ type:'string' }, model:{ type:'string' }, json:{type:'boolean'},
-  } });
+    human:{type:'boolean'}, help:{type:'boolean', short:'h'}, verbose:{type:'boolean'},
+  };
+  // A failed hook invocation must never put Room's CLI error envelope on its protocol stream.
+  let hook = args.find(arg => !['--human', '--json', '--verbose'].includes(arg)) === 'hook';
+  let mode;
+  try {
+    const { values, positionals } = parseArgs({args, allowPositionals:true, options});
+    const [command, ...extra] = positionals;
+    hook = command === 'hook';
+    mode = outputMode(values);
+    if (values.help || command === 'help') {
+      if (display) console.log(values.json ? JSON.stringify({usage:agyUsage}) : agyUsage);
+      return;
+    }
+    if (command === 'hook') {
+      if (extra.length !== 1 || values.cwd || values.timeout || values.model) throw new Error('room agy hook <event>');
+      const { agyHook } = await import('./agy-hooks.mjs');
+      const result = await agyHook(extra[0]);
+      if (display) console.log(JSON.stringify(result));
+      return result;
+    }
+    if (extra.length) throw new Error(agyUsage);
+    const onReady = display && !process.send && mode !== 'plain' ? frame => showAgy(command, frame, mode, values.cwd) : undefined;
+    const result = await agyAction(command, values, onReady);
+    if (display && result) showAgy(command, result, mode, values.cwd);
+    return result;
+  } catch (error) { error.roomOutputMode = hook ? 'plain' : mode; throw error; }
+}
+
+async function agyAction(command, values, onReady) {
   if (command === 'start' || command === 'serve') {
     const cwd = resolve(values.cwd || process.cwd());
     const timeout = Number(values.timeout || '3600');
     if (!statSync(cwd).isDirectory()) throw new Error('Expected a workspace directory.');
     if (!Number.isInteger(timeout) || timeout < 1 || timeout > 21600) throw new Error('Timeout must be 1–21600 seconds.');
-    return command === 'start' ? start(rest) : serve({ cwd, timeout, model: values.model });
+    if (command === 'serve') return serve({ cwd, timeout, model:values.model }, onReady);
+    return start(['--cwd=' + cwd, '--timeout=' + timeout, ...(values.model !== undefined ? ['--model=' + values.model] : [])]);
   }
   if ((command !== 'status' && command !== 'stop') || values.cwd || values.model || values.timeout) {
-    throw new Error('room agy start|serve [--cwd path] [--model model] [--timeout seconds] | status | stop');
+    throw new Error(agyUsage);
   }
   const db = database();
   try {
@@ -300,11 +329,9 @@ export async function agyCommand(args) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === self) {
-  agyCommand(process.argv.slice(2)).then(result => {
-    if (result) console.log(JSON.stringify(result));
-  }).catch(error => {
+  agyCommand(process.argv.slice(2), true).catch(error => {
     process.send?.({ error: error.message });
-    console.error(error.message);
+    console.error(singleLine(error.message));
     process.exitCode = 1;
   });
 }

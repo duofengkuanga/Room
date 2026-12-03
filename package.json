@@ -1,6 +1,6 @@
 {
   "name": "room-agent-messaging",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "type": "module",
   "os": ["darwin"],

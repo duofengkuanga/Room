@@ -11,6 +11,8 @@
 
 `room lan status` 检查监听状态，`peers` 检查信任期限，`scan` 查询发现应答，`trust` 更新本机授权，`unpair` 撤销授权，`down` 停止服务。`autostart on` 与 `autostart off` 管理当前用户的 macOS LaunchAgent。`--bind 127.0.0.1 --port 0 --no-discover` 适用于本机隔离测试。Room 默认使用 TCP 47890 和 UDP 47891，显式关闭发现时可通过对端地址配对。
 
+在终端运行 `room lan status` 可查看监听地址和进程，`--verbose` 补充版本和启动时间。通过管道也需要这份摘要时加 `--human`。脚本使用 `--json` 获取结构化结果。配对过程中，`pair` 与 `join` 将供操作者核对的提示写到标准错误，标准输出留给最终的 JSON 回执。
+
 升级后，需要接收 LAN 消息的会话可运行 `room join` 或加载本宿主的 Room 适配器。普通 `who` 自动发现的会话保留在本机名册，实际登记后才对已配对设备可见。
 
 带相同 `--id` 重查已发送消息时，Room 核对发件会话、规范目标、正文与静默模式，返回本地保存的远端回执。对端撤销后仍可用完整公钥指纹与规范地址核对。别名改指或消息内容变化会报告 `code: 409`，`existing` 给出既有请求的回执。

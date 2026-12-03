@@ -29,6 +29,9 @@ try {
   assert.equal(result.stored, true);
   assert.equal(result.wake, 'skipped');
   assert.equal(JSON.parse(invoke('fixture:b', 'read', 'smoke-id', '--json')).body, 'native fixture');
+  assert.match(invoke('fixture:b', 'inbox', '--human'), /私信 · fixture:a[\s\S]*native fixture[\s\S]*smoke-id/);
+  assert.match(invoke('fixture:b', 'whoami', '--human'), /当前会话[\s\S]*fixture:b/);
+  assert.match(invoke('fixture:b', 'stats', '--human'), /消息数  1/);
   const alias = join(temporary, 'alias');
   symlinkSync(temporary, alias);
   env.ROOM_RUNTIME_CACHE = join(alias, 'runtime');

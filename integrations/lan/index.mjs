@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { basename } from 'node:path';
+import { outputMode } from '../../lib/terminal-output.mjs';
 import { Room } from '../../lib/room.mjs';
 import { wakeState } from '../../lib/channels.mjs';
 import { assertAllowedHost, assertAllowedRuntime } from '../../lib/identity.mjs';
@@ -20,14 +21,23 @@ export async function lanCommand(argv) {
   const lang = (process.env.ROOM_LANG || process.env.LANG || '').startsWith('zh') ? 'zh' : 'en';
   if (argv.length === 1 && argv[0] === LAN_DAEMON_COMMAND) return runLanDaemon(version, lang);
   const options = Object.fromEntries(['port', 'bind', 'name', 'label', 'addr', 'for'].map(k => [k, {type: 'string'}]));
-  for (const k of ['no-discover', 'discover', 'code', 'forever', 'once', 'json', 'help']) options[k] = {type: 'boolean'};
+  for (const k of ['no-discover', 'discover', 'code', 'forever', 'once', 'json', 'human', 'verbose', 'help']) options[k] = {type: 'boolean'};
+  options.help.short = 'h';
   const {values, positionals} = parseArgs({ args: argv, options, allowPositionals: true });
-  if (values.help) { console.log(lanMessages(lang).help); return; }
+  if (values.help || positionals[0] === 'help') {
+    const usage = lanMessages(lang).help;
+    console.log(values.json ? JSON.stringify({usage}) : usage);
+    return;
+  }
   const standalone = Boolean(process.versions.bun && process.env.ROOM_STANDALONE === '1' &&
     basename(process.execPath).toLowerCase() !== 'bun');
-  await cmdLan({ lang, positional: positionals, flags: new Map(Object.entries(values)), standalone,
-    selfCommand: standalone ? [process.execPath, 'lan'] : [process.execPath, runner],
-    fail(message) { throw new Error(message); } });
+  const mode = outputMode(values);
+  const human = mode === 'human';
+  try {
+    await cmdLan({ lang, positional: positionals, flags: new Map(Object.entries(values)), standalone, human,
+      selfCommand: standalone ? [process.execPath, 'lan'] : [process.execPath, runner],
+      fail(message) { throw new Error(message); } });
+  } catch (error) { error.roomOutputMode = mode; throw error; }
 }
 
 function split(target) {
@@ -45,7 +55,7 @@ function committedReceipt(value) {
     Number.isSafeInteger(value.seq) && value.seq >= 1;
 }
 
-function remoteResult(result) {
+export function remoteResult(result) {
   let receipt = null;
   if (result.detail?.startsWith(receiptPrefix)) {
     try {

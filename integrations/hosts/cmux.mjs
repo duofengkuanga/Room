@@ -1,9 +1,12 @@
+import { outputMode } from '../../lib/terminal-output.mjs';
 import { execFileSync } from 'node:child_process';
+import { parseArgs } from 'node:util';
 import { constants, accessSync, realpathSync } from 'node:fs';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { transaction } from '../../lib/sqlite.mjs';
 import { Room } from '../../lib/room.mjs';
 import { assertAllowedExecutable, currentSession } from '../../lib/identity.mjs';
+import { cmuxUsage, showCmux } from '../../lib/host-output.mjs';
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
@@ -51,9 +54,25 @@ export function resolveCmuxTarget(value) {
   } finally { db.close(); }
 }
 
-export function cmuxCommand(args) {
-  const command = args[0];
-  if (args.length !== 1 || !['join','leave','list'].includes(command)) throw new Error('room cmux join|leave|list');
+export function cmuxCommand(args, display = false) {
+  const {values, positionals} = parseArgs({args, allowPositionals:true, options:{
+    help:{type:'boolean', short:'h'}, json:{type:'boolean'}, human:{type:'boolean'}, verbose:{type:'boolean'},
+  }});
+  const mode = outputMode(values);
+  try {
+    if (values.help || positionals[0] === 'help') {
+      if (display) console.log(values.json ? JSON.stringify({usage:cmuxUsage}) : cmuxUsage);
+      return;
+    }
+    const [command] = positionals;
+    if (positionals.length !== 1 || !['join','leave','list'].includes(command)) throw new Error(cmuxUsage);
+    const result = cmuxAction(command);
+    if (display) showCmux(command, result, mode);
+    return result;
+  } catch (error) { error.roomOutputMode = mode; throw error; }
+}
+
+function cmuxAction(command) {
   const db = bindings();
   try {
     if (command === 'list') return db.prepare(

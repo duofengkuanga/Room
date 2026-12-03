@@ -211,7 +211,7 @@ test('opt-in agy executes serial CLI turns, preserves a conversation, replies to
     db.prepare('UPDATE agy_worker SET generation=?').run('reused-pid:0');
     assert.equal((await cmd('stop')).running, false);
     assert.equal(db.prepare('SELECT stopping FROM agy_worker').get().stopping, 0);
-    const started=await cmd('start','--cwd',home,'--model','test-model','--timeout','10');
+    const started=await cmd('start','--cwd',home,'--model=--human','--timeout','10');
     pid=started.pid;
     assert.equal(started.ready,true);
     assert.equal((await cmd('status')).pid,pid);
@@ -224,6 +224,7 @@ test('opt-in agy executes serial CLI turns, preserves a conversation, replies to
     assert.ok(caller.inbox().every(x=>x.sender==='agy:receiver'&&x.body==='bounded reply'));
     const calls=readFileSync(log,'utf8').trim().split('\n').map(s=>JSON.parse(s));
     assert.equal(calls.length,2);
+    assert.equal(calls[0].args[calls[0].args.indexOf('--model') + 1], '--human');
     assert.ok(!calls[0].args.includes('--conversation'));
     assert.ok(calls[1].args.includes('12345678-aaaa-4bbb-8ddd-123456789abc'));
     assert.equal(calls[0].session,'agy:receiver');

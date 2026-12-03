@@ -13,6 +13,6 @@ Release 提供 `room-darwin-arm64` 和 `room-darwin-arm64.sha256`。把二者放
 - 六项 Apple 凭据全部留空时，工作流使用 **ad-hoc 签名**并严格验签。此方式不提供 Apple 开发者身份或公证证明。
 - 配置任意一项 Apple 凭据后，工作流要求 **Developer ID 签名和 Apple 公证**。在 `release` environment 中配置 `APPLE_CERTIFICATE_P12_BASE64`、`APPLE_CERTIFICATE_PASSWORD` 和 `APPLE_SIGN_IDENTITY` 用于开发者签名，配置 `APPLE_NOTARY_KEY_BASE64`、`APPLE_NOTARY_KEY_ID` 和 `APPLE_NOTARY_ISSUER_ID` 用于提交公证。缺项、签名失败或公证未获接受都会停止发布。临时钥匙串在步骤退出时清理。
 
-发布沿用 GitHub 的 `release` environment 及其保护规则。将 `package.json` 的版本和已审核提交对应到同名 Git 标签，例如版本 `0.1.3` 对应标签 `v0.1.3`。手动选择 `main`、打开 `publish` 并输入已存在的版本标签。工作流核对标签与选中提交一致，复核签后程序的 SHA-256，再将程序和校验文件一同上传到 GitHub Release。
+发布沿用 GitHub 的 `release` environment 及其保护规则。将 `package.json` 的版本和已审核提交对应到同名 Git 标签，例如版本 `0.1.4` 对应标签 `v0.1.4`。手动选择 `main`、打开 `publish` 并输入已存在的版本标签。工作流核对标签与选中提交一致，复核签后程序的 SHA-256，再将程序和校验文件一同上传到 GitHub Release。
 
 带预发布标识的标签（如 `v1.2.0-rc.1`）会创建 GitHub 预发行版，稳定更新通道继续使用正式版本。仅带构建元数据的标签（如 `v1.2.0+build-7`）按正式版本发布。

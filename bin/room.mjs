@@ -1,18 +1,11 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { currentSession, assertAllowedHost, assertAllowedRuntime } from '../lib/identity.mjs';
+import { formatActivity, formatHistory, formatIdentity, formatIdleNotice, formatPeers, formatRoster } from '../lib/session-output.mjs';
+import { commandHelp, usage } from '../lib/cli-help.mjs';
+import { outputMode, singleLine } from '../lib/terminal-output.mjs';
+import { formatSkillInstall, formatUpgrade } from '../lib/maintenance-output.mjs';
 
-const usage = `room who [--json] [--lan] | whoami | rename <name> [--force] | rename --clear
-room dm <address|name|host.project> <text> | send <channel> <text> [--reply-to N] | reply <message-id> <text>
-  [--as name] [--id id] [--no-wake] [--batch file] [--notify-when-idle] [--json]
-room read <message-id|channel> [--since N] [--peek] | watch <channel> | inbox [--json]
-room stats [channel] | activity idle|busy|offline | notify-when-idle <peer>
-room peers | join | take | sessions | codex-sessions [--limit N]
-room agents [--set <id,id|none>] [--json | --csv]
-room doctor [--fix] | skill install [--agents codex,agy,pi,opencode | none] | upgrade [--check | --apply] [--json] | version
-room lan <action> | agy <action> | cmux join|list|leave
-room activity busy --endpoint <loopback-ws-url> --turn-id <native-turn>
-Use --human for terminal output or --json for machine-readable receipts.`;
 const stringFlags = [
   'set',
   'agents',
@@ -54,13 +47,6 @@ const flags = Object.fromEntries([
 ]);
 flags.help.short = 'h';
 const out = (value) => console.log(JSON.stringify(value));
-function terminal(value) {
-  return String(value ?? '').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
-}
-function showPost(row, includeSelf) {
-  const body = row.self && !includeSelf ? '(own message)' : terminal(row.body);
-  console.log('#' + terminal(row.channel) + ' ' + row.seq + ' ' + terminal(row.from) + ' ' + body);
-}
 function exact(args, n) {
   if (args.length !== n) throw new Error(usage);
 }
@@ -83,9 +69,30 @@ function source(override) {
   return native ?? 'human:' + override;
 }
 
+const raw = process.argv.slice(2);
+const endOptions = raw.indexOf('--');
+const beforeEnd = endOptions < 0 ? raw : raw.slice(0, endOptions);
+let errorMode = outputMode({json:beforeEnd.includes('--json'), human:beforeEnd.includes('--human')});
+let invoked = raw[0];
+let shellName;
+
+function showHelp(name, json = false) {
+  const text = name ? commandHelp(name) : usage;
+  if (!text) throw new Error('未识别的命令 ' + name);
+  return json ? out({usage:text}) : console.log(text);
+}
+
 async function main() {
-  const raw = process.argv.slice(2);
-  if (!raw.length || raw[0] === 'help' || raw[0] === '--help' || raw[0] === '-h') return console.log(usage);
+  if (!raw.length || raw[0] === '--help' || raw[0] === '-h') return showHelp(undefined, errorMode === 'json');
+  if (raw[0] === 'help') return showHelp(raw.slice(1).find(arg => !arg.startsWith('-')), errorMode === 'json');
+  // Subcommands use their own parsers. Leave literal arguments after -- in place.
+  const leading = raw.findIndex(arg => !['--json', '--human', '--verbose'].includes(arg));
+  if (leading > 0 && ['agy', 'cmux', 'lan'].includes(raw[leading])) {
+    const display = raw.splice(0, leading);
+    const stop = raw.indexOf('--');
+    raw.splice(stop < 0 ? raw.length : stop, 0, ...display);
+    invoked = raw[0];
+  }
   if (raw[0] === '--version') raw[0] = 'version';
   assertAllowedRuntime();
   if (raw[0] === '_hermes-mailbox') {
@@ -98,22 +105,21 @@ async function main() {
   }
   if (raw[0] === 'agy') {
     const { agyCommand } = await import('../integrations/hosts/agy.mjs');
-    const result = await agyCommand(raw.slice(1));
-    if (result) out(result);
-    return;
+    return agyCommand(raw.slice(1), true);
   }
   if (raw[0] === 'cmux') {
     const { cmuxCommand } = await import('../integrations/hosts/cmux.mjs');
-    const result = await cmuxCommand(raw.slice(1));
-    if (result) out(result);
-    return;
+    return cmuxCommand(raw.slice(1), true);
   }
   const {
     values: v,
     positionals: [command, ...args]
   } = parseArgs({ args: raw, options: flags, allowPositionals: true });
-  const human = !v.json && (v.human || process.stdout.isTTY);
-  if (v.help) return console.log(usage);
+  errorMode = outputMode(v);
+  const human = errorMode === 'human';
+  invoked = command;
+  shellName = v.as;
+  if (v.help || command === 'help') return showHelp(command === 'help' ? args[0] : command, v.json);
   if (v.apply && command !== 'upgrade') throw new Error('--apply requires room upgrade.');
   if ((v.csv || v.pick || v.set !== undefined) && command !== 'agents') throw new Error('--csv, --pick and --set require room agents.');
   if (v.agents !== undefined && command !== 'skill') throw new Error('--agents requires room skill install.');
@@ -125,30 +131,40 @@ async function main() {
   }
   const { version, doctor, installSkills, upgrade, codexHistory } = await import('../lib/maintenance.mjs');
   if (command === 'version')
-    return v.json ? out({ name: 'room', version }) : console.log(version);
+    return v.json ? out({ name: 'room', version }) : console.log(human ? 'Room ' + version + ' · Apple Silicon' : version);
   if (command === 'skill') {
     if (args.length !== 1 || args[0] !== 'install') throw new Error('Use room skill install.');
     requireRoomRuntime();
-    return out(installSkills(v.agents));
+    const files = installSkills(v.agents);
+    if (!human) return out(files);
+    const { agentLabels } = await import('../lib/agents-ui.mjs');
+    return console.log(formatSkillInstall(files, agentLabels));
   }
   if (command === 'upgrade') {
     exact(args, 0);
     if (v.check && v.apply) throw new Error('Choose --check or --apply.');
     const check = Boolean(v.check || (v.json && !v.apply));
-    try { return out(await upgrade(check)); }
+    try {
+      const result = await upgrade(check);
+      return human ? console.log(formatUpgrade(result)) : out(result);
+    }
     catch(error) {
       if (!check) throw error;
       process.exitCode = 2;
-      return out({name:'room',current:version,latest:null,update_available:null,error:error.message});
+      const result = {name:'room',current:version,latest:null,update_available:null,error:error.message};
+      return human ? console.error(formatUpgrade(result)) : out(result);
     }
   }
   if (command === 'codex-sessions') {
     exact(args, 0);
-    return out(codexHistory(number(v.limit, 1)));
+    const history = codexHistory(number(v.limit, 1));
+    return human ? console.log(formatHistory(history)) : out(history);
   }
   requireRoomRuntime();
   const { Room } = await import('../lib/room.mjs');
   const { batchBody, wakeState } = await import('../lib/channels.mjs');
+  const messages = human && ['send', 'dm', 'reply', 'take', 'read', 'inbox', 'watch', 'stats'].includes(command)
+    ? await import('../lib/message-output.mjs') : null;
   const session = source(v.as);
   const room = new Room(session);
   try {
@@ -159,78 +175,82 @@ async function main() {
     switch (command) {
       case 'peers':
         exact(args, 0);
-        return out(room.peers());
+        return human ? console.log(formatPeers(catalog.list(), v.verbose)) : out(room.peers());
       case 'who':
       case 'sessions': {
         exact(args, 0);
         const peers = await catalog.discover();
         if (v.lan) {
           const { remoteRoster } = await import('../integrations/lan/index.mjs');
-          return out({ entries: peers, peers: await remoteRoster() });
+          const devices = await remoteRoster();
+          return human ? console.log(formatRoster(peers, devices, v.verbose)) : out({ entries: peers, peers: devices });
         }
-        if (human) {
-          for (const p of peers)
-            console.log(
-              [p.self ? '*' : '-', p.name ?? p.id, p.status, ...(p.project ? ['[' + p.project + ']'] : []),
-                ...(v.verbose ? [p.address, p.cwd] : [])]
-                .map(terminal)
-                .join(' ')
-            );
-          return;
-        }
+        if (human) return console.log(formatRoster(peers, undefined, v.verbose));
         return out(v.json ? { entries: peers } : peers);
       }
-      case 'whoami':
+      case 'whoami': {
         exact(args, 0);
-        return out(catalog.self());
+        const peer = catalog.self();
+        return human ? console.log(formatIdentity(peer, '当前会话', true)) : out(peer);
+      }
       case 'join':
         exact(args, 0);
+        if (human) return console.log(formatIdentity(catalog.self(), '会话已登记'));
         return out({ address: room.session });
-      case 'rename':
+      case 'rename': {
         exact(args, v.clear ? 0 : 1);
-        return out(catalog.rename(args[0], v));
-      case 'notify-when-idle':
+        const peer = catalog.rename(args[0], v);
+        return human ? console.log(formatIdentity(peer, v.clear ? '已清除会话别名' : '已设置会话别名')) : out(peer);
+      }
+      case 'notify-when-idle': {
         exact(args, 1);
-        return out(await catalog.subscribe(args[0]));
-      case 'activity':
+        const notice = await catalog.subscribe(args[0]);
+        return human ? console.log(formatIdleNotice(notice)) : out(notice);
+      }
+      case 'activity': {
         exact(args, 1);
+        let result;
         if (v.endpoint || v['turn-id']) {
           if (args[0] !== 'busy' || !v.endpoint || !v['turn-id'])
             throw new Error('Use activity busy --endpoint <url> --turn-id <id>.');
-          return out(room.reportTurn({ endpoint: v.endpoint, turnId: v['turn-id'] }));
-        }
-        return out(await catalog.activity(args[0]));
+          result = room.reportTurn({ endpoint: v.endpoint, turnId: v['turn-id'] });
+        } else result = await catalog.activity(args[0]);
+        return human ? console.log(formatActivity(result)) : out(result);
+      }
       case 'doctor': {
         exact(args, 0);
         if (!human) return out(doctor(room, v.fix));
-        const { formatDoctor, singleLine } = await import('../lib/doctor-output.mjs');
-        try {
-          return console.log(formatDoctor(doctor(room, v.fix)));
-        } catch (error) {
-          throw new Error(singleLine(error.message), { cause: error });
-        }
+        const { formatDoctor } = await import('../lib/doctor-output.mjs');
+        return console.log(formatDoctor(doctor(room, v.fix)));
       }
-      case 'stats':
+      case 'stats': {
         if (args.length > 1) throw new Error(usage);
-        return out(room.channels.stats(args[0]));
+        const stats = room.channels.stats(args[0]);
+        return human ? console.log(messages.formatStats(stats, args[0])) : out(stats);
+      }
       case 'inbox':
         exact(args, 0);
+        if (human) return console.log(messages.formatInbox(room.channels.inbox({preview:true}), v.verbose));
         return out(v.json ? room.channels.inbox() : room.inbox());
-      case 'take':
+      case 'take': {
         exact(args, 0);
-        return out(room.take());
+        const taken = room.take();
+        return human ? console.log(messages.formatMessage(taken, true, v.verbose)) : out(taken);
+      }
       case 'read': {
         exact(args, 1);
         if (session && !v.channel && !v.peek && v.since === undefined) {
           try {
-            return out(room.read(args[0]));
+            const message = room.read(args[0]);
+            return human ? console.log(messages.formatMessage(message, false, v.verbose)) : out(message);
           } catch (error) {
             if (error.code !== 'ROOM_MESSAGE_NOT_FOUND') throw error;
           }
         }
         const rows = room.channels.read(args[0], { since: number(v.since, 0), peek: v.peek });
         if (human) {
-          for (const row of rows) showPost(row, v['include-self']);
+          if (!rows.length) return console.log('频道 #' + singleLine(args[0]) + ' 暂无新消息。');
+          for (const row of rows) console.log(messages.formatPost(row, v['include-self']));
           return;
         }
         return out(rows);
@@ -242,12 +262,13 @@ async function main() {
         process.once('SIGINT', stop);
         process.once('SIGTERM', stop);
         try {
+          if (human) console.error('跟踪 #' + singleLine(args[0]) + ' · 按 Ctrl-C 结束。');
           for await (const row of room.channels.watch(args[0], {
             since: number(v.since, 0),
             intervalMs: number(v['interval-ms'], 50),
             signal: controller.signal
           }))
-            human ? showPost(row, v['include-self']) : out(row);
+            human ? console.log(messages.formatPost(row, v['include-self'], true)) : out(row);
         } finally {
           process.off('SIGINT', stop);
           process.off('SIGTERM', stop);
@@ -321,15 +342,19 @@ async function main() {
         exit,
         lines: [result.detail ?? wake]
       });
+    else if (human) console.log(messages.formatReceipt(result, {
+      target, parentId:command === 'reply' ? target : undefined, quiet:v['no-wake'], as:v.as, batchItems:batch?.items, verbose:v.verbose
+    }));
     else out(result);
   } finally {
     room.close();
   }
 }
-main().catch((error) => {
+main().catch(async (error) => {
   const receipt = error.stored === true ? { id: error.id, channel: error.channel, seq: error.seq } : null;
   const exit = receipt ? 3 : 1;
-  if (process.argv.includes('--json'))
+  const mode = error.roomOutputMode ?? errorMode;
+  if (mode === 'json')
     out({
       v: 1,
       stored: Boolean(receipt),
@@ -339,6 +364,19 @@ main().catch((error) => {
       exit,
       lines: []
     });
-  else console.error(error.message);
+  else if (mode === 'human') {
+    if (receipt) {
+      const { readHint } = await import('../lib/message-output.mjs');
+      console.error(['消息已保存 · 投递结果未知', '消息  ' + singleLine(receipt.id),
+        '频道  ' + singleLine(receipt.channel) + '  #' + singleLine(receipt.seq),
+        readHint(receipt, shellName, true)].join('\n'));
+    } else {
+      const help = commandHelp(invoked);
+      const reason = error.message === usage ? (help ? '命令参数不完整或不匹配' : '未识别的命令 ' + singleLine(invoked)) : singleLine(error.message);
+      const next = /^(Ambiguous |Unknown recipient|No other active session matches)/i.test(error.message)
+        ? '查看候选  room who --verbose' : '用法  room help' + (help ? ' ' + invoked : '');
+      console.error('Room 命令失败\n原因  ' + reason + '\n' + next);
+    }
+  } else console.error(process.stderr.isTTY ? singleLine(error.message) : error.message);
   process.exitCode = exit;
 });
