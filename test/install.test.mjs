@@ -74,6 +74,41 @@ test('installer accepts prerelease and build identifiers together and rejects ma
   }
 });
 
+test('Windows anonymous pinned installs fetch both assets from the tag and reject a bad checksum', {skip:!windows}, t => {
+  const s = installer(t);
+  const fixture = join(s.root, 'anonymous.ps1');
+  writeFileSync(fixture, [
+    'param([string] $Pin, [switch] $Replace)',
+    "$ErrorActionPreference = 'Stop'",
+    "function global:gh { if ($args[0] -ne 'auth') { throw 'Unexpected gh call' }; $global:LASTEXITCODE = 1 }",
+    "function Stop-RoomRest { throw 'Unexpected GitHub REST API call' }",
+    'function Get-RoomFixture([string] $Uri, [string] $OutFile, [switch] $UseBasicParsing) {',
+    '    if ($Uri -ceq $env:ROOM_TEST_URL) { [IO.File]::Copy($env:ROOM_TEST_SOURCE, $OutFile) }',
+    '    elseif ($Uri -ceq "$env:ROOM_TEST_URL.sha256") { [IO.File]::Copy("$env:ROOM_TEST_SOURCE.sha256", $OutFile) }',
+    '    else { throw "Unexpected download URL: $Uri" }',
+    '}',
+    'Set-Alias -Name Invoke-RestMethod -Value Stop-RoomRest',
+    'Set-Alias -Name Invoke-WebRequest -Value Get-RoomFixture',
+    '$installArgs = @{ BinaryOnly = $true; Replace = $Replace }',
+    "if ($Pin) { $installArgs['Version'] = $Pin }",
+    '& $env:ROOM_TEST_INSTALLER @installArgs',
+  ].join('\n'));
+  const run = (args, version = '') => spawnSync('powershell.exe',
+    ['-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',fixture,...args], {
+      encoding:'utf8', cwd:s.root, env:{...process.env, ROOM_ASSET_DIR:'', ROOM_INSTALL_DIR:s.prefix,
+        ROOM_VERSION:version, ROOM_TEST_INSTALLER:script, ROOM_TEST_SOURCE:s.source,
+        ROOM_TEST_URL:'https://github.com/duofengkuanga/Room/releases/download/' + tag + '/' + s.asset},
+    });
+  const installed = run(['-Pin', tag.slice(1)]);
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.deepEqual(readFileSync(s.target), s.contents);
+  writeFileSync(s.source + '.sha256', '0'.repeat(64));
+  const corrupt = run(['-Replace'], tag);
+  assert.notEqual(corrupt.status, 0);
+  assert.match(corrupt.stderr, /SHA-256 digest mismatch/i);
+  assert.deepEqual(readFileSync(s.target), s.contents);
+});
+
 test('default user install registers skills and explicit preferences override the default', t => {
   const s = installer(t);
   if (windows) {
@@ -147,4 +182,73 @@ test('POSIX first install never clobbers a different binary created between vali
   assert.notEqual(result.status,0);
   assert.match(result.stderr,/existing binary differs/i);
   assert.equal(readFileSync(s.target,'utf8'),'concurrent owner');
+});
+
+function publicInstaller(t, version = tag) {
+  const s = installer(t, version);
+  const bin = join(s.root, 'bin');
+  const audit = join(s.root, 'curl-urls');
+  const releases = 'https://github.com/duofengkuanga/Room/releases';
+  const assetUrl = releases + '/download/' + version + '/' + s.asset;
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 1\n', {mode:0o700});
+  writeFileSync(join(bin, 'curl'), `#!/bin/sh
+set -eu
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = -o ]; then out=$2; shift; fi
+  shift
+done
+printf '%s\\n' "$1" >> "$ROOM_TEST_AUDIT"
+case "$1" in
+  "$ROOM_TEST_LATEST") printf '%s' "$ROOM_TEST_REDIRECT" ;;
+  "$ROOM_TEST_URL.sha256") cp "$ROOM_TEST_ASSET.sha256" "$out" ;;
+  "$ROOM_TEST_URL") cp "$ROOM_TEST_ASSET" "$out" ;;
+  *) exit 22 ;;
+esac
+`, {mode:0o700});
+  const run = (args, redirect = '') => s.run(['--install-dir', s.prefix, ...args], {
+    PATH:bin + ':' + process.env.PATH, ROOM_TEST_AUDIT:audit, ROOM_TEST_ASSET:s.source,
+    ROOM_TEST_LATEST:releases + '/latest', ROOM_TEST_REDIRECT:redirect, ROOM_TEST_URL:assetUrl
+  });
+  return {s, run, audit, releases, assetUrl};
+}
+
+test('anonymous POSIX install pins both public assets without a release API or a latest lookup', {skip:windows}, t => {
+  const {s, run, audit, assetUrl} = publicInstaller(t);
+  const result = run(['--version', tag]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readFileSync(audit, 'utf8').trim().split('\n'), [assetUrl + '.sha256', assetUrl]);
+  assert.deepEqual(readFileSync(s.target), s.contents);
+  assert.equal(readFileSync(s.marker, 'utf8'), 'skill install\n');
+});
+
+test('latest public installation follows only a valid release tag in this repository', {skip:windows}, t => {
+  const {s, run, releases, audit, assetUrl} = publicInstaller(t, 'v1.2.3+build.7');
+  for (const redirect of ['', 'https://example.org/tag/v1.2.3', 'https://github.com/other/Room/releases/tag/v1.2.3',
+    releases + '/tag/v1.2.3/extra', releases + '/tag/v1.2.3?download=1']) {
+    const invalid = run([], redirect);
+    assert.notEqual(invalid.status, 0, redirect);
+    assert.match(invalid.stderr, /redirect/i);
+  }
+  assert.equal(existsSync(s.target), false);
+  writeFileSync(audit, '');
+  const result = run([], releases + '/tag/v1.2.3%2Bbuild.7');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readFileSync(audit, 'utf8').trim().split('\n'), [releases + '/latest', assetUrl + '.sha256', assetUrl]);
+  assert.deepEqual(readFileSync(s.target), s.contents);
+});
+
+test('missing or mismatched public checksums leave the installed executable intact', {skip:windows}, t => {
+  const {s, run} = publicInstaller(t);
+  mkdirSync(s.prefix);
+  writeFileSync(s.target, 'existing binary');
+  for (const checksum of [null, '', s.digest + '  other-asset\n', '0'.repeat(64) + '  ' + s.asset + '\n']) {
+    if (checksum === null) rmSync(s.source + '.sha256');
+    else writeFileSync(s.source + '.sha256', checksum);
+    const result = run(['--version', tag, '--replace']);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /checksum|digest/i);
+    assert.equal(readFileSync(s.target, 'utf8'), 'existing binary');
+    assert.equal(existsSync(s.marker), false);
+  }
 });

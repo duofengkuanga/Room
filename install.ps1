@@ -52,12 +52,15 @@ function Get-RoomFileDigest([string] $Path) {
         finally { $stream.Dispose() }
     } finally { $sha.Dispose() }
 }
+function Read-RoomChecksum([string] $Path) {
+    return (([IO.File]::ReadAllText($Path).Trim() -split '\s+')[0]).ToLowerInvariant()
+}
 try {
     if ($AssetDir) {
         if (-not $Version) { throw 'Offline installation requires a version.' }
         $original = Join-Path (Join-Path $AssetDir $Version) $asset
         [IO.File]::Copy($original, $payload)
-        $expected = (([IO.File]::ReadAllText("$original.sha256").Trim() -split '\s+')[0]).ToLowerInvariant()
+        $expected = Read-RoomChecksum "$original.sha256"
     } else {
         if ($PSVersionTable.PSEdition -eq 'Desktop') {
             # A parent running pwsh can supply module paths for a different PowerShell edition.
@@ -70,27 +73,33 @@ try {
             & gh auth status --hostname github.com *> $null
             $authenticated = $LASTEXITCODE -eq 0
         }
-        if ($authenticated) {
-            $json = & gh api --hostname github.com "$api/$selector"
-            if ($LASTEXITCODE -ne 0) { throw 'Could not read GitHub release.' }
-            $release = $json -join "`n" | ConvertFrom-Json
+        if ($Version -and -not $authenticated) {
+            $checksumFile = "$payload.sha256"
+            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$repo/releases/download/$Version/$asset.sha256" -OutFile $checksumFile
+            $expected = Read-RoomChecksum $checksumFile
         } else {
-            $release = Invoke-RestMethod -Uri "https://api.github.com/$api/$selector" -Headers @{ 'User-Agent'='Room Installer' }
+            if ($authenticated) {
+                $json = & gh api --hostname github.com "$api/$selector"
+                if ($LASTEXITCODE -ne 0) { throw 'Could not read GitHub release.' }
+                $release = $json -join "`n" | ConvertFrom-Json
+            } else {
+                $release = Invoke-RestMethod -Uri "https://api.github.com/$api/$selector" -Headers @{ 'User-Agent'='Room Installer' }
+            }
+            $tag = $release.tag_name
+            if ($tag -cnotmatch $tagPattern -or ($Version -and $tag -cne $Version)) { throw 'Invalid or mismatched release tag.' }
+            $Version = $tag
+            $assets = @($release.assets | Where-Object { $_.name -ceq $asset })
+            if ($assets.Count -ne 1 -or $assets[0].digest -cnotmatch '\Asha256:([a-f0-9]{64})\z') {
+                throw 'No unique platform asset with a SHA-256 digest.'
+            }
+            $expected = $assets[0].digest.Substring(7)
         }
-        $tag = $release.tag_name
-        if ($tag -cnotmatch $tagPattern -or ($Version -and $tag -cne $Version)) { throw 'Invalid or mismatched release tag.' }
-        $Version = $tag
-        $assets = @($release.assets | Where-Object { $_.name -ceq $asset })
-        if ($assets.Count -ne 1 -or $assets[0].digest -cnotmatch '\Asha256:([a-f0-9]{64})\z') {
-            throw 'No unique platform asset with a SHA-256 digest.'
-        }
-        $expected = $assets[0].digest.Substring(7)
         if ($authenticated) {
             # gh writes the binary itself; Windows PowerShell redirection can transcode bytes.
-            & gh release download "$tag" --repo "github.com/$repo" --pattern "$asset" --dir "$tempDir"
+            & gh release download "$Version" --repo "github.com/$repo" --pattern "$asset" --dir "$tempDir"
             if ($LASTEXITCODE -ne 0) { throw 'Asset download failed.' }
         } else {
-            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$repo/releases/download/$tag/$asset" -OutFile $payload
+            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$repo/releases/download/$Version/$asset" -OutFile $payload
         }
     }
     if ($expected -cnotmatch '\A[a-f0-9]{64}\z' -or (Get-RoomFileDigest $payload) -cne $expected) {

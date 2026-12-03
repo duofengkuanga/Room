@@ -70,36 +70,33 @@ if [ -n "$asset_dir" ]; then
   [ -n "$version" ] || fail 'offline installation requires a version'
   cp "$asset_dir/$version/$asset" "$tmp/room" || fail 'offline asset missing'
   expected=$(awk 'NR==1 {print tolower($1)}' "$asset_dir/$version/$asset.sha256") || fail 'offline checksum missing'
-else
+elif command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1; then
   api="repos/$repo/releases"
-  if command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1; then
-    metadata=$(gh api --hostname github.com "$api/$selector" --jq ". as \$r | .assets[] | select(.name==\"$asset\") | [\$r.tag_name,(.id|tostring),.digest] | @tsv") || fail 'could not read GitHub release'
-    IFS="$(printf '\t')" read -r tag asset_id digest <<META
+  metadata=$(gh api --hostname github.com "$api/$selector" --jq ". as \$r | .assets[] | select(.name==\"$asset\") | [\$r.tag_name,(.id|tostring),.digest] | @tsv") || fail 'could not read GitHub release'
+  IFS="$(printf '\t')" read -r tag asset_id digest <<META
 $metadata
 META
-    valid_tag "$tag" || fail 'release or platform asset not found'
-    case "$asset_id" in ''|*[!0-9]*) fail 'invalid release asset ID' ;; esac
-    [ -z "$version" ] || [ "$version" = "$tag" ] || fail 'release tag mismatch'
-    gh api --hostname github.com -H 'Accept: application/octet-stream' "$api/assets/$asset_id" > "$tmp/room" || fail 'asset download failed'
-  else
-    command -v python3 >/dev/null 2>&1 || fail 'install gh or python3 to read release metadata'
-    curl -fsSL "https://api.github.com/$api/$selector" -o "$tmp/release.json" || fail 'release unavailable; for a private repository authenticate gh'
-    python3 - "$tmp/release.json" "$asset" > "$tmp/metadata" <<'PY'
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as fp:
-    release = json.load(fp)
-matches = [a for a in release["assets"] if a["name"] == sys.argv[2]]
-if len(matches) != 1:
-    sys.exit("Missing or ambiguous platform asset")
-print(release["tag_name"] + "\t" + (matches[0].get("digest") or ""))
-PY
-    IFS="$(printf '\t')" read -r tag digest < "$tmp/metadata"
-    valid_tag "$tag" || fail 'invalid release tag'
-    [ -z "$version" ] || [ "$version" = "$tag" ] || fail 'release tag mismatch'
-    curl -fsSL "https://github.com/$repo/releases/download/$tag/$asset" -o "$tmp/room" || fail 'asset download failed'
-  fi
+  valid_tag "$tag" || fail 'release or platform asset not found'
+  case "$asset_id" in ''|*[!0-9]*) fail 'invalid release asset ID' ;; esac
+  [ -z "$version" ] || [ "$version" = "$tag" ] || fail 'release tag mismatch'
+  gh api --hostname github.com -H 'Accept: application/octet-stream' "$api/assets/$asset_id" > "$tmp/room" || fail 'asset download failed'
   version=$tag
   case "$digest" in sha256:*) expected=${digest#sha256:} ;; *) fail 'GitHub release has no SHA-256 digest' ;; esac
+else
+  releases="https://github.com/$repo/releases"
+  if [ -z "$version" ]; then
+    redirect=$(curl -qfsSI --proto '=https' -o /dev/null -w '%{redirect_url}' "$releases/latest") || fail 'could not locate latest release'
+    case "$redirect" in
+      "$releases/tag/"*) version=${redirect#"$releases/tag/"} ;;
+      *) fail 'unexpected latest release redirect' ;;
+    esac
+    version=$(printf '%s' "$version" | sed 's/%2[Bb]/+/g')
+    valid_tag "$version" || fail 'invalid release tag in redirect'
+  fi
+  url="$releases/download/$version/$asset"
+  curl -qfsSL --proto '=https' --proto-redir '=https' -o "$tmp/room.sha256" "$url.sha256" || fail 'release checksum unavailable'
+  expected=$(awk -v asset="$asset" 'NR != 1 || NF != 2 || $2 != asset { exit 1 } { print tolower($1) }' "$tmp/room.sha256") || fail 'invalid release checksum file'
+  curl -qfsSL --proto '=https' --proto-redir '=https' -o "$tmp/room" "$url" || fail 'asset download failed'
 fi
 [ "${#expected}" -eq 64 ] || fail 'invalid SHA-256 digest'
 case "$expected" in *[!a-f0-9]*) fail 'invalid SHA-256 digest' ;; esac

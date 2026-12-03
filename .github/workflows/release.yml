@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish a signed release for an existing version tag
+        description: Publish verified binaries for an existing version tag
         required: true
         default: false
         type: boolean
@@ -105,7 +105,7 @@ jobs:
         with:
           name: build-${{ env.ROOM_ASSET }}
           path: dist
-      - name: Sign and notarize with Apple Developer ID
+      - name: Sign macOS binary (Developer ID and notarization, or ad-hoc)
         shell: bash
         env:
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
@@ -116,6 +116,16 @@ jobs:
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
+          asset="dist/$ROOM_ASSET"
+          chmod +x "$asset"
+          if [[ -z "${APPLE_CERTIFICATE_P12_BASE64}${APPLE_CERTIFICATE_PASSWORD}${APPLE_SIGN_IDENTITY}" &&
+                -z "${APPLE_NOTARY_KEY_BASE64}${APPLE_NOTARY_KEY_ID}${APPLE_NOTARY_ISSUER_ID}" ]]; then
+            codesign --force --sign - "$asset"
+            codesign --verify --strict "$asset"
+            codesign -dv --verbose=4 "$asset" 2>&1 | grep -Fx 'Signature=adhoc' >/dev/null
+            echo 'ad-hoc' > "$asset.signing"
+            exit 0
+          fi
           : "${APPLE_CERTIFICATE_P12_BASE64:?missing signing certificate}" "${APPLE_CERTIFICATE_PASSWORD:?missing certificate password}" "${APPLE_SIGN_IDENTITY:?missing signing identity}"
           : "${APPLE_NOTARY_KEY_BASE64:?missing notary key}" "${APPLE_NOTARY_KEY_ID:?missing notary key ID}" "${APPLE_NOTARY_ISSUER_ID:?missing notary issuer ID}"
           umask 077
@@ -129,8 +139,6 @@ jobs:
           printf %s "$APPLE_CERTIFICATE_P12_BASE64" | base64 -D > "$stage/cert.p12"
           security import "$stage/cert.p12" -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security >/dev/null
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" >/dev/null
-          asset="dist/$ROOM_ASSET"
-          chmod +x "$asset"
           codesign --force --options runtime --timestamp --entitlements .github/workflows/bun-entitlements.plist --keychain "$kc" -s "$APPLE_SIGN_IDENTITY" "$asset"
           codesign --verify --strict "$asset"
           codesign -dv --verbose=4 "$asset" 2>&1 | grep -F 'Authority=Developer ID Application:' >/dev/null
@@ -138,7 +146,8 @@ jobs:
           ditto -c -k --keepParent "$asset" "$stage/notarize.zip"
           xcrun notarytool submit "$stage/notarize.zip" --key "$stage/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" --wait --timeout 30m --output-format json > "$stage/status.json"
           jq -e '.status == "Accepted"' "$stage/status.json" >/dev/null
-      - name: Smoke-test and hash the notarized executable
+          echo 'Developer ID + Apple notarization' > "$asset.signing"
+      - name: Smoke-test and hash the final executable
         shell: bash
         run: node .github/workflows/check-artifact.mjs "dist/$ROOM_ASSET"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -168,6 +177,8 @@ jobs:
           set -euo pipefail
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" == "$GITHUB_SHA" ]]
           assets=()
+          notes="$RUNNER_TEMP/room-release-notes.md"
+          printf '### macOS signing\n\n' > "$notes"
           for os in darwin linux win32; do
             for arch in x64 arm64; do
               asset="room-$os-$arch"
@@ -178,10 +189,18 @@ jobs:
               expected=$(awk 'NR==1 {print $1}' "$source/$asset.sha256")
               [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
               printf '%s  %s\n' "$expected" "$source/$asset" | sha256sum --check -
+              if [[ "$os" == darwin ]]; then
+                mode=$(<"$source/$asset.signing")
+                case "$mode" in
+                  'ad-hoc'|'Developer ID + Apple notarization') ;;
+                  *) echo "Invalid signing mode for $asset" >&2; exit 1 ;;
+                esac
+                printf -- '- %s — %s\n' "$arch" "$mode" >> "$notes"
+              fi
               assets+=("$source/$asset" "$source/$asset.sha256")
             done
           done
-          release_flags=(--verify-tag --generate-notes)
+          release_flags=(--verify-tag --generate-notes --notes-file "$notes")
           if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then
             release_flags+=(--prerelease --latest=false)
           fi

@@ -10,9 +10,12 @@
 
 Windows 构建在原生 runner 上用系统 .NET Framework 编译器生成更新助手，并把它封装在同一个 Room 可执行文件中。安装后的程序可在退出前将已经核验的候选文件交给助手，助手等待原进程退出，再核对并替换目标。原生测试使用一次性程序副本验证换件和拒绝被改动的制品。
 
-仓库维护者应先配置 GitHub 的 `release` environment、发布分支规则和审批人。签名材料存入该 environment 的 Secrets。`APPLE_CERTIFICATE_P12_BASE64` 是 Developer ID Application 证书包，`APPLE_CERTIFICATE_PASSWORD` 是证书包口令，`APPLE_SIGN_IDENTITY` 是签名身份。App Store Connect 公证使用 `APPLE_NOTARY_KEY_BASE64`、`APPLE_NOTARY_KEY_ID` 和 `APPLE_NOTARY_ISSUER_ID`。工作流在临时钥匙串中完成签名并在退出时清理。
+macOS 的两种签名方式使用相同的原生测试和签后收发验证。每个架构实际使用的方式会写入 GitHub Release 说明。
 
-将 `package.json` 的版本和已审核提交对应到同名 Git 标签，例如版本 `0.1.0` 对应标签 `v0.1.0`。正式发布时手动选择 `main`、打开 `publish` 并输入已存在的版本标签。工作流核对标签和选中提交一致。两个 macOS 程序须通过 Developer ID 签名校验、Apple 公证和签名后运行检查。发布任务再核对一次标签和六个文件的最终校验值，使用签名后的 macOS 程序创建 GitHub Release。标签、签名材料或公证缺失将停止发布。
+- 六项 Apple 凭据全部留空时，工作流使用 **ad-hoc 签名**并严格验签。此方式不提供 Apple 开发者身份或公证证明。
+- 配置任意一项 Apple 凭据后，工作流要求 **Developer ID 签名和 Apple 公证**。在 `release` environment 中配置 `APPLE_CERTIFICATE_P12_BASE64`、`APPLE_CERTIFICATE_PASSWORD` 和 `APPLE_SIGN_IDENTITY` 用于开发者签名，配置 `APPLE_NOTARY_KEY_BASE64`、`APPLE_NOTARY_KEY_ID` 和 `APPLE_NOTARY_ISSUER_ID` 用于提交公证。缺项、签名失败或公证未获接受都会停止发布。临时钥匙串在步骤退出时清理。
+
+发布沿用 GitHub 的 `release` environment 及其保护规则。将 `package.json` 的版本和已审核提交对应到同名 Git 标签，例如版本 `0.1.0` 对应标签 `v0.1.0`。手动选择 `main`、打开 `publish` 并输入已存在的版本标签。工作流核对标签与选中提交一致，在发布前复核六个最终文件的 SHA-256，再将文件和对应校验文件一同上传到 GitHub Release。
 
 每个架构的真实验证记录以对应 runner 的成功日志为准。构建和 smoke test 都可以通过手动构建独立验证。
 
