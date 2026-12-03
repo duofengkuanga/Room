@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const binary = resolve(process.argv[2]);
 assert.equal(execFileSync('/usr/bin/lipo', ['-archs', binary], {encoding:'utf8'}).trim(), 'arm64');
@@ -20,6 +21,9 @@ function invoke(session, ...args) {
 }
 try {
   assert.equal(invoke('fixture:a', 'version'), version);
+  execFileSync('python3', [fileURLToPath(new URL('./check-picker.py', import.meta.url)), binary], {
+    cwd: temporary, env, stdio:'inherit', timeout:60000,
+  });
   assert.equal(JSON.parse(invoke('fixture:b', 'join', '--json')).address, 'fixture:b');
   const result = JSON.parse(invoke('fixture:a', 'dm', 'fixture:b', 'native fixture', '--id', 'smoke-id', '--no-wake', '--json'));
   assert.equal(result.stored, true);

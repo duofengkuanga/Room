@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync } from 'node:fs';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { Room } from '../lib/room.mjs';
 
@@ -14,6 +16,8 @@ function sandbox(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const env = {
     ...process.env,
+    HOME: dir,
+    XDG_CONFIG_HOME: join(dir, '.config'),
     ROOM_HOME: join(dir, 'room'),
     CODEX_HOME: join(dir, 'codex'),
     GROK_HOME: join(dir, 'grok'),
@@ -220,6 +224,134 @@ test('doctor repair installs only managed resources and Codex history is distinc
   writeFileSync(join(day, 'rollout-2026-11-26T11-00-00-' + id + '.jsonl'), '');
   assert.equal(call('', 'codex-sessions', '--limit', '1')[0].threadId, id);
   assert.deepEqual(call('', 'peers'), []);
+});
+
+test('installation remembers the chosen agents independently of the room database', t => {
+  const {call, env, dir} = sandbox(t);
+  const selection = join(env.XDG_CONFIG_HOME, 'room', 'skill-agents.json');
+  const agy = join(dir, '.gemini', 'config', 'skills', 'room', 'SKILL.md');
+  const pi = join(env.PI_CODING_AGENT_DIR, 'extensions', 'room.js');
+  const oc = join(env.OPENCODE_CONFIG_DIR, 'plugins', 'room.js');
+  assert.deepEqual(call('', 'doctor').agents, ['codex', 'agy']);
+  assert.equal(existsSync(selection), false);
+  assert.deepEqual(call('', 'skill', 'install').map(s => s.agent), ['codex', 'agy']);
+  assert.ok(existsSync(agy));
+  assert.ok(!existsSync(pi) && !existsSync(oc));
+
+  call('', 'skill', 'install', '--agents', 'pi,opencode');
+  assert.ok(existsSync(pi) && existsSync(oc) && !existsSync(agy));
+  env.ROOM_HOME = join(dir, 'other-mailbox');
+  rmSync(pi);
+  assert.deepEqual(call('', 'doctor').agents, ['pi', 'opencode']);
+  assert.equal(call('', 'doctor').ok, false);
+  assert.equal(call('', 'doctor', '--fix').ok, true);
+  assert.ok(existsSync(pi) && !existsSync(agy));
+  for (const invalid of ['codex,typo', 'pi,pi', 'none,codex', '']) {
+    const failure = spawnSync(process.execPath, [bin, 'skill', 'install', '--agents', invalid], {env, encoding:'utf8'});
+    assert.equal(failure.status, 1, invalid);
+    assert.deepEqual(JSON.parse(readFileSync(selection, 'utf8')).agents, ['pi', 'opencode']);
+  }
+  assert.deepEqual(call('', 'skill', 'install', '--agents', 'none'), []);
+  assert.ok(!existsSync(oc) && !existsSync(pi));
+  assert.deepEqual(call('', 'skill', 'install'), []);
+  assert.deepEqual(call('', 'doctor', '--fix').agents, []);
+});
+
+test('repair adopts managed legacy installs; deselection preserves shared and customized resources', t => {
+  const {call, env, dir} = sandbox(t);
+  const selection = join(env.XDG_CONFIG_HOME, 'room', 'skill-agents.json');
+  const piDir = join(env.PI_CODING_AGENT_DIR, 'skills', 'room');
+  const agyDir = join(dir, '.gemini', 'config', 'skills', 'room');
+  const piLoader = join(env.PI_CODING_AGENT_DIR, 'extensions', 'room.js');
+  const ocLoader = join(env.OPENCODE_CONFIG_DIR, 'plugins', 'room.js');
+  call('', 'skill', 'install', '--agents', 'pi,opencode');
+  rmSync(selection);
+  rmSync(piLoader); // A partial installation from before agent preferences existed.
+  rmSync(join(env.OPENCODE_CONFIG_DIR, 'skills', 'room', 'SKILL.md'));
+  const migrated = call('', 'doctor', '--fix');
+  assert.deepEqual(migrated.agents, ['codex', 'agy', 'pi', 'opencode']);
+  assert.ok(migrated.ok && existsSync(piLoader));
+
+  rmSync(piDir, {recursive:true});
+  symlinkSync(agyDir, piDir);
+  writeFileSync(ocLoader, '// user customization\n');
+  const result = spawnSync(process.execPath, [bin, 'skill', 'install', '--agents', 'none'], {env, encoding:'utf8'});
+  assert.equal(result.status, 0);
+  assert.match(result.stderr, /kept a shared or unmanaged entry/);
+  assert.ok(existsSync(join(agyDir, 'SKILL.md')) && existsSync(join(piDir, 'SKILL.md')));
+  assert.equal(readFileSync(ocLoader, 'utf8'), '// user customization\n');
+  assert.equal(existsSync(piLoader), false);
+  assert.deepEqual(call('', 'doctor').skills, []);
+});
+
+test('concurrent agent selections leave the recorded set and its resources in agreement', async t => {
+  const {call, env, dir} = sandbox(t);
+  const execute = promisify(execFile);
+  await Promise.all(['codex,agy', 'pi,opencode'].map(csv =>
+    execute(process.execPath, [bin, 'skill', 'install', '--agents', csv], {env})));
+  const report = call('', 'doctor');
+  assert.ok(report.ok);
+  assert.ok(['codex,agy', 'pi,opencode'].includes(report.agents.join(',')));
+  for (const [agent, path] of [
+    ['codex', join(env.CODEX_HOME, 'skills/room/SKILL.md')],
+    ['agy', join(dir, '.gemini/config/skills/room/SKILL.md')],
+    ['pi', join(env.PI_CODING_AGENT_DIR, 'extensions/room.js')],
+    ['opencode', join(env.OPENCODE_CONFIG_DIR, 'plugins/room.js')]
+  ]) assert.equal(existsSync(path), report.agents.includes(agent));
+});
+
+test('shared skills are reused only when current, without overwriting a shared library or saving a rejected selection', t => {
+  const {call, env, dir} = sandbox(t);
+  const codex = join(env.CODEX_HOME, 'skills/room/SKILL.md');
+  const agySkills = join(dir, '.gemini/config/skills');
+  const library = join(dir, '.agents/skills');
+  const shared = join(library, 'room/SKILL.md');
+  mkdirSync(join(dir, '.gemini/config'), {recursive:true});
+  symlinkSync(library, agySkills);
+  const install = () => spawnSync(process.execPath, [bin, 'skill', 'install', '--agents', 'codex,agy'], {env, encoding:'utf8'});
+  const report = () => call('', 'doctor').skills;
+  assert.deepEqual(report().map(s => s.reason), ['missing', 'conflict']);
+  assert.equal(install().status, 1);
+  const prefs = join(env.XDG_CONFIG_HOME, 'room/skill-agents.json');
+  assert.ok(!existsSync(prefs) && !existsSync(shared) && !existsSync(codex));
+
+  call('', 'skill', 'install', '--agents', 'codex');
+  const current = readFileSync(codex, 'utf8');
+  const old = '# Prior Room skill\n';
+  const outdated = old + '\n<!-- room-managed:v1 sha256=' + createHash('sha256').update(old).digest('hex') + ' -->\n';
+  mkdirSync(join(library, 'room'), {recursive:true});
+  writeFileSync(shared, outdated);
+  assert.equal(install().status, 1);
+  assert.deepEqual(JSON.parse(readFileSync(prefs, 'utf8')).agents, ['codex']);
+  assert.equal(readFileSync(shared, 'utf8'), outdated);
+  writeFileSync(shared, current);
+  assert.equal(install().status, 0);
+  const status = () => report().map(s => s.reason ?? 'ok');
+  assert.deepEqual(status(), ['ok', 'ok']);
+  writeFileSync(codex, outdated);
+  writeFileSync(shared, 'customized');
+  assert.deepEqual(status(), ['outdated', 'conflict']);
+});
+
+test('loader destination clashes are rejected before installation, and configured host root aliases stay usable', t => {
+  const {call, env, dir} = sandbox(t);
+  const plugins = join(dir, 'shared plugins');
+  for (const base of [env.PI_CODING_AGENT_DIR, env.OPENCODE_CONFIG_DIR]) mkdirSync(base);
+  mkdirSync(plugins);
+  symlinkSync(plugins, join(env.PI_CODING_AGENT_DIR, 'extensions'));
+  symlinkSync(plugins, join(env.OPENCODE_CONFIG_DIR, 'plugins'));
+  const failed = spawnSync(process.execPath, [bin, 'skill', 'install', '--agents', 'pi,opencode', '--json'], {env, encoding:'utf8'});
+  assert.match(JSON.parse(failed.stdout).error, /Conflicting/);
+  assert.ok(!existsSync(join(plugins, 'room.js')) && !existsSync(join(env.XDG_CONFIG_HOME, 'room/skill-agents.json')));
+  assert.ok(!existsSync(join(env.PI_CODING_AGENT_DIR, 'skills/room/SKILL.md')));
+
+  const owner = join(dir, 'private host root');
+  mkdirSync(owner);
+  symlinkSync(owner, env.CODEX_HOME);
+  assert.ok(call('', 'skill', 'install', '--agents', 'codex').every(s => s.installed));
+  // A fixed skill under one common configured root is the same resource for both chosen hosts.
+  env.PI_CODING_AGENT_DIR = owner;
+  assert.ok(call('', 'skill', 'install', '--agents', 'codex,pi').every(s => s.installed));
 });
 
 test('a local address containing @ cannot capture a DM intended for a remote peer', (t) => {

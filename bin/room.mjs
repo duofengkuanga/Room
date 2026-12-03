@@ -8,11 +8,14 @@ room dm <address|name|host.project> <text> | send <channel> <text> [--reply-to N
 room read <message-id|channel> [--since N] [--peek] | watch <channel> | inbox [--json]
 room stats [channel] | activity idle|busy|offline | notify-when-idle <peer>
 room peers | join | take | sessions | codex-sessions [--limit N]
-room doctor [--fix] | skill install | upgrade [--check | --apply] [--json] | version
+room agents [--set <id,id|none>] [--json | --csv]
+room doctor [--fix] | skill install [--agents codex,agy,pi,opencode | none] | upgrade [--check | --apply] [--json] | version
 room lan <action> | agy <action> | cmux join|list|leave
 room activity busy --endpoint <loopback-ws-url> --turn-id <native-turn>
 Use --human for terminal output or --json for machine-readable receipts.`;
 const stringFlags = [
+  'set',
+  'agents',
   'id',
   'as',
   'batch',
@@ -26,6 +29,8 @@ const stringFlags = [
   'turn-id'
 ];
 const boolFlags = [
+  'pick',
+  'csv',
   'help',
   'json',
   'human',
@@ -110,13 +115,21 @@ async function main() {
   const human = !v.json && (v.human || process.stdout.isTTY);
   if (v.help) return console.log(usage);
   if (v.apply && command !== 'upgrade') throw new Error('--apply requires room upgrade.');
+  if ((v.csv || v.pick || v.set !== undefined) && command !== 'agents') throw new Error('--csv, --pick and --set require room agents.');
+  if (v.agents !== undefined && command !== 'skill') throw new Error('--agents requires room skill install.');
+  if (command === 'agents') {
+    exact(args, 0);
+    requireRoomRuntime();
+    const { agentsCommand } = await import('../lib/agents-ui.mjs');
+    return agentsCommand(v);
+  }
   const { version, doctor, installSkills, upgrade, codexHistory } = await import('../lib/maintenance.mjs');
   if (command === 'version')
     return v.json ? out({ name: 'room', version }) : console.log(version);
   if (command === 'skill') {
     if (args.length !== 1 || args[0] !== 'install') throw new Error('Use room skill install.');
     requireRoomRuntime();
-    return out(installSkills());
+    return out(installSkills(v.agents));
   }
   if (command === 'upgrade') {
     exact(args, 0);
@@ -187,9 +200,16 @@ async function main() {
           return out(room.reportTurn({ endpoint: v.endpoint, turnId: v['turn-id'] }));
         }
         return out(await catalog.activity(args[0]));
-      case 'doctor':
+      case 'doctor': {
         exact(args, 0);
-        return out(doctor(room, v.fix));
+        if (!human) return out(doctor(room, v.fix));
+        const { formatDoctor, singleLine } = await import('../lib/doctor-output.mjs');
+        try {
+          return console.log(formatDoctor(doctor(room, v.fix)));
+        } catch (error) {
+          throw new Error(singleLine(error.message), { cause: error });
+        }
+      }
       case 'stats':
         if (args.length > 1) throw new Error(usage);
         return out(room.channels.stats(args[0]));

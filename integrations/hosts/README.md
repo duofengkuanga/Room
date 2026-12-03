@@ -4,7 +4,7 @@
 
 ## OpenCode 2.2.1+
 
-`room skill install` 会安装 OpenCode 插件和同名技能。重新加载 OpenCode 后，可在当前会话输入 `/room`，也可以直接输入 `/room 请让 reviewer 审查当前 diff`。命令在当前会话选用 Room 技能，保留随请求附加的文件。[OpenCode 命令注册接口](https://dev.opencode.ai/docs/build/plugins/server#commands)
+在 `room agents` 中选中 OpenCode，会安装 OpenCode 插件和同名技能。重新加载 OpenCode 后，可在当前会话输入 `/room`，也可以直接输入 `/room 请让 reviewer 审查当前 diff`。命令在当前会话选用 Room 技能，保留随请求附加的文件。[OpenCode 命令注册接口](https://dev.opencode.ai/docs/build/plugins/server#commands)
 
 手工配置时，将仓库中的 [Room 技能](../../skills/room/SKILL.md) 放在 OpenCode 用户配置目录的 `skills/room/SKILL.md`，再把下面的导出放进 `plugins/room.js`。将示例 URL 换成 Room 安装位置。
 
@@ -25,6 +25,8 @@ export { default } from 'file:///absolute/path/to/Room/integrations/hosts/openco
 打开 Grok Build 会话后，`room who` 会通过本机 Grok 服务发现同一用户的常驻会话及其工作目录。使用 `room dm grok:<完整会话UUID> '请审查最近一次改动'` 发给指定会话，或用 `grok.<项目名>` 选择唯一候选。Grok 会话中的 shell 可用 `room reply <消息ID> <结果>` 原路回信。[协议与回执测试](../../test/grok-host.test.mjs)
 
 ## Antigravity CLI
+
+选择 `agy` 后会在 `~/.gemini/config/skills/room/` 安装 Room 技能，Antigravity App 和 CLI 共享这个目录。在已有的 CLI 窗口运行 `/skills reload` 后即可使用 `/room`。[Antigravity 技能目录](https://antigravity.google/docs/skills/)
 
 先在自己的环境中安装并登录 `agy`。下面的操作在当前 Room 数据目录中管理一个明确启用的接收端。`ROOM_AGY_BIN` 可指定 `agy` 可执行文件的绝对路径。
 

@@ -5,8 +5,11 @@ usage() {
   cat <<'USAGE'
 Install Room on an Apple Silicon Mac from a verified GitHub release.
   sh install.sh [--user | --install-dir /absolute/bin] [--version vX.Y.Z]
-  Defaults to ~/.local/bin and installs chat skills. Use --binary-only to skip
-  skills, or --with-skills to enable them explicitly.
+  Use --agents codex,agy,pi,opencode to select integrations, or --agents none to clear them.
+  A terminal prompts for a selection. Press Enter to keep the current selection.
+  A new installation defaults to codex,agy. Non-interactive installs keep this
+  default or the saved selection. --binary-only leaves chat settings untouched.
+  --with-skills explicitly enables chat setup. The default directory is ~/.local/bin.
   --replace allows replacement of a different existing room binary.
   ROOM_INSTALL_DIR, ROOM_VERSION, ROOM_INSTALL_SKILLS=0|1 are also supported.
   For an offline release use --asset-dir DIR --version TAG. Place the asset
@@ -17,6 +20,8 @@ fail() { echo "room install: $*" >&2; exit 1; }
 destination=${ROOM_INSTALL_DIR:-}
 version=${ROOM_VERSION:-}
 skills=${ROOM_INSTALL_SKILLS:-1}
+skills_option=
+agents=
 asset_dir=${ROOM_ASSET_DIR:-}
 replace=0
 while [ "$#" -gt 0 ]; do
@@ -27,8 +32,14 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -gt 1 ] && [ -n "$2" ] || fail "$1 needs a value"
       case "$1" in --install-dir) destination=$2 ;; --version) version=$2 ;; --asset-dir) asset_dir=$2 ;; esac
       shift ;;
-    --with-skills) skills=1 ;;
-    --binary-only) skills=0 ;;
+    --agents)
+      [ "$#" -gt 1 ] && [ -n "$2" ] || fail '--agents needs comma-separated names or none'
+      [ -z "$agents" ] || fail 'provide --agents only once'
+      agents=$2
+      shift ;;
+    --with-skills|--binary-only)
+      [ -z "$skills_option" ] || [ "$skills_option" = "$1" ] || fail 'choose --with-skills or --binary-only'
+      skills_option=$1 ;;
     --replace) replace=1 ;;
     *) fail "unknown option $1" ;;
   esac
@@ -37,6 +48,24 @@ done
 if [ -z "$destination" ]; then destination="$HOME/.local/bin"; fi
 case "$destination" in /*) ;; *) fail 'install directory must be an absolute path' ;; esac
 case "$skills" in 0|1) ;; *) fail 'ROOM_INSTALL_SKILLS must be 0 or 1' ;; esac
+case "$skills_option" in --with-skills) skills=1 ;; --binary-only) skills=0 ;; esac
+normalize_agents() {
+  printf '%s\n' "$1" | LC_ALL=C awk -F, '
+    NR != 1 || !NF {exit 1}
+    {
+      for (i = 1; i <= NF; i++) {
+        gsub(/^[ \t]+|[ \t]+$/, "", $i)
+        if (NF == 1 && $i == "none") {print "none"; next}
+        if ($i !~ /^(codex|agy|pi|opencode)$/ || seen[$i]++) exit 1
+        printf "%s%s", (i > 1 ? "," : ""), $i
+      }
+    }
+  '
+}
+if [ -n "$agents" ]; then
+  [ "$skills" = 1 ] || fail '--agents requires chat setup; remove --binary-only or enable --with-skills'
+  agents=$(normalize_agents "$agents") || fail 'choose unique comma-separated names from codex,agy,pi,opencode, or none'
+fi
 [ -z "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CLAUDE_CODE_SESSION_ID:-}" ] || fail 'Claude Code is excluded.'
 [ "$(uname -s)" = Darwin ] || fail 'Room requires an Apple Silicon Mac.'
 [ "$(uname -m)" = arm64 ] || fail 'Room requires an Apple Silicon Mac running a native arm64 shell. On Apple Silicon, reopen your terminal without Rosetta.'
@@ -100,7 +129,6 @@ fi
 [ "${#expected}" -eq 64 ] || fail 'invalid SHA-256 digest'
 case "$expected" in *[!a-f0-9]*) fail 'invalid SHA-256 digest' ;; esac
 [ "$(hash_file "$tmp/room")" = "$expected" ] || fail 'SHA-256 digest mismatch'
-mkdir -p "$destination"
 target="$destination/room"
 target_state() {
   [ ! -L "$target" ] || return 2
@@ -110,6 +138,24 @@ target_state() {
 }
 state=$(target_state) || fail 'destination must be a regular file'
 if [ "$state" = different ] && [ "$replace" != 1 ]; then fail 'existing binary differs or is not executable; use --replace'; fi
+if [ "$skills" = 1 ]; then
+  case "$version" in
+    v0.0.*|v0.1.[012]|v0.1.[012][-+]*)
+      fail "Room $version predates agent selection; use its tagged install.sh or --binary-only" ;;
+  esac
+  if [ -z "$agents" ] && [ -z "${CI:-}" ] && [ -t 2 ]; then
+    # A background job can inherit a terminal on stderr. Only its foreground process group may read it.
+    case "$(ps -o stat= -p "$$")" in
+    *+*)
+      chmod 755 "$tmp/room"
+      agents=$(ROOM_RUNTIME_CACHE="$tmp/runtime" "$tmp/room" agents --pick </dev/tty) || fail 'installation cancelled'
+      [ -n "$agents" ] || fail 'installation cancelled'
+      agents=$(normalize_agents "$agents") || fail 'release reported an invalid agent selection'
+      ;;
+    esac
+  fi
+fi
+mkdir -p "$destination"
 if [ "$state" != same ]; then
   stage_dir=$(mktemp -d "$destination/.room-install.XXXXXXXX")
   stage="$stage_dir/room"
@@ -130,8 +176,10 @@ fi
 [ -x "$target" ] || fail 'installed file is not executable; check the destination permissions'
 printf 'Room %s available at %s\n' "$version" "$target"
 if [ "$skills" = 1 ]; then
-  "$target" skill install >/dev/null || fail 'Room is installed but skill setup failed.'
-  echo 'Reload your agent (Pi: /reload), then ask Room to find a peer to review your changes.'
+  set -- skill install
+  if [ -n "$agents" ]; then set -- "$@" --agents "$agents"; fi
+  "$target" "$@" </dev/null >/dev/null || fail 'Room is installed but skill setup failed.'
+  echo 'Manage your integrations with room agents. Reload selected hosts to use Room.'
 fi
 case ":${PATH:-}:" in
   *":$destination:"*) ;;

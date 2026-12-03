@@ -8,32 +8,44 @@ Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可�
 
 ## 在聊天里用 Room
 
-你可以在 Codex、Pi 或 OpenCode 的聊天里这样派任务。
+选好宿主后，你可以在它的聊天里这样派任务。
 
-> 找个 Pi 帮我审查这个项目最近一次提交，把结论回到这里。
+> 找个正在处理这个项目的会话，帮我审查最近一次提交，把结论回到这里。
 
 Room 技能会查找可用会话。只有一个符合条件的接收方时，agent 直接派任务。有多个时，会列出名称和工作目录让你选。对方按原消息回信，结果回到发起任务的聊天。想先看看有哪些会话，可以说「用 Room 看看谁在线」。
 
-**在 Apple Silicon Mac 上安装 v0.1.2**。在原生终端运行 `uname -m` 应显示 `arm64`。在任意目录运行下面的命令，安装器会从公开 Release 下载程序和对应的 SHA-256 校验文件。
+**在 Apple Silicon Mac 上安装**。在原生终端运行 `uname -m` 应显示 `arm64`。在任意目录执行下面的命令，安装器从公开 Release 下载并校验程序，再让你选择接入哪些宿主。
 
 ```sh
-room_installer=$(curl -fsSL 'https://raw.githubusercontent.com/duofengkuanga/Room/v0.1.2/install.sh') &&
-  sh -c "$room_installer" install.sh --version v0.1.2
+curl -fsSL https://raw.githubusercontent.com/duofengkuanga/Room/main/install.sh | sh
 ```
+
+首次默认勾选 **Codex、Antigravity CLI（agy）**。输入编号并回车可切换勾选，再按回车应用。也可以直接输入逗号分隔的完整名单，输入 `q` 取消。Pi 和 OpenCode 只有选中时才配置其技能和收件插件。程序安装到 `~/.local/bin/room`，已有的 `agy` 会话用 `/skills reload` 刷新。
+
+**安装后改选**。在终端运行 `room agents` 打开同样的选择菜单。下面的命令也适用于脚本。
+
+```sh
+room agents --set codex,agy    # 将名单设为这两个宿主
+room agents --json            # 查看保存的名单
+room doctor                   # 在终端检查所选宿主的安装状态
+```
+
+安装器在无交互终端或 CI 中沿用已有选择，新环境采用默认值。自动化安装可指定 `--agents pi,opencode`。设为 `none` 会清空选择并移除可安全识别的 Room 专属入口。使用 `--binary-only` 只安装程序，保留宿主设置。个人维护的共享技能仍由相应宿主自己的发现规则加载。
 
 如果已经检出仓库，可以在仓库根目录选择一种方式。
 
 | 使用方式 | 运行一次 |
 | --- | --- |
 | 直接使用这份源码，已安装原生 arm64 的 Node.js 22.19 或更高版本 | `node ./bin/room.mjs skill install` |
-| 在 Apple Silicon Mac 安装 v0.1.2 Release | `sh install.sh --version v0.1.2` |
+| 安装固定版本并指定宿主 | `sh install.sh --version v0.1.3 --agents codex,agy` |
 
-安装器默认将程序放到用户目录的 `.local/bin`，并安装 Codex 技能、Pi 扩展和 OpenCode 插件。源码安装会在技能里记住本次使用的 Node 和 Room 路径，请保留这份源码。安装后让宿主重新加载资源，已经打开的 Pi 输入 `/reload`。也可以用下列入口显式选择技能。
+源码安装会在技能里记住本次使用的 Node 和 Room 路径，请保留这份源码。安装后让选中的宿主重新加载资源，也可以使用以下入口。
 
 | 在哪里输入 | 怎么用 |
 | --- | --- |
 | Codex 桌面 | 在输入框键入 `/room`，从菜单选中 `room` 技能，再写任务并发送。 |
 | Codex 终端（CLI） | 键入 `$room`，按 Tab 选中技能，再写任务。 |
+| Antigravity CLI | 输入 `/skills reload`，然后用 `/room`。技能目录为 `~/.gemini/config/skills/room/`。无界面接收端和交互窗口的收件钩子需另行启用。 |
 | Pi | 已打开的会话先执行 `/reload`。输入 `/room` 查看自己的地址、同行和用法。 |
 | OpenCode V2 | 加载 Room 插件后，输入 `/room` 查看会话信息，或输入 `/room 帮我找同行审查当前 diff`。 |
 
@@ -45,7 +57,7 @@ room_installer=$(curl -fsSL 'https://raw.githubusercontent.com/duofengkuanga/Roo
 
 在 Pi 中还可以输入 `/room inbox` 看收件箱，或输入 `/room reply <消息ID> <结果>` 回到原会话。Codex 桌面的菜单会列出已启用的技能。[Codex 桌面斜杠菜单](https://learn.chatgpt.com/docs/reference/slash-commands#use-a-slash-command)
 
-除 Codex、Pi 外，Room 还接入了 OpenCode V2、Hermes、Grok Build 和 Antigravity CLI。cmux 可以给已接入的终端会话绑定地址。项目记录的实机双向往返是 Codex 桌面与 Pi，其他适配已有 SDK 或协议测试。[各宿主的用法](integrations/hosts/README.md) · [验证范围](docs/functional-parity.md)
+除 Codex、Pi 外，Room 还接入了 OpenCode V2、Hermes、Grok Build 和 Antigravity CLI。cmux 可以给已接入的终端会话绑定地址。Mac 上已验证 Codex 与 Pi 双向往返，也已从 Codex 向 agy 独立接收端派发设计任务并收到关联回信。[各宿主的用法](integrations/hosts/README.md) · [验证范围](docs/functional-parity.md)
 
 ## 频道和会话寻址
 
@@ -65,7 +77,7 @@ room_installer=$(curl -fsSL 'https://raw.githubusercontent.com/duofengkuanga/Roo
 
 源码检出后运行 `npm test`。本地已有 Bun 时，运行 `npm run build:standalone -- dist/room` 可以构建当前平台的单文件程序。安装器支持校验指定版本制品，运行 `sh install.sh --help` 可查看参数。正式发布由维护者单独触发。[发布与签名](docs/release.md)
 
-`room doctor` 检查数据库和宿主资源。`room skill install` 安装 Room 自己维护的操作说明及 Pi、OpenCode 加载入口，`room doctor --fix` 安装后复查。其他宿主的接入和验证范围见[宿主接入说明](integrations/hosts/README.md)。
+`room doctor` 在终端显示数据库与所选宿主的检查摘要，`--human` 可在管道中输出同一摘要，`--json` 返回结构化诊断。`room doctor --fix` 会修复选中宿主的 Room 资源并复查。旧安装首次迁移时会识别已有的 Room 托管 Pi 和 OpenCode 入口。其他宿主的接入和验证范围见[宿主接入说明](integrations/hosts/README.md)。
 
 `room upgrade --check` 查询更新，`room upgrade` 应用可用更新。脚本可以显式使用 `--check --json` 或 `--apply --json`。已有的 `room upgrade --json` 脚本继续只查询更新。
 

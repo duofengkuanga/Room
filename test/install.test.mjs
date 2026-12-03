@@ -17,16 +17,30 @@ function installer(t, releaseTag = tag) {
   const asset = 'room-darwin-arm64';
   mkdirSync(join(release,releaseTag), { recursive: true });
   const source = join(release,releaseTag,asset);
-  const contents = Buffer.from('#!/bin/sh\nprintf "%s\\n" "$*" >> "$ROOM_TEST_LOG"\n');
+  const contents = Buffer.from(`#!/bin/sh
+if [ "$*" = 'agents --pick' ]; then
+  [ -t 0 ] && [ -t 2 ] && [ ! -t 1 ] || exit 1
+  printf 'Picker [%s] > ' "$ROOM_TEST_SELECTION" >&2
+  IFS= read -r answer || exit 1
+  case "$answer" in
+    q) exit 1 ;;
+    empty-result) exit 0 ;;
+    '') answer=$ROOM_TEST_SELECTION ;;
+  esac
+  printf '%s\\n' "$answer"
+else
+  printf '%s\\n' "$*" >> "$ROOM_TEST_LOG"
+fi
+`);
   const digest = createHash('sha256').update(contents).digest('hex');
   writeFileSync(source, contents);
   writeFileSync(source + '.sha256', digest + '  ' + asset + '\n');
   const target = join(prefix,'room');
   const env = { ...process.env, HOME:root, ROOM_INSTALL_DIR:'', ROOM_VERSION:'', ROOM_ASSET_DIR:'',
-    ROOM_INSTALL_SKILLS:'', ROOM_TEST_LOG:marker };
+    ROOM_INSTALL_SKILLS:'', ROOM_TEST_LOG:marker, ROOM_TEST_SELECTION:'codex,agy' };
   const run = (args, extra = {}) => spawnSync('sh', [script,...args],
     { cwd:root, env:{ ...env,...extra }, encoding:'utf8' });
-  return {root,release,prefix,marker,source,target,contents,digest,asset,run};
+  return {root,release,prefix,marker,source,target,contents,digest,asset,env,run};
 }
 
 test('installer rejects Intel, Rosetta and non-macOS systems before fetching a release', t => {
@@ -103,6 +117,93 @@ test('default user install registers skills and explicit preferences override th
   const withSkills = s.run(['--with-skills'], {...env, ROOM_INSTALL_SKILLS:'0'});
   assert.equal(withSkills.status, 0, withSkills.stderr);
   assert.equal(readFileSync(s.marker, 'utf8'), 'skill install\nskill install\n');
+});
+
+test('explicit agent selections reach the new binary and invalid combinations preserve the old one', t => {
+  const s = installer(t);
+  const env = {ROOM_ASSET_DIR:s.release, ROOM_VERSION:tag, ROOM_INSTALL_DIR:s.prefix};
+  for (const agents of ['pi,opencode', 'none']) {
+    const installed = s.run(['--agents', agents], env);
+    assert.equal(installed.status, 0, installed.stderr);
+  }
+  const calls = 'skill install --agents pi,opencode\nskill install --agents none\n';
+  assert.equal(readFileSync(s.marker,'utf8'), calls);
+  writeFileSync(s.target, 'old room');
+  for (const args of [
+    ['--agents','unknown'], ['--agents','pi,pi'], ['--agents','codex,'], ['--agents','pi\nagy'],
+    ['--agents','none,pi'], ['--agents','pi','--binary-only'], ['--binary-only','--agents','pi'],
+    ['--binary-only','--with-skills'], ['--agents','codex','--agents','pi']
+  ]) {
+    assert.notEqual(s.run(['--replace', ...args], env).status, 0);
+    assert.equal(readFileSync(s.target,'utf8'), 'old room');
+  }
+  assert.notEqual(s.run(['--replace','--agents','pi'], {...env,ROOM_INSTALL_SKILLS:'0'}).status, 0);
+  assert.equal(readFileSync(s.target,'utf8'), 'old room');
+  assert.equal(readFileSync(s.marker,'utf8'), calls);
+});
+
+test('older releases can install binary-only but cannot apply agent selection', t => {
+  const oldVersion = 'v0.1.2';
+  const s = installer(t, oldVersion);
+  const env = {ROOM_ASSET_DIR:s.release, ROOM_VERSION:oldVersion, ROOM_INSTALL_DIR:s.prefix};
+  for (const args of [[], ['--agents','none'], ['--agents','pi']]) {
+    const result = s.run(args, env);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /tagged install.sh or --binary-only/);
+    assert.equal(existsSync(s.prefix), false);
+  }
+  assert.equal(s.run(['--binary-only'], env).status, 0);
+  assert.equal(existsSync(s.marker), false);
+});
+
+test('piped installation reads selections from its terminal and leaves everything in place on cancel', t => {
+  const s = installer(t);
+  const env = {...s.env, ROOM_TEST_INSTALLER:script, ROOM_INSTALL_DIR:s.prefix, ROOM_ASSET_DIR:s.release, ROOM_VERSION:tag};
+  function runInTerminal(answer, extra = {}) {
+    const scenario = `
+      set timeout 5
+      spawn -noecho sh -c {cat "$ROOM_TEST_INSTALLER" | sh -s -- --replace}
+      if {$env(CI) eq ""} {
+        expect {
+          -exact {] > } {send -- $env(ROOM_TEST_INPUT)}
+          timeout {exit 124}
+        }
+      }
+      expect {
+        eof {}
+        timeout {exit 124}
+      }
+      exit [lindex [wait] 3]
+    `;
+    const result = spawnSync('/usr/bin/expect', ['-c', scenario], {
+      cwd:s.root, env:{...env, CI:'', ROOM_TEST_INPUT:answer, ...extra}, encoding:'utf8', timeout:8000
+    });
+    assert.ifError(result.error);
+    return {code:result.status, output:result.stdout + result.stderr};
+  }
+  const cancelled = runInTerminal('q\r');
+  assert.match(cancelled.output, /Picker \[codex,agy\]/);
+  assert.match(cancelled.output, /installation cancelled/);
+  assert.notEqual(cancelled.code, 0);
+  assert.equal(existsSync(s.prefix), false);
+  assert.equal(existsSync(s.marker), false);
+  const eof = runInTerminal('\x04');
+  assert.notEqual(eof.code, 0);
+  assert.match(eof.output, /installation cancelled/);
+  assert.equal(existsSync(s.prefix), false);
+  const empty = runInTerminal('empty-result\r');
+  assert.notEqual(empty.code, 0);
+  assert.match(empty.output, /installation cancelled/);
+  assert.equal(existsSync(s.prefix), false);
+  const chosen = runInTerminal('pi, opencode\r');
+  assert.equal(chosen.code, 0, chosen.output);
+  const retained = runInTerminal('\r', {ROOM_TEST_SELECTION:'pi'});
+  assert.match(retained.output, /Picker \[pi\]/);
+  assert.equal(retained.code, 0, retained.output);
+  const ci = runInTerminal('', {CI:'true'});
+  assert.equal(ci.code, 0, ci.output);
+  assert.doesNotMatch(ci.output, /Picker \[/);
+  assert.equal(readFileSync(s.marker,'utf8'), 'skill install --agents pi,opencode\nskill install --agents pi\nskill install\n');
 });
 
 test('POSIX installer repairs permissions only with explicit replacement', t => {

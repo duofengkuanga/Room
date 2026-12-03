@@ -32,6 +32,9 @@ test('release check can use the public API without gh and never suggests a downg
   const file=join(root,'lib','maintenance.mjs');
   copyFileSync(new URL('../lib/maintenance.mjs',import.meta.url),file);
   copyFileSync(new URL('../lib/identity.mjs',import.meta.url),join(root,'lib','identity.mjs'));
+  mkdirSync(join(root,'integrations','lan'), {recursive:true});
+  copyFileSync(new URL('../integrations/lan/state-lock.mjs',import.meta.url),join(root,'integrations','lan','state-lock.mjs'));
+  copyFileSync(new URL('../lib/process-owner.mjs',import.meta.url),join(root,'lib','process-owner.mjs'));
   const program=[
     'const {upgrade}=await import('+JSON.stringify(pathToFileURL(file).href)+');',
     'globalThis.fetch=async url=>{if(!url.endsWith("/repos/duofengkuanga/Room/releases/latest"))throw Error("unexpected URL");',
