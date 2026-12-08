@@ -83,7 +83,7 @@ test('Grok leader adapter uses a resident same-user session and an exact correla
   assert.equal(observed.received.client,'room');
   assert.equal(observed.received.prompt.sessionId,uuid);
   assert.equal(observed.received.prompt._meta.sendNow,false);
-  assert.match(observed.received.prompt.prompt[0].text,/from review:a/);
+  assert.match(observed.received.prompt.prompt[0].text,/^\[Room 请求\] 来自 review:a/);
   assert.equal((await deliverGrok(message,options)).delivery,'submitted');
   await mode('wrong');
   assert.equal((await deliverGrok(message,options)).delivery,'unknown');

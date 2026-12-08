@@ -27,7 +27,7 @@ export default function fixture(pi) {
             await delay(50);
           }
         } else if(last.role!=='toolResult' && text.includes('ROOM-OFFLINE-MENTION')) {
-          const match=/^Message ID: ([^\n]+)/m.exec(text);
+          const match=/^(?:消息 ID|Message ID): ([^\n]+)/m.exec(text);
           if(!match)throw new Error('Room envelope has no message ID.');
           result={type:'toolCall',id:'offline-fixture-reply',name:'room_reply',
             arguments:{messageId:match[1],text:'ROOM-OFFLINE-ANSWER'}};

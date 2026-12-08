@@ -48,7 +48,7 @@ test('only a native owner grants its precise active turn at a literal loopback e
   const params=requests[2].params;
   assert.equal(params.threadId,thread);
   assert.equal(params.expectedTurnId,'turn-1');
-  assert.match(params.input[0].text,/from sample:sender/);
+  assert.match(params.input[0].text,/^\[Room 请求\] 来自 sample:sender · 私信 #1/);
   assert.match(params.input[0].text,/new work/);
   await sender.send(target.session,'new work','one');
   assert.equal(requests.length,3);

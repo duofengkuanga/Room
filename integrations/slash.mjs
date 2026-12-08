@@ -1,3 +1,5 @@
+import { quotedBody, singleLine } from '../lib/terminal-output.mjs';
+
 const help = [
   '/room 找个 Pi 审查这次改动，把结论回到这里',
   '/room who',
@@ -28,7 +30,7 @@ export async function runRoomSlash(room, args = '') {
     return { text: lines.join('\n') };
   }
   if (verb === 'inbox' && !rest) {
-    const rows = room.inbox().map(m => m.id + ' · ' + m.sender + '\n' + JSON.stringify(m.body));
+    const rows = room.inbox().map(m => singleLine(m.id) + ' · ' + singleLine(m.sender) + '\n' + quotedBody(m.body));
     return { text: rows.join('\n\n') || 'Room 收件箱为空。' };
   }
   if (verb !== 'dm' && verb !== 'reply') throw new Error(help);

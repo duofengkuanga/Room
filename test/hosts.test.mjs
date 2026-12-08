@@ -224,6 +224,9 @@ test('opt-in agy executes serial CLI turns, preserves a conversation, replies to
     assert.ok(caller.inbox().every(x=>x.sender==='agy:receiver'&&x.body==='bounded reply'));
     const calls=readFileSync(log,'utf8').trim().split('\n').map(s=>JSON.parse(s));
     assert.equal(calls.length,2);
+    const prompt = calls[0].args[calls[0].args.indexOf('-p') + 1];
+    assert.match(prompt, /the receiver handles the reply/);
+    assert.doesNotMatch(prompt, /请用 Room reply/);
     assert.equal(calls[0].args[calls[0].args.indexOf('--model') + 1], '--human');
     assert.ok(!calls[0].args.includes('--conversation'));
     assert.ok(calls[1].args.includes('12345678-aaaa-4bbb-8ddd-123456789abc'));

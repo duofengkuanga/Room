@@ -32,7 +32,8 @@ test('the slash menu discovers live peers, and explicit sends and replies retain
     const [request] = peer.inbox();
     assert.equal(request.body, body);
     assert.equal((await runRoomSlash(caller, 'who  ')).text, (await runRoomSlash(caller, 'who')).text);
-    assert.ok((await runRoomSlash(peer, 'inbox')).text.includes(request.id));
+    assert.equal((await runRoomSlash(peer, 'inbox')).text,
+      request.id + ' · ' + caller.session + '\n> 请保留字面量 $(date)\n> 以及末尾空格和换行。  \n>');
     await runRoomSlash(peer, 'reply ' + request.id + ' 收到');
     const [answer] = caller.inbox();
     assert.equal(answer.sender, peer.session);
