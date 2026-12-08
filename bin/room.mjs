@@ -15,6 +15,7 @@ const stringFlags = [
   'reply-to',
   'since',
   'interval-ms',
+  'timeout-ms',
   'limit',
   'codex',
   'codex-source',
@@ -121,6 +122,7 @@ async function main() {
   shellName = v.as;
   if (v.help || command === 'help') return showHelp(command === 'help' ? args[0] : command, v.json);
   if (v.apply && command !== 'upgrade') throw new Error('--apply requires room upgrade.');
+  if (v['timeout-ms'] !== undefined && command !== 'wait') throw new Error('--timeout-ms requires room wait.');
   if ((v.csv || v.pick || v.set !== undefined) && command !== 'agents') throw new Error('--csv, --pick and --set require room agents.');
   if (v.agents !== undefined && command !== 'skill') throw new Error('--agents requires room skill install.');
   if (command === 'agents') {
@@ -163,7 +165,7 @@ async function main() {
   requireRoomRuntime();
   const { Room } = await import('../lib/room.mjs');
   const { batchBody, wakeState } = await import('../lib/channels.mjs');
-  const messages = human && ['send', 'dm', 'reply', 'take', 'read', 'inbox', 'watch', 'stats'].includes(command)
+  const messages = human && ['send', 'dm', 'reply', 'take', 'read', 'inbox', 'watch', 'wait', 'stats'].includes(command)
     ? await import('../lib/message-output.mjs') : null;
   const session = source(v.as);
   const room = new Room(session);
@@ -236,6 +238,18 @@ async function main() {
         exact(args, 0);
         const taken = room.take();
         return human ? console.log(messages.formatMessage(taken, true, v.verbose)) : out(taken);
+      }
+      case 'wait': {
+        exact(args, 1);
+        const result = await room.waitReply(args[0], { timeoutMs: number(v['timeout-ms'], 0) });
+        if (!human) return out(result);
+        if (result.message) return console.log(messages.formatMessage(result.message, true, v.verbose));
+        if (result.status === 'timeout') return console.log('等待超时，后续回信仍按原方式投递。');
+        const label = {
+          already_claimed: '已领取过此回信', queued: '回信已入队', submitted: '回信已交给宿主',
+          unknown: '投递结果未知，请勿重发', unavailable: '投递入口不可用', skipped: '已跳过唤醒',
+        }[result.status] ?? '未领取回信';
+        return console.log(label + '  ' + singleLine(result.id));
       }
       case 'read': {
         exact(args, 1);

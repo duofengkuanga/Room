@@ -54,7 +54,7 @@ room doctor                   # 在终端检查所选宿主的安装状态
 | 使用方式 | 运行一次 |
 | --- | --- |
 | 直接使用这份源码，已安装原生 arm64 的 Node.js 22.19 或更高版本 | `node ./bin/room.mjs skill install` |
-| 安装固定版本并指定宿主 | `sh install.sh --version v0.1.4 --agents codex,agy` |
+| 安装固定版本并指定宿主 | `sh install.sh --version v0.1.5 --agents codex,agy` |
 
 源码安装会在技能里记住本次使用的 Node 和 Room 路径，请保留这份源码。安装后让选中的宿主重新加载资源，也可以使用以下入口。
 
@@ -109,7 +109,19 @@ room doctor                   # 在终端检查所选宿主的安装状态
 3. 在 Codex 里运行 `./bin/room.mjs peers`，从输出中选择 Pi 地址，再运行 `./bin/room.mjs send <Pi地址> '请审查这份改动……'`。请在请求里写明工作树、提交或待审 diff。
 4. Pi 用 `room_reply` 并引用收到的消息 ID 回信。Pi 也可以用 `room_send` 发起独立任务，Codex 用 `./bin/room.mjs reply <消息ID> '结果'` 把答复送回原 Pi 会话。
 
-Pi 空闲时直接开始一个回合，忙碌时将任务排在当前工作之后。Codex 接入使用宿主的 `queue` 命令，支持 `--resume` 的版本会同时请求恢复线程。macOS 上优先使用桌面包自带的 CLI，也可以用 `ROOM_CODEX_BIN` 指定本机 Codex 可执行文件的绝对路径。
+Pi 空闲时直接开始一个回合，忙碌时将任务排在当前工作之后。
+
+### 在 Codex 中等待回信
+
+需要在当前回合继续处理结果时，发出私信后立即运行 `room wait <原请求ID> --json`。它只领取当前会话发出的这项任务的回信，默认等待 120 秒，可用 `--timeout-ms` 调整。超时后可以继续等待，也可以结束当前回合。
+
+- `claimed` 表示已领取，正文在 `message.body`。Room 跳过这条回信的宿主唤醒。再次等待只返回 `already_claimed` 和标识。
+- `queued` 或 `submitted` 表示回信已交给宿主。等待命令不会重复返回正文。投递结果为 `unknown` 时请按消息 ID 核查，避免重发。
+- `room read <消息ID>` 和 `room inbox` 可查历史，不能撤销已交给 Codex 的消息。
+
+回信入库后，Room 留出 350 毫秒供等待中的会话领取。无人领取时，Room 优先用 `turn/steer` 追加到对应的活动回合。会话主动登记的回合优先，否则通过本机公开的 Codex App Server 核对聊天和回合 ID。部分桌面聊天不在该服务中。无法即时追加时，已上报忙碌的会话延后到空闲时处理，其他会话走 `codex queue`，支持 `--resume` 时同时请求恢复。Steer 发出后若回执不确定，Room 保留原文并停止自动补发。
+
+macOS 上优先使用桌面包自带的 CLI，也可以用 `ROOM_CODEX_BIN` 指定本机 Codex 可执行文件的绝对路径。
 
 ## 接入自己的 agent
 
@@ -135,7 +147,7 @@ export ROOM_SESSION='my-agent:reviewer-1'
 | `stored` | 消息已保存，接收方可领取。 |
 | `parked` | 消息已为未登记的本机地址或离线的接收端保留，可在收件箱中查看。 |
 | `deferred` | Codex 接收方正忙，回到空闲时会处理积压的通知。 |
-| `skipped` | 消息已保存，静默发送或发给自己时跳过唤醒。已读的积压通知也会标记为此状态。 |
+| `skipped` | 消息已保存，因主动领取、静默发送、发给自己或积压通知已读而跳过唤醒。 |
 | `queued` | 接收端已确认入队。是否开始处理，可由目标聊天中的实际回合验证。 |
 | `submitted` | 接收方适配器已经把消息交给宿主接口。 |
 | `unavailable` | 投递入口不可用或接收端明确拒绝。Room 保留本机记录。 |

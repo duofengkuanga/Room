@@ -112,6 +112,7 @@ test('Codex native queue reports acceptance or uncertainty and never replays eit
   const log = join(home, 'calls.jsonl');
   writeFileSync(fake, [
     '#!' + process.execPath, "const fs = require('node:fs');", 'const args = process.argv.slice(2);',
+    "if (args.join(' ') === 'app-server daemon version') { console.log(JSON.stringify({status:'stopped'})); process.exit(0); }",
     "if (args.includes('--help')) { console.log(process.env.QUEUE_HELP || '--thread --message --resume'); process.exit(0); }",
     "fs.appendFileSync(process.env.CALLS, JSON.stringify(args) + '\\n');",
     "console.error('resume warning');", 'process.exit(Number(process.env.QUEUE_EXIT));',
