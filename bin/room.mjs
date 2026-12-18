@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { currentSession, assertAllowedHost, assertAllowedRuntime } from '../lib/identity.mjs';
 import { formatActivity, formatHistory, formatIdentity, formatIdleNotice, formatPeers, formatRoster } from '../lib/session-output.mjs';
@@ -131,7 +133,7 @@ async function main() {
     const { agentsCommand } = await import('../lib/agents-ui.mjs');
     return agentsCommand(v);
   }
-  const { version, doctor, installSkills, upgrade, codexHistory } = await import('../lib/maintenance.mjs');
+  const { version, doctor, degradedDoctor, checkPermissionsAt, installSkills, upgrade, codexHistory } = await import('../lib/maintenance.mjs');
   if (command === 'version')
     return v.json ? out({ name: 'room', version }) : console.log(human ? 'Room ' + version + ' · Apple Silicon' : version);
   if (command === 'skill') {
@@ -163,6 +165,26 @@ async function main() {
     return human ? console.log(formatHistory(history)) : out(history);
   }
   requireRoomRuntime();
+  if (command === 'doctor') {
+    exact(args, 0);
+    const home = process.env.ROOM_HOME || join(homedir(), '.room');
+    const prePerm = v.fix ? checkPermissionsAt(home, true) : null;
+    const { Room } = await import('../lib/room.mjs');
+    let report;
+    let room;
+    try {
+      room = new Room(source(v.as), home);
+      report = await doctor(room, v.fix, { permissionsFixed: Boolean(prePerm?.fixed) });
+    } catch (error) {
+      if (!/controlled by the current user|private database file/i.test(error.message)) throw error;
+      report = degradedDoctor(home, error, v.fix);
+    } finally {
+      room?.close();
+    }
+    if (!human) return out(report);
+    const { formatDoctor } = await import('../lib/doctor-output.mjs');
+    return console.log(formatDoctor(report));
+  }
   const { Room } = await import('../lib/room.mjs');
   const { batchBody, wakeState } = await import('../lib/channels.mjs');
   const { classifyDeliveryExit } = await import('../lib/delivery-sink.mjs');
@@ -219,12 +241,6 @@ async function main() {
           result = room.reportTurn({ endpoint: v.endpoint, turnId: v['turn-id'] });
         } else result = await catalog.activity(args[0]);
         return human ? console.log(formatActivity(result)) : out(result);
-      }
-      case 'doctor': {
-        exact(args, 0);
-        if (!human) return out(doctor(room, v.fix));
-        const { formatDoctor } = await import('../lib/doctor-output.mjs');
-        return console.log(formatDoctor(doctor(room, v.fix)));
       }
       case 'stats': {
         if (args.length > 1) throw new Error(usage);

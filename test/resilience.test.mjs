@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,9 +11,11 @@ import { HOST_SESSION_ENV_KEYS, stripHostSessionEnv } from '../lib/identity.mjs'
 import { registerDeliveryAdapter, unregisterDeliveryAdapter } from '../lib/host-registry.mjs';
 import { doctor } from '../lib/maintenance.mjs';
 import { Room } from '../lib/room.mjs';
+import { inspectAgyWorkerLease } from '../integrations/hosts/agy.mjs';
 import { LAN_DAEMON_ENV_STRIP } from '../integrations/lan/lan-daemon.mjs';
 
 const run = promisify(execFile);
+const cli = fileURLToPath(new URL('../bin/room.mjs', import.meta.url));
 
 test('stripHostSessionEnv and LAN_DAEMON_ENV_STRIP scrub all host session identifiers', () => {
   const dirty = Object.fromEntries(HOST_SESSION_ENV_KEYS.map(key => [key, 'leaked-' + key]));
@@ -138,7 +140,7 @@ test('flushDeferred handles unknown outcomes gracefully and caps coalesced previ
   }
 });
 
-test('doctor --fix repairs loose permissions, stale activity leases, and orphaned lock files', t => {
+test('doctor --fix repairs loose permissions, stale activity leases, and orphaned lock files', async t => {
   const home = mkdtempSync(join(tmpdir(), 'room-resilience-doctor-'));
   const prevHome = process.env.HOME;
   const prevXdg = process.env.XDG_CONFIG_HOME;
@@ -163,11 +165,11 @@ test('doctor --fix repairs loose permissions, stale activity leases, and orphane
     const old = new Date(Date.now() - 5000);
     utimesSync(staleLock, old, old);
 
-    const before = doctor(room, false);
+    const before = await doctor(room, false);
     assert.equal(before.checks.find(c => c.name === 'permissions').status, 'fail');
     assert.equal(before.checks.find(c => c.name === 'stale_leases').status, 'fail');
 
-    const after = doctor(room, true);
+    const after = await doctor(room, true);
     assert.equal(after.checks.find(c => c.name === 'permissions').status, 'ok');
     assert.equal(after.checks.find(c => c.name === 'permissions').fixed, true);
     assert.equal(after.checks.find(c => c.name === 'stale_leases').status, 'ok');
@@ -245,5 +247,93 @@ test('activity idle cleans up failing idle watches without blocking subsequent s
     target.close();
     good.close();
     bad.close();
+  }
+});
+
+test('CLI room doctor --fix recovers loose ROOM_HOME, sqlite, and lan permissions end-to-end', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'room-cli-doctor-fix-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const roomDir = join(home, '.room');
+  const lanDir = join(roomDir, 'lan');
+  const room = new Room('sample:cli-doc', roomDir);
+  room.close();
+  mkdirSync(lanDir, { recursive: true, mode: 0o700 });
+  const lanId = join(lanDir, 'identity.json');
+  writeFileSync(lanId, '{}', { mode: 0o600 });
+  chmodSync(roomDir, 0o755);
+  chmodSync(join(roomDir, 'room.sqlite'), 0o644);
+  chmodSync(lanDir, 0o755);
+  chmodSync(lanId, 0o644);
+
+  const env = stripHostSessionEnv(process.env, {
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    ROOM_HOME: roomDir,
+    CODEX_HOME: join(home, '.codex'),
+    PI_CODING_AGENT_DIR: join(home, '.pi', 'agent'),
+    OPENCODE_CONFIG_DIR: join(home, '.config', 'opencode')
+  });
+
+  const before = JSON.parse((await run(process.execPath, [cli, 'doctor', '--json'], { env })).stdout);
+  assert.equal(before.ok, false);
+  assert.equal(before.checks.find(c => c.name === 'permissions').status, 'fail');
+
+  const fixed = JSON.parse((await run(process.execPath, [cli, 'doctor', '--fix', '--json'], { env })).stdout);
+  assert.equal(fixed.checks.find(c => c.name === 'permissions').status, 'ok');
+  assert.equal(fixed.checks.find(c => c.name === 'permissions').fixed, true);
+  assert.equal(statSync(roomDir).mode & 0o777, 0o700);
+  assert.equal(statSync(join(roomDir, 'room.sqlite')).mode & 0o777, 0o600);
+  assert.equal(statSync(lanDir).mode & 0o777, 0o700);
+  assert.equal(statSync(lanId).mode & 0o777, 0o600);
+});
+
+test('inspectAgyWorkerLease cleans stale lease only when generation matches and fans out channels via bufferedSink', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'room-lease-fanout-'));
+  t.after(() => {
+    unregisterDeliveryAdapter('fanout-a');
+    unregisterDeliveryAdapter('fanout-b');
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const sender = new Room('sample:sender', home);
+  const a = new Room('fanout-a:one', home);
+  const b = new Room('fanout-b:two', home);
+  try {
+    const db = sender.catalog.db;
+    db.exec('CREATE TABLE IF NOT EXISTS agy_worker(slot INTEGER PRIMARY KEY CHECK(slot=1), generation TEXT NOT NULL, pid INTEGER NOT NULL, cwd TEXT NOT NULL, status TEXT NOT NULL, stopping INTEGER NOT NULL DEFAULT 0)');
+    db.prepare('INSERT INTO agy_worker VALUES(1,?,?,?, ?,0)').run('stale-gen:0', 999999, home, 'idle');
+    assert.equal(inspectAgyWorkerLease(db, false).stale, true);
+    assert.equal(inspectAgyWorkerLease(db, true).fixed, true);
+    assert.equal(db.prepare('SELECT * FROM agy_worker').get(), undefined);
+
+    // A live worker lease must never be deleted.
+    db.prepare('INSERT INTO agy_worker VALUES(1,?,?,?, ?,0)').run('live-gen', process.pid, home, 'working');
+    assert.equal(inspectAgyWorkerLease(db, true).stale, false);
+    assert.equal(inspectAgyWorkerLease(db, true).fixed, false);
+    assert.equal(db.prepare('SELECT generation FROM agy_worker WHERE slot=1').get().generation, 'live-gen');
+
+    registerDeliveryAdapter('fanout-a', {
+      match: r => r.startsWith('fanout-a:'),
+      async deliver() {
+        await delay(30);
+        return { delivery: 'queued', detail: 'slow-a' };
+      }
+    });
+    registerDeliveryAdapter('fanout-b', {
+      match: r => r.startsWith('fanout-b:'),
+      async deliver() {
+        return { delivery: 'submitted', detail: 'fast-b' };
+      }
+    });
+    const post = await sender.channels.send('multi', 'hello @fanout-a:one @fanout-b:two');
+    assert.equal(post.wake, 'queued');
+    assert.deepEqual(post.deliveries.map(d => [d.recipient, d.delivery]), [
+      ['fanout-a:one', 'queued'],
+      ['fanout-b:two', 'submitted']
+    ]);
+  } finally {
+    sender.close();
+    a.close();
+    b.close();
   }
 });

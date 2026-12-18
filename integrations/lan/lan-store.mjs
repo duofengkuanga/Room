@@ -4,8 +4,7 @@ import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, 
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { constantTimeHexEqual, fingerprintOf, generateIdentity, identityFromPkcs8, PAIR_TOKEN_BYTES, tokenDigest } from "./lan-crypto.mjs";
-import { atomicWriteJson } from "../../lib/fs-store.mjs";
-import { acquireLock, roomHome } from "./state-lock.mjs";
+import { acquireLock, atomicWriteJson, roomHome } from "../../lib/fs-store.mjs";
 import { processOwnsLease } from '../../lib/process-owner.mjs';
 export const PEER_LABEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const FINGERPRINT_RE = /^[a-z2-7]{52}$/;

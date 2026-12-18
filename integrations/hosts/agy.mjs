@@ -90,6 +90,19 @@ function current(db, inspectFiles = true) {
   return mainFile && inspectFiles && !mayHoldDatabase(row.pid, mainFile) ? null : row;
 }
 
+export function inspectAgyWorkerLease(db, fix = false) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agy_worker'").get()) {
+    return { stale: false, fixed: false };
+  }
+  const row = db.prepare('SELECT generation, pid FROM agy_worker WHERE slot=1').get();
+  if (!row) return { stale: false, fixed: false };
+  if (current(db, false)) return { stale: false, fixed: false };
+  if (!fix) return { stale: true, fixed: false };
+  const changes = db.prepare('DELETE FROM agy_worker WHERE slot=1 AND generation=?').run(row.generation).changes;
+  if (changes > 0) return { stale: false, fixed: true };
+  return { stale: !current(db, false), fixed: false };
+}
+
 export function enqueueAgy(message, options = {}) {
   if (message.recipient !== address) throw new Error('Invalid agy receiver address.');
   const db = database(options.home);

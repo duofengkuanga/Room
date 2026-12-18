@@ -1,7 +1,7 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
 import { appendFileSync, renameSync, statSync } from "node:fs";
 import { createServer } from "node:net";
-import { acquireLock } from "./state-lock.mjs";
+import { acquireLock } from "../../lib/fs-store.mjs";
 import { LanProtocolError } from "./lan-crypto.mjs";
 import { startDiscoveryResponder } from "./lan-discovery.mjs";
 import { clearDaemonState, daemonLogPath, findPeerByFingerprint, liveDaemonState, loadLanConfig, loadOrCreateIdentity, consumePeerUse, notePeerAddress, offerTerms, PAIR_REQUEST_WAIT_MS, redeemPairOffer, sanitizePeerLabel, settlePairRequest, submitPairRequest, trustPeer, writeDaemonState } from "./lan-store.mjs";

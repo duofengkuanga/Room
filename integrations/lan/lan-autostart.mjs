@@ -2,9 +2,8 @@
 import { readFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { atomicWriteFile } from "../../lib/fs-store.mjs";
+import { atomicWriteFile, ROOM_HOME_ENV } from "../../lib/fs-store.mjs";
 import { LAN_DAEMON_COMMAND } from "./lan-daemon.mjs";
-import { ROOM_HOME_ENV } from "./state-lock.mjs";
 export const AUTOSTART_LABEL = "com.duofengkuanga.room.lan";
 function xmlEscape(value) {
     return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");

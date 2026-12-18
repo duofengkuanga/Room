@@ -1,6 +1,6 @@
 import { Room } from '../../lib/room.mjs';
 import { address } from '../../lib/identity.mjs';
-import { roomHome } from './state-lock.mjs';
+import { roomHome } from '../../lib/fs-store.mjs';
 
 export function localEndpoint(value) {
   const canonical = address(value);
