@@ -54,7 +54,7 @@ room doctor                   # 在终端检查所选宿主的安装状态
 | 使用方式 | 运行一次 |
 | --- | --- |
 | 直接使用这份源码，已安装原生 arm64 的 Node.js 22.19 或更高版本 | `node ./bin/room.mjs skill install` |
-| 安装固定版本并指定宿主 | `sh install.sh --version v0.1.5 --agents codex,agy` |
+| 安装固定版本并指定宿主 | `sh install.sh --version v0.1.6 --agents codex,agy` |
 
 源码安装会在技能里记住本次使用的 Node 和 Room 路径，请保留这份源码。安装后让选中的宿主重新加载资源，也可以使用以下入口。
 
