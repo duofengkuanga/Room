@@ -58,13 +58,23 @@ test('core bus boundary isolates integrations to host-registry and forbids cross
     }
 
     if (file.startsWith('integrations/hosts/')) {
-      const violations = imports.filter(i => i.target.startsWith('integrations/lan/'));
-      assert.deepEqual(violations, [], `${file} must not import integrations/lan/*`);
+      const violations = imports.filter(i => i.target.startsWith('integrations/lan/') || i.target.startsWith('integrations/lark/'));
+      assert.deepEqual(violations, [], `${file} must not import integrations/lan/* or integrations/lark/*`);
     }
 
     if (file.startsWith('integrations/lan/')) {
-      const violations = imports.filter(i => i.target.startsWith('integrations/hosts/'));
-      assert.deepEqual(violations, [], `${file} must not import integrations/hosts/*`);
+      const violations = imports.filter(i => i.target.startsWith('integrations/hosts/') || i.target.startsWith('integrations/lark/'));
+      assert.deepEqual(violations, [], `${file} must not import integrations/hosts/* or integrations/lark/*`);
+    }
+
+    if (file.startsWith('integrations/lark/')) {
+      const violations = imports.filter(i => i.target.startsWith('integrations/hosts/') || i.target.startsWith('integrations/lan/'));
+      assert.deepEqual(violations, [], `${file} must not import integrations/hosts/* or integrations/lan/*`);
+    }
+
+    if (file === 'integrations/lark/party.mjs') {
+      const violations = imports.filter(i => ['integrations/lark/lark-cli.mjs', 'integrations/lark/index.mjs'].includes(i.target));
+      assert.deepEqual(violations, [], `${file} must not depend on CLI entrypoints`);
     }
   }
 

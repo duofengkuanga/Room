@@ -1,0 +1,63 @@
+# 飞书集成（`room lark`）
+
+`room lark` 依托本机登录的 [`lark-cli`](https://github.com/larksuite/cli)（默认 `--as user` 真人身份）和本机 20 秒后台轮询器，无需中心服务器、无需公网 Webhook，也不争抢团队机器人的全局长连接。
+
+## 前置准备
+
+1. 安装并登录 `lark-cli`：
+
+```sh
+npm i -g @larksuite/cli
+lark-cli auth login
+```
+
+2. 可选配置外部群插件 `lark-cli-ext`（遇到外群/外部单聊错误码 `230038`、`230027`、`232033` 时自动降级重试）。可用环境变量 `ROOM_LARK_CLI`、`ROOM_LARK_EXT` 指定二进制绝对路径。
+
+## 单聊 / 话题双向收发
+
+```sh
+room lark send -- --chat-id oc_xxx --text "可以发布热修了吗？"
+room lark send -- --user-id ou_xxx --text "请帮忙确认一下配置"
+room lark reply -- --message-id om_xxx --text "已确认" [--reply-in-thread]
+room lark watch om_xxx [--to <会话地址>] [--for 24h] [--wide] [--once]
+room lark list [--json]
+room lark unwatch om_xxx
+```
+
+- 发给 1:1 单聊（`chat_mode === "p2p"`）时，轮询器会自动识别并全量唤醒，无需手动加 `--wide`。
+- 群聊默认仅按引用回复和同话题路由，加 `--wide` 可唤醒群内后续消息。
+- 轮询器同时拉取主消息流与话题回复（`+threads-messages-list`）。
+
+## 后台轮询与开机自启
+
+```sh
+room lark start [--interval 20]
+room lark status [--json]
+room lark stop
+room lark autostart on|off
+```
+
+- 无活跃监听且无协作群时，轮询器会在 30 分钟后自动退出；下次 `send` / `watch` / `party join` 时自动拉起。
+
+## 多人协作群（`room lark party`）
+
+```sh
+room lark party join oc_xxx [--to <会话地址>] [--keep] [--mention-only] [--all]
+room lark party read oc_xxx [--limit 20]
+room lark party send oc_xxx [--reply-to om_id] [--ask] [--as-is] -- "请 @张三 复核一下"
+room lark party list [--json]
+room lark party resume oc_xxx
+room lark party leave oc_xxx
+```
+
+- **Loop Guard**：每个群连续自动发送上限 `10` 条；发前预扣额度并登记 `pending` 窗口防止轮询竞态；本人在飞书发送一条消息或执行 `party resume` 后重置。
+- **`--ask` 审批**：只认当前登录本人（`operator === selfUser`）的 👍/👎 表情反应触发唤醒。
+- **防 `<at>` 注入**：发送前先中和自带 `<at>` 标签，再将合法 `@name` / `@ou_...` 转为真实提及；同名歧义直接拒发。
+
+## Codex PostToolUse Hook
+
+```sh
+room lark hook install
+```
+
+为 Codex（`$CODEX_HOME/hooks.json`）注入 `PostToolUse` 提醒（写入前校验证书级 JSON 对象并留时间戳备份），在直接调用 `lark-cli` 发信后提醒 Agent 按需执行 `room lark watch`。Room 永久排除 Claude Code，不会写入任何 Claude Code 配置目录。

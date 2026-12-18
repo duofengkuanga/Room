@@ -1,0 +1,794 @@
+// Adapted from Open Cross-session src/lark-cli.ts & src/lark-hooks.ts, Copyright (c) 2026 leeguooooo, MIT. See ../lan/LICENSE.upstream.
+import { spawn } from 'node:child_process';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { atomicWriteFile, atomicWriteJson, safeUpdateJsonFile } from '../../lib/fs-store.mjs';
+import { assertAllowedHost, assertAllowedRuntime, currentSession, stripHostSessionEnv } from '../../lib/identity.mjs';
+import { processIdentity, processOwnsLease } from '../../lib/process-owner.mjs';
+import { Room } from '../../lib/room.mjs';
+import { outputMode, singleLine } from '../../lib/terminal-output.mjs';
+import {
+  CHAT_ID_RE,
+  LARK_DEFAULT_INTERVAL_S,
+  LARK_DEFAULT_TTL_MS,
+  LARK_SENDER,
+  MESSAGE_ID_RE,
+  THREAD_ID_RE,
+  isExternalChatError,
+  larkCliPath,
+  larkCliRunner,
+  larkDir,
+  larkExtRunner,
+  larkHookContext,
+  noteWake,
+  parseLarkJson,
+  pollOnce,
+  pollerLogPath,
+  pollerPath,
+  readState,
+  registerWatch,
+  removeWatch,
+  settleInflight
+} from './lark.mjs';
+import {
+  LOOP_LIMIT,
+  addAsk,
+  beginSend,
+  endSend,
+  joinParty,
+  leaveParty,
+  party,
+  pollParty,
+  resumeParty,
+  sendCount,
+  withMentions
+} from './party.mjs';
+
+const OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,200}$/;
+const DURATION_RE = /^(\d{1,4})(m|h|d)$/;
+const UNIT = { m: 60_000, h: 3_600_000, d: 86_400_000 };
+const IDLE_EXIT_MS = 30 * 60_000;
+const AUTOSTART_LABEL = 'com.duofengkuanga.room.lark';
+const LOG_ROTATE_BYTES = 1024 * 1024;
+const roomCliEntry = fileURLToPath(new URL('../../bin/room.mjs', import.meta.url));
+
+export const larkUsage = [
+  '用法  room lark <子命令> [选项]',
+  '',
+  '  send [--to 会话] [--for 24h] [--wide] [--once] -- <lark-cli 参数>',
+  '  reply [--to 会话] [--for 24h] [--once] -- <lark-cli 参数>',
+  '  watch <om_id> [--to 会话] [--for 24h] [--as user|bot] [--wide] [--once]',
+  '  unwatch <om_id>  |  list [--json]',
+  '  start [--interval 20]  |  serve [--interval 20] [--once]  |  stop  |  status [--json]',
+  '  autostart on|off',
+  '  hook [install|uninstall]',
+  '  party join <oc_id> [--to 会话] [--keep] [--mention-only] [--all]',
+  '  party leave <oc_id>  |  list [--json]  |  resume <oc_id>  |  read <oc_id> [--limit 20]',
+  '  party send <oc_id> [--reply-to om_id] [--ask] [--as-is] -- <正文>'
+].join('\n');
+
+function roomSelfCommand(env = process.env) {
+  const standalone =
+    Boolean(process.versions.bun && env.ROOM_STANDALONE === '1') &&
+    basename(process.execPath).toLowerCase() !== 'bun';
+  return standalone ? [process.execPath] : [process.execPath, roomCliEntry];
+}
+
+export function larkEnvironment(env = process.env) {
+  return stripHostSessionEnv(env, { ROOM_SESSION: `bridge:${LARK_SENDER}` });
+}
+
+function parseTtl(value) {
+  if (value === undefined) return LARK_DEFAULT_TTL_MS;
+  const match = DURATION_RE.exec(value);
+  const ms = match === null ? 0 : Number(match[1]) * UNIT[match[2]];
+  if (ms < 60_000 || ms > 30 * 86_400_000) throw new Error('无效的监听时长：' + value + '（例如 30m、24h、7d）');
+  return ms;
+}
+
+function parseInterval(value) {
+  if (value === undefined) return LARK_DEFAULT_INTERVAL_S;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 5 || n > 3600) throw new Error('轮询间隔需为 5–3600 秒的整数：' + value);
+  return n;
+}
+
+function parseAs(value) {
+  if (value === undefined) return 'user';
+  if (value !== 'user' && value !== 'bot') throw new Error('--as 仅支持 user 或 bot：' + value);
+  return value;
+}
+
+function resolveOwner(explicit, env = process.env) {
+  if (explicit !== undefined) {
+    assertAllowedHost(explicit.split(':', 1)[0]);
+    if (!OWNER_RE.test(explicit) || explicit.toLowerCase() === LARK_SENDER) {
+      throw new Error('无效的目标会话地址：' + explicit);
+    }
+    return explicit;
+  }
+  const session = currentSession(env);
+  if (!session) throw new Error('当前未识别到会话，请先 room join 或传入 --to <会话地址>');
+  const room = new Room(session, env.ROOM_HOME);
+  try {
+    return room.session;
+  } finally {
+    room.close();
+  }
+}
+
+function readPoller(env = process.env) {
+  try {
+    const record = JSON.parse(readFileSync(pollerPath(env), 'utf8'));
+    if (!Number.isInteger(record?.pid) || record.pid <= 0) return null;
+    if (!processOwnsLease(record.pid, record.process_identity ?? null, record.started)) return null;
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+function writePoller(record, env = process.env) {
+  mkdirSync(larkDir(env), { recursive: true, mode: 0o700 });
+  atomicWriteJson(pollerPath(env), record, { mode: 0o600, pretty: false });
+}
+
+function appendPollerLog(line, env = process.env) {
+  const path = pollerLogPath(env);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  try {
+    if (statSync(path).size > LOG_ROTATE_BYTES) renameSync(path, path + '.1');
+  } catch {}
+  try {
+    appendFileSync(path, `${new Date().toISOString()} ${singleLine(line).slice(0, 500)}\n`, { mode: 0o600 });
+  } catch {}
+}
+
+function xmlEscape(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+export function larkAutostartPlan(env = process.env, home = homedir()) {
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') return null;
+  const cmd = [...roomSelfCommand(env), 'lark', 'serve'];
+  const envEntries = [];
+  if (typeof env.ROOM_HOME === 'string' && env.ROOM_HOME !== '') envEntries.push(['ROOM_HOME', env.ROOM_HOME]);
+  if (typeof env.PATH === 'string' && env.PATH !== '' && !/[\r\n\0]/.test(env.PATH)) envEntries.push(['PATH', env.PATH]);
+  const envBlock = envEntries.length
+    ? `  <key>EnvironmentVariables</key>\n  <dict>\n${envEntries.map(([k, v]) => `    <key>${xmlEscape(k)}</key>\n    <string>${xmlEscape(v)}</string>`).join('\n')}\n  </dict>\n`
+    : '';
+  const content = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${AUTOSTART_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+${cmd.map((arg) => `    <string>${xmlEscape(arg)}</string>`).join('\n')}
+  </array>
+${envBlock}  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>
+`;
+  return {
+    kind: 'file',
+    path: join(home, 'Library', 'LaunchAgents', `${AUTOSTART_LABEL}.plist`),
+    content
+  };
+}
+
+function autostartState(plan) {
+  if (!plan) return null;
+  try {
+    return readFileSync(plan.path, 'utf8') === plan.content ? 'on' : 'stale';
+  } catch (error) {
+    if (error.code === 'ENOENT') return 'off';
+    throw error;
+  }
+}
+
+async function ensurePoller(interval = LARK_DEFAULT_INTERVAL_S, env = process.env) {
+  const running = readPoller(env);
+  if (running) return running.pid;
+  mkdirSync(larkDir(env), { recursive: true, mode: 0o700 });
+  const [cmd, ...baseArgs] = roomSelfCommand(env);
+  const childEnv = larkEnvironment(env);
+  delete childEnv.BUN_BE_BUN;
+  const child = spawn(cmd, [...baseArgs, 'lark', 'serve', '--interval', String(interval)], {
+    detached: true,
+    stdio: 'ignore',
+    env: childEnv
+  });
+  child.unref();
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const state = readPoller(env);
+    if (state && state.pid === child.pid) return state.pid;
+    if (child.exitCode !== null) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return readPoller(env)?.pid ?? null;
+}
+
+function runRoomDm(owner, text, env) {
+  const [cmd, ...baseArgs] = roomSelfCommand(env);
+  const childEnv = larkEnvironment(env);
+  delete childEnv.BUN_BE_BUN;
+  return new Promise((resolve) => {
+    let stdout = '';
+    let settled = false;
+    const child = spawn(cmd, [...baseArgs, 'dm', '--json', '--', owner, text], {
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+      if (!settled) {
+        settled = true;
+        resolve({ code: 'timeout', wake: null });
+      }
+    }, 30_000);
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < 256 * 1024) stdout += chunk.toString('utf8');
+    });
+    child.on('error', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code: null, wake: null });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      let wake = null;
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        if (typeof parsed?.wake === 'string') wake = parsed.wake;
+        else if (typeof parsed?.delivery === 'string') wake = parsed.delivery;
+      } catch {}
+      resolve({ code: code ?? 1, wake });
+    });
+  });
+}
+
+async function selfIds(run) {
+  const res = parseLarkJson(await run(['auth', 'status', '--format', 'json']));
+  if (!res.ok) return {};
+  return {
+    user: typeof res.data.open_id === 'string' ? res.data.open_id : typeof res.data.user_open_id === 'string' ? res.data.user_open_id : undefined,
+    bot: typeof res.data.app_id === 'string' ? res.data.app_id : undefined,
+    tenant: typeof res.data.tenant_key === 'string' ? res.data.tenant_key : undefined
+  };
+}
+
+async function runWithExternalFallback(run, args, env) {
+  const primary = await run(args);
+  const parsedPrimary = parseLarkJson(primary);
+  if (parsedPrimary.ok && primary.code === 0) return { result: primary, parsed: parsedPrimary, usedExt: false };
+  if (isExternalChatError(parsedPrimary)) {
+    const ext = larkExtRunner(env);
+    if (ext) {
+      const fallback = await ext(args);
+      const parsedFallback = parseLarkJson(fallback);
+      return { result: fallback, parsed: parsedFallback, usedExt: true };
+    }
+  }
+  return { result: primary, parsed: parsedPrimary, usedExt: false };
+}
+
+async function serve(interval, once, env = process.env) {
+  const bin = larkCliPath(env);
+  if (!bin) throw new Error('未找到 lark-cli，请先安装并执行 lark-cli auth login');
+  const run = larkCliRunner(bin, env);
+  const existing = readPoller(env);
+  if (existing && existing.pid !== process.pid) {
+    throw new Error('已有飞书轮询器在运行 (PID ' + existing.pid + ')');
+  }
+  const started = Date.now();
+  const procId = processIdentity(process.pid);
+  const record = {
+    pid: process.pid,
+    process_identity: procId,
+    interval,
+    started
+  };
+  writePoller(record, env);
+  settleInflight(env, (line) => appendPollerLog(line, env));
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+  };
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
+  let lastBusy = Date.now();
+
+  try {
+    const ids = await selfIds(run);
+    for (;;) {
+      const deliver = async (owner, note) => {
+        const res = await runRoomDm(owner, note, env);
+        noteWake(env, owner, res.wake, Date.now());
+        return res.code;
+      };
+      const poll = await pollOnce({
+        env,
+        run,
+        deliver,
+        now: () => Date.now(),
+        log: (line) => appendPollerLog(line, env),
+        selfIds: ids
+      });
+      const partyReport = await pollParty({
+        env,
+        run,
+        deliver,
+        now: () => Date.now(),
+        log: (line) => appendPollerLog(line, env),
+        selfUser: ids.user
+      });
+      record.lastPoll = Date.now();
+      const errs = [...poll.errors, ...partyReport.errors];
+      if (errs.length) record.lastError = errs[0];
+      else delete record.lastError;
+      writePoller(record, env);
+
+      if (poll.watches > 0 || partyReport.members > 0) lastBusy = Date.now();
+      if (once || stopped) break;
+      if (Date.now() - lastBusy > IDLE_EXIT_MS) {
+        appendPollerLog('no active watches or party groups for 30m; exiting', env);
+        break;
+      }
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, interval * 1000);
+        timer.unref();
+      });
+      if (stopped) break;
+    }
+  } finally {
+    process.off('SIGTERM', stop);
+    process.off('SIGINT', stop);
+    try {
+      const cur = readPoller(env);
+      if (cur && cur.pid === process.pid) unlinkSync(pollerPath(env));
+    } catch {}
+  }
+}
+
+function larkHookCommand(env = process.env) {
+  const [cmd, ...base] = roomSelfCommand(env);
+  return [...cmd ? [cmd] : [], ...base, 'lark', 'hook'].map((part) => (/\s/.test(part) ? JSON.stringify(part) : part)).join(' ');
+}
+
+function codexHooksPath(env = process.env) {
+  const codexHome = env.CODEX_HOME || join(homedir(), '.codex');
+  return join(codexHome, 'hooks.json');
+}
+
+function isRoomLarkHookEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const hooks = Array.isArray(entry.hooks) ? entry.hooks : [];
+  return hooks.some((h) => typeof h?.command === 'string' && h.command.includes('lark hook'));
+}
+
+function installOrRemoveCodexHook(action, env = process.env) {
+  const target = codexHooksPath(env);
+  const codexDir = dirname(target);
+  if (!existsSync(codexDir)) {
+    return { ok: true, target, changed: false, missingHost: true };
+  }
+  const command = larkHookCommand(env);
+  let changed = false;
+  safeUpdateJsonFile(
+    target,
+    (current) => {
+      const next = { ...current };
+      const hooks = next.hooks && typeof next.hooks === 'object' && !Array.isArray(next.hooks) ? { ...next.hooks } : {};
+      const list = Array.isArray(hooks.PostToolUse) ? [...hooks.PostToolUse] : [];
+      const filtered = list.filter((entry) => !isRoomLarkHookEntry(entry));
+      if (action === 'install') {
+        const desired = {
+          matcher: 'Bash',
+          hooks: [{ type: 'command', command }]
+        };
+        const already = list.some((e) => isRoomLarkHookEntry(e) && e.hooks?.[0]?.command === command);
+        if (!already) {
+          changed = true;
+          filtered.push(desired);
+        }
+      } else if (filtered.length !== list.length) {
+        changed = true;
+      }
+      if (filtered.length) hooks.PostToolUse = filtered;
+      else delete hooks.PostToolUse;
+      if (Object.keys(hooks).length) next.hooks = hooks;
+      else delete next.hooks;
+      return next;
+    },
+    { mode: 0o600, backup: true }
+  );
+  return { ok: true, target, changed, missingHost: false };
+}
+
+async function handleHook(rest, json, env) {
+  if (rest.length === 0) {
+    try {
+      const raw = readFileSync(0, 'utf8');
+      const input = JSON.parse(raw);
+      const watched = new Set(readState(env).watches.map((w) => w.id));
+      const context = larkHookContext(input, watched);
+      if (context !== null) {
+        console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: context } }));
+      }
+    } catch {
+      // Hook 绝不能阻塞宿主的工具调用
+    }
+    return;
+  }
+  const action = rest[0];
+  if (rest.length !== 1 || !['install', 'uninstall'].includes(action)) throw new Error(larkUsage);
+  const res = installOrRemoveCodexHook(action, env);
+  if (json) return console.log(JSON.stringify(res));
+  if (res.missingHost) return console.log('未检测到 Codex 配置目录，已跳过 Hook 安装。');
+  if (!res.changed) return console.log((action === 'install' ? '已存在：' : '未配置：') + res.target);
+  console.log((action === 'install' ? '已写入 Codex Hook：' : '已移除 Codex Hook：') + res.target);
+  if (action === 'install') console.log('提示：首次使用请在 Codex 的 /hooks 中确认信任该 Hook。');
+}
+
+async function handleParty(rest, flags, json, env) {
+  const sub = rest[0];
+  const args = rest.slice(1);
+  if (!sub || !['join', 'leave', 'list', 'resume', 'read', 'send'].includes(sub)) {
+    throw new Error(larkUsage);
+  }
+  if (sub === 'list') {
+    if (args.length !== 0) throw new Error(larkUsage);
+    const p = party(readState(env));
+    if (json) return console.log(JSON.stringify(p.members));
+    if (!p.members.length) return console.log('尚未加入任何飞书协作群。');
+    for (const m of p.members) {
+      console.log(`${m.chat}  ->  ${m.owner}  (已发 ${sendCount(p, m)}/${LOOP_LIMIT})`);
+    }
+    return;
+  }
+  const chat = args[0];
+  if (!chat || !CHAT_ID_RE.test(chat)) throw new Error('需要有效的飞书群聊 ID（oc_...）');
+  if (sub === 'leave') {
+    if (args.length !== 1) throw new Error(larkUsage);
+    const removed = leaveParty(chat, env);
+    if (json) return console.log(JSON.stringify({ chat, left: Boolean(removed) }));
+    return console.log(removed ? '已退出飞书群监听：' + chat : '未加入该群：' + chat);
+  }
+  if (sub === 'resume') {
+    if (args.length !== 1) throw new Error(larkUsage);
+    resumeParty(chat, env);
+    if (json) return console.log(JSON.stringify({ chat, resumed: true }));
+    return console.log('已重置连发计数器：' + chat);
+  }
+
+  const bin = larkCliPath(env);
+  if (!bin) throw new Error('未找到 lark-cli，请先安装并执行 lark-cli auth login');
+  const run = larkCliRunner(bin, env);
+
+  if (sub === 'join') {
+    if (args.length !== 1) throw new Error(larkUsage);
+    const owner = resolveOwner(flags.to, env);
+    const ids = await selfIds(run);
+    const chatInfo = parseLarkJson(await run(['im', 'chats', 'get', '--as', 'user', '--params', JSON.stringify({ chat_id: chat }), '--format', 'json']));
+    const title = chatInfo.ok && typeof chatInfo.data.name === 'string' ? chatInfo.data.name : undefined;
+    const latest = parseLarkJson(
+      await run(['im', '+chat-messages-list', '--chat-id', chat, '--as', 'user', '--order', 'desc', '--page-limit', '1', '--no-reactions', '--format', 'json'])
+    );
+    const latestMsgs = latest.ok && Array.isArray(latest.data.messages) ? latest.data.messages : [];
+    const cursor = latestMsgs.length ? Number(latestMsgs[0].message_position ?? 0) : 0;
+    const joined = joinParty(
+      {
+        chat,
+        owner,
+        cursor: Number.isFinite(cursor) ? cursor : 0,
+        tenant: ids.tenant ?? null,
+        title,
+        keep: Boolean(flags.keep),
+        mentionOnly: Boolean(flags['mention-only']),
+        all: Boolean(flags.all)
+      },
+      env
+    );
+    await ensurePoller(LARK_DEFAULT_INTERVAL_S, env);
+    if (json) return console.log(JSON.stringify(joined));
+    return console.log(`已加入飞书协作群 ${chat} -> ${owner}`);
+  }
+
+  if (sub === 'read') {
+    if (args.length !== 1) throw new Error(larkUsage);
+    const limit = flags.limit ? Number(flags.limit) : 20;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('--limit 需为 1–100 的整数');
+    const res = parseLarkJson(
+      await run(['im', '+chat-messages-list', '--chat-id', chat, '--as', 'user', '--order', 'desc', '--page-limit', String(limit), '--no-reactions', '--format', 'json'])
+    );
+    if (!res.ok) throw new Error(res.error.message || '读取群消息失败');
+    const rows = (Array.isArray(res.data.messages) ? res.data.messages : []).slice().reverse();
+    if (json) return console.log(JSON.stringify(rows));
+    for (const m of rows) {
+      const who = singleLine(m.sender?.name || m.sender?.id || '?');
+      console.log(`[${singleLine(m.message_id)}] ${who}: ${singleLine(m.content ?? '')}`);
+    }
+    return;
+  }
+
+  // party send <oc_id> [--reply-to om_id] [--ask] [--as-is] -- <text>
+  const body = args.slice(1).join(' ').trim();
+  if (!body) throw new Error('请提供要发送的消息正文');
+  let text = body;
+  if (!flags['as-is']) {
+    const membersRes = parseLarkJson(
+      await run(['im', 'chats-members', 'list', '--as', 'user', '--params', JSON.stringify({ chat_id: chat }), '--format', 'json'])
+    );
+    const users = membersRes.ok && Array.isArray(membersRes.data.items)
+      ? membersRes.data.items.map((u) => ({ id: String(u.member_id ?? u.open_id ?? ''), name: String(u.name ?? '') })).filter((u) => u.id && u.name)
+      : [];
+    const mentioned = withMentions(body, users);
+    if (!mentioned.ok) {
+      throw new Error(`群内存在多个同名成员 @${mentioned.name}，请改用 @ou_... 精确指定`);
+    }
+    text = mentioned.text;
+  }
+
+  const budget = beginSend(chat, env);
+  if (!budget.ok) {
+    throw new Error(`已达到连发保护上限（${budget.count}/${LOOP_LIMIT}）。请由本人发言或运行 room lark party resume ${chat} 后继续`);
+  }
+
+  const sendArgs = flags['reply-to']
+    ? ['im', '+messages-reply', '--as', 'user', '--message-id', flags['reply-to'], '--text', text, '--format', 'json']
+    : ['im', '+messages-send', '--as', 'user', '--chat-id', chat, '--text', text, '--format', 'json'];
+
+  const { result, parsed } = await runWithExternalFallback(run, sendArgs, env);
+  if (!parsed.ok || result.code !== 0) {
+    const failed = result.code !== null && parsed.error?.type !== 'cli';
+    endSend(chat, failed ? 'failed' : 'unknown', env);
+    throw new Error(parsed.error?.message || '飞书发送失败');
+  }
+  const msgId = String(parsed.data.message_id ?? '');
+  if (!MESSAGE_ID_RE.test(msgId)) {
+    endSend(chat, 'unknown', env);
+    throw new Error('飞书返回缺少有效 message_id，已保留计数防止重复发送');
+  }
+  endSend(chat, { id: msgId }, env);
+  if (flags.ask) {
+    const owner = resolveOwner(flags.to, env);
+    addAsk({ chat, id: msgId, owner, at: Date.now(), text: body }, env);
+    await ensurePoller(LARK_DEFAULT_INTERVAL_S, env);
+  }
+  if (json) return console.log(JSON.stringify({ ok: true, chat, message_id: msgId, ask: Boolean(flags.ask) }));
+  console.log('已发送飞书群消息  ' + msgId);
+}
+
+export async function larkCommand(argv, env = process.env) {
+  assertAllowedRuntime(env);
+  const stopIdx = argv.indexOf('--');
+  const head = stopIdx < 0 ? argv : argv.slice(0, stopIdx);
+  const tail = stopIdx < 0 ? [] : argv.slice(stopIdx + 1);
+
+  const { values, positionals } = parseArgs({
+    args: head,
+    allowPositionals: true,
+    options: {
+      to: { type: 'string' },
+      for: { type: 'string' },
+      as: { type: 'string' },
+      interval: { type: 'string' },
+      'reply-to': { type: 'string' },
+      limit: { type: 'string' },
+      wide: { type: 'boolean' },
+      once: { type: 'boolean' },
+      keep: { type: 'boolean' },
+      'mention-only': { type: 'boolean' },
+      all: { type: 'boolean' },
+      'as-is': { type: 'boolean' },
+      ask: { type: 'boolean' },
+      json: { type: 'boolean' },
+      human: { type: 'boolean' },
+      verbose: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' }
+    }
+  });
+
+  const mode = outputMode(values);
+  const json = mode === 'json';
+  const [sub, ...restPos] = positionals;
+  const rest = [...restPos, ...tail];
+
+  try {
+    if (values.help || !sub || sub === 'help') {
+      console.log(json ? JSON.stringify({ usage: larkUsage }) : larkUsage);
+      return;
+    }
+
+    if (sub === 'hook') return await handleHook(rest, json, env);
+    if (sub === 'party') return await handleParty(rest, values, json, env);
+
+    if (sub === 'list') {
+      if (rest.length !== 0) throw new Error(larkUsage);
+      const watches = readState(env).watches.filter((w) => w.expires > Date.now());
+      if (json) return console.log(JSON.stringify(watches));
+      if (!watches.length) return console.log('当前没有活跃的飞书监听。');
+      for (const w of watches) {
+        console.log(`${w.id}  (${w.as})  ${w.chat}  ->  ${w.owner}${w.chatWide ? '  [wide]' : w.p2p ? '  [p2p]' : ''}`);
+      }
+      return;
+    }
+
+    if (sub === 'status') {
+      if (rest.length !== 0) throw new Error(larkUsage);
+      const poller = readPoller(env);
+      const state = readState(env);
+      const live = state.watches.filter((w) => w.expires > Date.now());
+      const p = party(state);
+      const plan = larkAutostartPlan(env);
+      const result = {
+        running: Boolean(poller),
+        poller,
+        watches: live.length,
+        partyMembers: p.members.length,
+        autostart: autostartState(plan),
+        cli: larkCliPath(env)
+      };
+      if (json) return console.log(JSON.stringify(result));
+      console.log('Room Lark  ' + (poller ? '运行中 (PID ' + poller.pid + ')' : '未运行'));
+      console.log('lark-cli   ' + (result.cli || '未检测到'));
+      console.log('活跃监听   ' + result.watches + ' 个');
+      console.log('协作群     ' + result.partyMembers + ' 个');
+      if (result.autostart) console.log('开机自启   ' + result.autostart);
+      return;
+    }
+
+    if (sub === 'autostart') {
+      const arg = rest[0];
+      if (rest.length !== 1 || !['on', 'off'].includes(arg)) throw new Error(larkUsage);
+      const plan = larkAutostartPlan(env);
+      if (!plan) throw new Error('当前平台不支持 LaunchAgent 自启。');
+      if (arg === 'on') {
+        atomicWriteFile(plan.path, plan.content, { mode: 0o644 });
+        if (json) return console.log(JSON.stringify({ enabled: true, path: plan.path }));
+        return console.log('已开启飞书轮询器开机自启：' + plan.path);
+      }
+      let removed = false;
+      try {
+        unlinkSync(plan.path);
+        removed = true;
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      if (json) return console.log(JSON.stringify({ enabled: false, removed }));
+      return console.log(removed ? '已关闭飞书轮询器开机自启' : '未启用开机自启');
+    }
+
+    if (sub === 'stop') {
+      if (rest.length !== 0) throw new Error(larkUsage);
+      const poller = readPoller(env);
+      if (!poller) {
+        if (json) return console.log(JSON.stringify({ running: false, stopped: false }));
+        return console.log('飞书轮询器未运行。');
+      }
+      try {
+        process.kill(poller.pid, 'SIGTERM');
+      } catch {}
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && readPoller(env)) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      const stillRunning = Boolean(readPoller(env));
+      if (stillRunning) throw new Error('飞书轮询器未能及时停止');
+      if (json) return console.log(JSON.stringify({ running: false, stopped: true, pid: poller.pid }));
+      return console.log('已停止飞书轮询器 (PID ' + poller.pid + ')');
+    }
+
+    if (sub === 'unwatch') {
+      const id = rest[0];
+      if (rest.length !== 1 || !id || !MESSAGE_ID_RE.test(id)) throw new Error('需要有效的飞书消息 ID（om_...）');
+      const removed = removeWatch(id, env);
+      if (json) return console.log(JSON.stringify({ id, removed }));
+      return console.log(removed ? '已取消监听：' + id : '未找到监听：' + id);
+    }
+
+    if (sub === 'start' || sub === 'serve') {
+      if (rest.length !== 0) throw new Error(larkUsage);
+      const interval = parseInterval(values.interval);
+      if (sub === 'serve') return await serve(interval, Boolean(values.once), env);
+      const pid = await ensurePoller(interval, env);
+      if (!pid) throw new Error('启动飞书轮询器失败，请查看 ' + pollerLogPath(env));
+      if (json) return console.log(JSON.stringify({ running: true, pid, interval }));
+      return console.log('飞书轮询器已启动 (PID ' + pid + ')');
+    }
+
+    if (!['watch', 'send', 'reply'].includes(sub)) throw new Error(larkUsage);
+
+    const bin = larkCliPath(env);
+    if (!bin) throw new Error('未找到 lark-cli，请先安装并执行 lark-cli auth login');
+    const run = larkCliRunner(bin, env);
+    const owner = resolveOwner(values.to, env);
+    const ttlMs = parseTtl(values.for);
+
+    if (sub === 'watch') {
+      const id = rest[0];
+      if (rest.length !== 1 || !id || !MESSAGE_ID_RE.test(id)) throw new Error('需要有效的飞书消息 ID（om_...）');
+      const as = parseAs(values.as);
+      const result = parseLarkJson(await run(['im', '+messages-mget', '--as', as, '--message-ids', id, '--format', 'json']));
+      if (!result.ok) throw new Error(result.error.message || '查询飞书消息失败');
+      const msg = (Array.isArray(result.data.messages) ? result.data.messages : []).find((m) => m.message_id === id);
+      if (!msg || typeof msg.chat_id !== 'string' || !CHAT_ID_RE.test(msg.chat_id)) {
+        throw new Error('未找到该飞书消息或缺少 chat_id：' + id);
+      }
+      const watch = registerWatch(
+        {
+          id,
+          chat: msg.chat_id,
+          as,
+          owner,
+          ttlMs,
+          chatWide: Boolean(values.wide),
+          once: Boolean(values.once),
+          thread: typeof msg.thread_id === 'string' && THREAD_ID_RE.test(msg.thread_id) ? msg.thread_id : null,
+          position: Number.isFinite(Number(msg.message_position)) ? Number(msg.message_position) : null
+        },
+        env
+      );
+      await ensurePoller(LARK_DEFAULT_INTERVAL_S, env);
+      if (json) return console.log(JSON.stringify(watch));
+      return console.log(`已开始监听飞书消息 ${watch.id} -> ${owner}`);
+    }
+
+    // send / reply
+    if (tail.length === 0 && restPos.length === 0) throw new Error('请在 -- 后传入 lark-cli 参数');
+    if (rest.some((a) => a === '--format' || a === '--json' || a === '-q' || a === '--jq' || a.startsWith('--format=') || a.startsWith('--jq='))) {
+      throw new Error('请勿手动传入 --format/--json/-q/--jq，Room 会自动管理 JSON 输出格式');
+    }
+    const args = rest.includes('--as') ? [...rest] : ['--as', 'user', ...rest];
+    const asIdx = args.indexOf('--as');
+    const as = parseAs(args[asIdx + 1]);
+    const cmdName = sub === 'send' ? '+messages-send' : '+messages-reply';
+    const { result, parsed } = await runWithExternalFallback(run, ['im', cmdName, ...args, '--format', 'json'], env);
+    process.stdout.write(result.stdout);
+    if (result.stderr !== '') process.stderr.write(result.stderr);
+    if (!parsed.ok || result.code !== 0) {
+      process.exitCode = result.code === 0 || result.code === null ? 1 : result.code;
+      return;
+    }
+    if (args.includes('--dry-run')) return;
+    const id = String(parsed.data.message_id ?? '');
+    const chat = String(parsed.data.chat_id ?? '');
+    if (!MESSAGE_ID_RE.test(id) || !CHAT_ID_RE.test(chat)) {
+      throw new Error('lark-cli 返回中缺少 message_id 或 chat_id');
+    }
+    const sentAs = parsed.identity === 'bot' || parsed.identity === 'user' ? parsed.identity : as;
+    const watch = registerWatch(
+      { id, chat, as: sentAs, owner, ttlMs, chatWide: Boolean(values.wide), once: Boolean(values.once) },
+      env
+    );
+    await ensurePoller(LARK_DEFAULT_INTERVAL_S, env);
+    console.error(`已注册飞书回复监听 ${watch.id} -> ${owner}`);
+  } catch (error) {
+    error.roomOutputMode = mode;
+    throw error;
+  }
+}

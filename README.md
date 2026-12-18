@@ -54,7 +54,7 @@ room doctor                   # 在终端检查所选宿主的安装状态
 | 使用方式 | 运行一次 |
 | --- | --- |
 | 直接使用这份源码，已安装原生 arm64 的 Node.js 22.19 或更高版本 | `node ./bin/room.mjs skill install` |
-| 安装固定版本并指定宿主 | `sh install.sh --version v0.1.6 --agents codex,agy` |
+| 安装固定版本并指定宿主 | `sh install.sh --version v0.1.7 --agents codex,agy` |
 
 源码安装会在技能里记住本次使用的 Node 和 Room 路径，请保留这份源码。安装后让选中的宿主重新加载资源，也可以使用以下入口。
 
@@ -91,6 +91,8 @@ room doctor                   # 在终端检查所选宿主的安装状态
 `room dm` 将含 `@` 的目标解析为远端地址。本地宿主原生 ID 本身带 `@` 时，使用 `room dm --local <完整地址> <正文>` 明确指定本地投递。
 
 对尚未登记的本机会话，`room dm <宿主:完整会话ID> <正文>` 可以先停靠一条私信。接收方在自己的会话中登记后可从收件箱找回。停靠只预留私信地址，LAN 权限仍由接收会话自己登记。
+
+如本机已安装并登录 [`lark-cli`](https://github.com/larksuite/cli)，可用 `room lark send` / `reply` / `watch` / `party` 通过本机 20 秒轮询器与飞书单聊、话题和多人协作群双向联动。[飞书接入用法](docs/lark.md)
 
 ## 安装、检查和构建
 
