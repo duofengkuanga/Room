@@ -1,22 +1,24 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import { transaction } from '../../lib/sqlite.mjs';
 import { StringDecoder } from 'node:string_decoder';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { agyUsage, showAgy } from '../../lib/host-output.mjs';
 import { outputMode, singleLine } from '../../lib/terminal-output.mjs';
 import { Room } from '../../lib/room.mjs';
 import { envelope } from '../../lib/delivery.mjs';
-import { assertAllowedExecutable, assertAllowedRuntime } from '../../lib/identity.mjs';
+import { atomicWriteFile } from '../../lib/fs-store.mjs';
+import { assertAllowedExecutable, assertAllowedRuntime, stripHostSessionEnv } from '../../lib/identity.mjs';
 import { processOwnsLease, processIdentity } from '../../lib/process-owner.mjs';
 
 const self = fileURLToPath(import.meta.url);
 const address = 'agy:receiver';
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+const MAX_REPLY_ATTEMPTS = 5;
 
 function executable() {
   const paths = process.env.ROOM_AGY_BIN ? [process.env.ROOM_AGY_BIN] :
@@ -40,13 +42,17 @@ function database(directory) {
       cwd TEXT NOT NULL, status TEXT NOT NULL, stopping INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS agy_jobs (
-      message TEXT PRIMARY KEY, state TEXT NOT NULL, answer TEXT
+      message TEXT PRIMARY KEY, state TEXT NOT NULL, answer TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT
     );
     CREATE TABLE IF NOT EXISTS agy_context (
       workspace TEXT NOT NULL, peer TEXT NOT NULL, conversation TEXT NOT NULL,
       PRIMARY KEY(workspace,peer)
     );
     `);
+    const jobCols = new Set(db.prepare('PRAGMA table_info(agy_jobs)').all().map(col => col.name));
+    if (!jobCols.has('attempts')) db.exec('ALTER TABLE agy_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
+    if (!jobCols.has('last_error')) db.exec('ALTER TABLE agy_jobs ADD COLUMN last_error TEXT');
     return db;
   } catch (error) { db.close(); throw error; }
 }
@@ -116,7 +122,7 @@ function execute(binary, message, context, options, signal) {
   if (options.model) args.push('--model', options.model);
   if (context) args.push('--conversation', context);
   return new Promise((accept, reject) => {
-    const child = spawn(binary, args, { cwd: options.cwd, env: { ...process.env, ROOM_SESSION: address },
+    const child = spawn(binary, args, { cwd: options.cwd, env: stripHostSessionEnv(process.env, { ROOM_SESSION: address }),
       stdio: ['ignore', 'pipe', 'ignore'], detached: true });
     let failure;
     let bytes = 0;
@@ -155,9 +161,7 @@ function boundedReply(text, replyId, home) {
     throw new Error('Room needs a private directory for long agy results.');
   }
   const target = join(directory, replyId + '.txt');
-  const temp = join(directory, randomUUID()+'.tmp');
-  writeFileSync(temp, text, {flag:'wx', mode:0o600});
-  renameSync(temp,target);
+  atomicWriteFile(target, text, { mode: 0o600 });
   const preview = new StringDecoder('utf8').write(Buffer.from(text).subarray(0,80000));
   return preview + '\nFull result in receiver Room home: agy-results/' + replyId + '.txt';
 }
@@ -213,30 +217,47 @@ async function serve(options, onReady) {
       ingest();
       if (shutdown.signal.aborted) break;
       const job = db.prepare("SELECT * FROM agy_jobs WHERE state IN ('ready','queued') ORDER BY rowid LIMIT 1").get();
-      if (!job) { await sleep(200); continue; }
+      if (!job) { await delay(200); continue; }
       await setStatus('working');
-      const message = room.read(job.message);
-      let answer = job.answer;
-      if (job.state === 'queued') {
-        db.prepare("UPDATE agy_jobs SET state='working' WHERE message=?").run(message.id);
-        const peer = message.channel || message.sender;
-        const context = db.prepare('SELECT conversation FROM agy_context WHERE workspace=? AND peer=?').get(options.cwd,peer);
-        let result;
-        try { result = await execute(binary, message, context?.conversation, options, shutdown.signal); }
-        catch (error) { result = { text: error.message, conversation: null }; }
-        transaction(db, () => {
-          if (result.conversation) {
-            db.prepare('INSERT OR REPLACE INTO agy_context VALUES(?,?,?)').run(options.cwd, peer, result.conversation);
+      try {
+        const message = room.read(job.message);
+        let answer = job.answer;
+        if (job.state === 'queued') {
+          db.prepare("UPDATE agy_jobs SET state='working' WHERE message=?").run(message.id);
+          const peer = message.channel || message.sender;
+          const context = db.prepare('SELECT conversation FROM agy_context WHERE workspace=? AND peer=?').get(options.cwd,peer);
+          let result;
+          try { result = await execute(binary, message, context?.conversation, options, shutdown.signal); }
+          catch (error) { result = { text: error.message, conversation: null }; }
+          transaction(db, () => {
+            if (result.conversation) {
+              db.prepare('INSERT OR REPLACE INTO agy_context VALUES(?,?,?)').run(options.cwd, peer, result.conversation);
+            }
+            db.prepare("UPDATE agy_jobs SET state='ready',answer=? WHERE message=?").run(result.text,message.id);
+          });
+          answer = result.text;
+        }
+        // A stable ID allows recovery after committing the reply but before updating the job.
+        const replyId = createHash('sha256').update('room:agy:reply\0' + message.id).digest('hex');
+        try {
+          await room.reply(message.id, boundedReply(answer,replyId,room.home), replyId);
+          db.prepare("UPDATE agy_jobs SET state='done',answer=NULL,last_error=NULL WHERE message=?").run(message.id);
+        } catch (error) {
+          if (error?.stored === true) {
+            console.error('Room agy reply stored with unknown wake:', singleLine(error.message));
+            db.prepare("UPDATE agy_jobs SET state='done',answer=NULL,last_error=? WHERE message=?").run(error.message, message.id);
+          } else {
+            const attempts = (job.attempts ?? 0) + 1;
+            const nextState = attempts >= MAX_REPLY_ATTEMPTS ? 'failed' : 'ready';
+            console.error('Room agy reply failed:', singleLine(error.message));
+            db.prepare('UPDATE agy_jobs SET state=?,attempts=?,last_error=? WHERE message=?')
+              .run(nextState, attempts, error.message, message.id);
+            if (!shutdown.signal.aborted && nextState === 'ready') await delay(200);
           }
-          db.prepare("UPDATE agy_jobs SET state='ready',answer=? WHERE message=?").run(result.text,message.id);
-        });
-        answer = result.text;
+        }
+      } finally {
+        if (!shutdown.signal.aborted) await setStatus('idle');
       }
-      // A stable ID allows recovery after committing the reply but before updating the job.
-      const replyId = createHash('sha256').update('room:agy:reply\0' + message.id).digest('hex');
-      await room.reply(message.id, boundedReply(answer,replyId,room.home), replyId);
-      db.prepare("UPDATE agy_jobs SET state='done',answer=NULL WHERE message=?").run(message.id);
-      await setStatus('idle');
     }
   } finally {
     clearInterval(poll);
@@ -253,7 +274,7 @@ async function serve(options, onReady) {
 
 async function start(args) {
   const child = spawn(process.execPath, [self, 'serve', ...args], {
-    detached:true, stdio:['ignore','ignore','ignore','ipc'],
+    detached:true, env: stripHostSessionEnv(process.env), stdio:['ignore','ignore','ignore','ipc'],
   });
   return new Promise((accept, reject) => {
     const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error('agy startup timed out.')); }, 10000);
@@ -322,7 +343,7 @@ async function agyAction(command, values, onReady) {
     db.prepare('UPDATE agy_worker SET stopping=1 WHERE generation=?').run(owner.generation);
     for (let attempt=0; attempt<60; attempt++) {
       if (current(db, false)?.generation !== owner.generation) return { target:address, running:false };
-      await sleep(100);
+      await delay(100);
     }
     throw new Error('agy did not confirm shutdown.');
   } finally { db.close(); }

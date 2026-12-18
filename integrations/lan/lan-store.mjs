@@ -1,9 +1,10 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
 import { randomBytes, randomUUID } from "node:crypto";
-import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { constantTimeHexEqual, fingerprintOf, generateIdentity, identityFromPkcs8, PAIR_TOKEN_BYTES, tokenDigest } from "./lan-crypto.mjs";
+import { atomicWriteJson } from "../../lib/fs-store.mjs";
 import { acquireLock, roomHome } from "./state-lock.mjs";
 import { processOwnsLease } from '../../lib/process-owner.mjs';
 export const PEER_LABEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -47,18 +48,7 @@ function readPrivateJson(path) {
     }
 }
 function writePrivateJson(path, value, publish = renameSync) {
-    const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-    try {
-        writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, {
-            flag: "wx",
-            mode: 0o600
-        });
-        publish(tmp, path);
-    } finally{
-        try {
-            unlinkSync(tmp);
-        } catch  {}
-    }
+    atomicWriteJson(path, value, { mode: 0o600, publish, pretty: true });
 }
 function lock(name, env) {
     ensureDir(lanDir(env));

@@ -165,6 +165,7 @@ async function main() {
   requireRoomRuntime();
   const { Room } = await import('../lib/room.mjs');
   const { batchBody, wakeState } = await import('../lib/channels.mjs');
+  const { classifyDeliveryExit } = await import('../lib/delivery-sink.mjs');
   const messages = human && ['send', 'dm', 'reply', 'take', 'read', 'inbox', 'watch', 'wait', 'stats'].includes(command)
     ? await import('../lib/message-output.mjs') : null;
   const session = source(v.as);
@@ -344,7 +345,7 @@ async function main() {
       });
     }
     const wake = wakeState(result.wake ?? result.delivery);
-    const exit = wake === 'unknown' ? 3 : wake === 'failed' ? 2 : 0;
+    const exit = classifyDeliveryExit(wake);
     process.exitCode = exit;
     if (v.json)
       out({

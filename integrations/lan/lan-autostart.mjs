@@ -1,7 +1,8 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { atomicWriteFile } from "../../lib/fs-store.mjs";
 import { LAN_DAEMON_COMMAND } from "./lan-daemon.mjs";
 import { ROOM_HOME_ENV } from "./state-lock.mjs";
 export const AUTOSTART_LABEL = "com.duofengkuanga.room.lan";
@@ -13,7 +14,10 @@ export function autostartPlan(platform, selfCommand, env = process.env, home = h
     const roomHome = env[ROOM_HOME_ENV];
     if ([...selfCommand,roomHome || ""].some(part => /[\r\n\0]/.test(part))) throw new Error("Invalid autostart argument.");
     const args = [...selfCommand, LAN_DAEMON_COMMAND];
-    const envBlock = typeof roomHome === "string" && roomHome !== "" ? `  <key>EnvironmentVariables</key>\n  <dict>\n    <key>${ROOM_HOME_ENV}</key>\n    <string>${xmlEscape(roomHome)}</string>\n  </dict>\n` : "";
+    const envEntries = [];
+    if (typeof roomHome === "string" && roomHome !== "") envEntries.push([ROOM_HOME_ENV, roomHome]);
+    if (typeof env.PATH === "string" && env.PATH !== "" && !/[\r\n\0]/.test(env.PATH)) envEntries.push(["PATH", env.PATH]);
+    const envBlock = envEntries.length ? `  <key>EnvironmentVariables</key>\n  <dict>\n${envEntries.map(([k, v]) => `    <key>${xmlEscape(k)}</key>\n    <string>${xmlEscape(v)}</string>`).join("\n")}\n  </dict>\n` : "";
     const content = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -40,10 +44,7 @@ ${envBlock}  <key>RunAtLoad</key>
     };
 }
 export function enableAutostart(plan) {
-    mkdirSync(dirname(plan.path), {
-        recursive: true
-    });
-    writeFileSync(plan.path, plan.content, {
+    atomicWriteFile(plan.path, plan.content, {
         mode: 0o644
     });
     return plan.path;

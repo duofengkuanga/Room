@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
-import { address, assertAllowedExecutable, assertAllowedRuntime } from '../lib/identity.mjs';
+import { address, assertAllowedExecutable, assertAllowedRuntime, stripHostSessionEnv } from '../lib/identity.mjs';
 import { Room } from '../lib/room.mjs';
 import { envelope } from '../lib/delivery.mjs';
 
@@ -28,7 +28,7 @@ async function command(home, session, args, extra = {}, expectedCode = 0) {
   let code = 0;
   try {
     const result = await run(process.execPath, [cli, ...args], {
-      env: { ...process.env, CODEX_THREAD_ID: '', ROOM_HOME: home, ROOM_SESSION: session, ...extra },
+      env: stripHostSessionEnv(process.env, { ROOM_HOME: home, ROOM_SESSION: session, ...extra }),
     });
     output = result.stdout;
   } catch (error) {

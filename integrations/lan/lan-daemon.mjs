@@ -10,6 +10,7 @@ import { PAIR_TOKEN_BYTES } from "./lan-crypto.mjs";
 import { acceptSecure, formatHostPort } from "./lan-wire.mjs";
 import { handleLanDm, lanWhoEntries } from "./bridge.mjs";
 import { processIdentity } from '../../lib/process-owner.mjs';
+import { HOST_SESSION_ENV_KEYS } from '../../lib/identity.mjs';
 import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { lanDir } from "./lan-store.mjs";
@@ -21,10 +22,7 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const UNPAIRED_REQUEST_TIMEOUT_MS = 5_000;
 const SOCKET_IDLE_MS = 90_000;
 const LOG_ROTATE_BYTES = 1024 * 1024;
-export const LAN_DAEMON_ENV_STRIP = [
-    "CODEX_THREAD_ID",
-    "ROOM_SESSION"
-];
+export const LAN_DAEMON_ENV_STRIP = [...HOST_SESSION_ENV_KEYS];
 export function handleLanPair(req, client, config, identity, env = process.env) {
     if (client.fingerprint === identity.fingerprint) return {
         ok: false,

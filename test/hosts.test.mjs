@@ -12,6 +12,7 @@ import test from 'node:test';
 import openCode from '../integrations/hosts/opencode.mjs';
 import { Room } from '../lib/room.mjs';
 import { agyHook } from '../integrations/hosts/agy-hooks.mjs';
+import { stripHostSessionEnv } from '../lib/identity.mjs';
 
 const run = promisify(execFile);
 async function eventually(fn) {
@@ -26,9 +27,12 @@ async function eventually(fn) {
 test('Antigravity official hooks bind the actual window and keep peer text out of system notices', async t => {
   const home = mkdtempSync(join(tmpdir(),'room-agy-window-'));
   const previous = process.env.ROOM_HOME;
+  const previousAgy = process.env.ANTIGRAVITY_CONVERSATION_ID;
   process.env.ROOM_HOME = home;
+  delete process.env.ANTIGRAVITY_CONVERSATION_ID;
   t.after(() => {
     if (previous === undefined) delete process.env.ROOM_HOME; else process.env.ROOM_HOME = previous;
+    if (previousAgy === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID; else process.env.ANTIGRAVITY_CONVERSATION_ID = previousAgy;
     rmSync(home,{recursive:true,force:true});
   });
   const conversationId = '11111111-1111-4111-8111-111111111111';
@@ -187,7 +191,7 @@ test('opt-in agy executes serial CLI turns, preserves a conversation, replies to
   ].join('\n'),{mode:0o700});
   const log=join(home,'calls.jsonl');
   const pidfile=join(home,'fixture-pids.json');
-  const env={...process.env,ROOM_HOME:home,ROOM_AGY_BIN:bin,ROOM_FAKE_LOG:log,ROOM_FAKE_PIDS:pidfile};
+  const env=stripHostSessionEnv(process.env,{ROOM_HOME:home,ROOM_AGY_BIN:bin,ROOM_FAKE_LOG:log,ROOM_FAKE_PIDS:pidfile});
   const cmd=async(...args)=>JSON.parse((await run(process.execPath,[worker,...args],{env})).stdout);
   let caller = new Room('test:caller',home);
   let pid;

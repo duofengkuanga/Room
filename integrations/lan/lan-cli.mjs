@@ -1,7 +1,8 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from "node:path";
+import { atomicWriteFile } from "../../lib/fs-store.mjs";
 import { lanMessages } from "./i18n-lan.mjs";
 import { encodePairingCode, fingerprintDigest, formatSas, shortFingerprint } from "./lan-crypto.mjs";
 import { LAN_DAEMON_COMMAND, LAN_DAEMON_ENV_STRIP } from "./lan-daemon.mjs";
@@ -173,7 +174,7 @@ async function lanDown(ctx) {
     if (state === null) {
         return report(ctx, {running:false, stopped:false}, L.downNotRunning);
     }
-    writeFileSync(join(lanDir(), "stop-" + state.pid), state.started_at, {
+    atomicWriteFile(join(lanDir(), "stop-" + state.pid), state.started_at, {
         mode: 0o600
     });
     const deadline = Date.now() + 3000;

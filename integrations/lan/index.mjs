@@ -4,6 +4,7 @@ import { basename } from 'node:path';
 import { outputMode } from '../../lib/terminal-output.mjs';
 import { Room } from '../../lib/room.mjs';
 import { wakeState } from '../../lib/channels.mjs';
+import { committedReceipt, REMOTE_RECEIPT_PREFIX, remoteResult } from '../../lib/delivery-sink.mjs';
 import { assertAllowedHost, assertAllowedRuntime } from '../../lib/identity.mjs';
 import { version } from '../../lib/maintenance.mjs';
 import { cmdLan, lanWhoJson } from './lan-cli.mjs';
@@ -46,29 +47,8 @@ function split(target) {
   return { to: target.slice(0, at), peer: target.slice(at + 1).toLowerCase() };
 }
 
-const receiptPrefix = 'Remote commit confirmed: ';
-
-function committedReceipt(value) {
-  return value && (value.stored === undefined || value.stored === true) &&
-    ['stored','submitted','queued','skipped','deferred','parked','unavailable','unknown'].includes(value.delivery) &&
-    typeof value.channel === 'string' && /^dm-[\da-f]{40}$/.test(value.channel) &&
-    Number.isSafeInteger(value.seq) && value.seq >= 1;
-}
-
-export function remoteResult(result) {
-  let receipt = null;
-  if (result.detail?.startsWith(receiptPrefix)) {
-    try {
-      const saved = JSON.parse(result.detail.slice(receiptPrefix.length));
-      if (committedReceipt(saved)) receipt = saved;
-    } catch { /* An incomplete local receipt cannot establish a remote commit. */ }
-  }
-  const stored = receipt ? true : result.delivery === 'unavailable' && !result.detail?.startsWith(receiptPrefix) ? false : null;
-  const delivery = receipt?.delivery ?? result.delivery;
-  const wake = stored === null ? 'unknown' : wakeState(delivery);
-  return { ...result, local_channel:result.channel, local_seq:result.seq, channel:receipt?.channel ?? null,
-    seq:receipt?.seq ?? null, remote: true, remote_stored: stored, stored, wake };
-}
+const receiptPrefix = REMOTE_RECEIPT_PREFIX;
+export { remoteResult };
 
 function conflict(prior) {
   const existing = prior.recipient.startsWith('lan:') ? remoteResult(prior) : { ...prior, stored:true };
