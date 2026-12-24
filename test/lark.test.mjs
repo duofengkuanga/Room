@@ -637,3 +637,55 @@ test('party send resolves +chat-members-list with progress prefix and uses --con
   assert.ok(sends[0].includes('--text') && sends[0].includes('<at user_id="ou_zw">张唯</at> 你好'));
   assert.ok(sends[1].includes('--content') && sends[1].includes(JSON.stringify({ text: '@nobody 你好' })));
 });
+
+test('serve auto-reacts with OnIt emoji on delivered messages and respects ROOM_LARK_ACK_EMOJI=off', async t => {
+  const env = makeTempEnv(t);
+  const callsLog = join(env.HOME, 'react-calls.jsonl');
+  const fakeCli = join(env.HOME, 'lark-cli');
+  writeFileSync(
+    fakeCli,
+    [
+      '#!' + process.execPath,
+      "const fs = require('node:fs');",
+      'const args = process.argv.slice(2);',
+      "fs.appendFileSync(process.env.REACT_CALLS, JSON.stringify(args) + '\\n');",
+      "if (args[0] === 'auth') { console.log(JSON.stringify({ appId: 'cli_r', identities: { user: { openId: 'ou_me' } } })); process.exit(0); }",
+      "if (args.slice(0, 3).join(' ') === 'im chats get') { console.log(JSON.stringify({ ok: true, data: { name: 'test1' } })); process.exit(0); }",
+      "if (args[1] === '+chat-messages-list') {",
+      "  const desc = args.includes('desc');",
+      "  const messages = desc ? [{ message_id: 'om_init', message_position: 1 }] : [{ message_id: 'om_ping1', message_position: 2, sender: { id: 'ou_zw', name: '张唯', sender_type: 'user' }, content: '在吗' }];",
+      '  console.log(JSON.stringify({ ok: true, data: { has_more: false, messages } }));',
+      '  process.exit(0);',
+      '}',
+      "if (args.slice(0, 3).join(' ') === 'im reactions create') { console.log(JSON.stringify({ ok: true, data: { reaction_id: 'r_1' } })); process.exit(0); }",
+      'console.log(JSON.stringify({ ok: true, data: {} }));'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  const cliEnv = { ...env, ROOM_LARK_CLI: fakeCli, REACT_CALLS: callsLog };
+  const target = new Room('sample:worker', cliEnv.ROOM_HOME);
+  target.close();
+
+  await run(process.execPath, [cli, 'lark', 'party', 'join', 'oc_r1', '--to', 'sample:worker', '--all', '--json'], { env: cliEnv });
+  await run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv }).catch(() => {});
+
+  // Default: OnIt emoji reaction added after delivery
+  await run(process.execPath, [cli, 'lark', 'serve', '--once'], { env: cliEnv });
+  const calls1 = readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const reacts1 = calls1.filter((c) => c.slice(0, 3).join(' ') === 'im reactions create');
+  assert.equal(reacts1.length, 1);
+  assert.ok(reacts1[0].includes(JSON.stringify({ message_id: 'om_ping1' })));
+  assert.ok(reacts1[0].includes(JSON.stringify({ reaction_type: { emoji_type: 'OnIt' } })));
+
+  // Opt-out via ROOM_LARK_ACK_EMOJI=off
+  const env2 = makeTempEnv(t);
+  const callsLog2 = join(env2.HOME, 'react-calls-off.jsonl');
+  const cliEnv2 = { ...env2, ROOM_LARK_CLI: fakeCli, REACT_CALLS: callsLog2, ROOM_LARK_ACK_EMOJI: 'off' };
+  const target2 = new Room('sample:worker', cliEnv2.ROOM_HOME);
+  target2.close();
+  await run(process.execPath, [cli, 'lark', 'party', 'join', 'oc_r2', '--to', 'sample:worker', '--all', '--json'], { env: cliEnv2 });
+  await run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv2 }).catch(() => {});
+  await run(process.execPath, [cli, 'lark', 'serve', '--once'], { env: cliEnv2 });
+  const calls2 = readFileSync(callsLog2, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(calls2.filter((c) => c.slice(0, 3).join(' ') === 'im reactions create').length, 0);
+});

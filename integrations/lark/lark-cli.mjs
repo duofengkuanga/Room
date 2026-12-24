@@ -59,6 +59,8 @@ import {
 
 const OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,200}$/;
 const DURATION_RE = /^(\d{1,4})(m|h|d)$/;
+const EMOJI_RE = /^[A-Za-z0-9_]{1,64}$/;
+const DEFAULT_ACK_EMOJI = 'OnIt';
 const UNIT = { m: 60_000, h: 3_600_000, d: 86_400_000 };
 const IDLE_EXIT_MS = 30 * 60_000;
 const AUTOSTART_LABEL = 'com.duofengkuanga.room.lark';
@@ -169,6 +171,9 @@ export function larkAutostartPlan(env = process.env, home = homedir()) {
   const envEntries = [];
   if (typeof env.ROOM_HOME === 'string' && env.ROOM_HOME !== '') envEntries.push(['ROOM_HOME', env.ROOM_HOME]);
   if (profile) envEntries.push(['ROOM_LARK_PROFILE', profile]);
+  if (typeof env.ROOM_LARK_ACK_EMOJI === 'string' && env.ROOM_LARK_ACK_EMOJI.trim() !== '') {
+    envEntries.push(['ROOM_LARK_ACK_EMOJI', env.ROOM_LARK_ACK_EMOJI.trim()]);
+  }
   if (typeof env.PATH === 'string' && env.PATH !== '' && !/[\r\n\0]/.test(env.PATH)) envEntries.push(['PATH', env.PATH]);
   const envBlock = envEntries.length
     ? `  <key>EnvironmentVariables</key>\n  <dict>\n${envEntries.map(([k, v]) => `    <key>${xmlEscape(k)}</key>\n    <string>${xmlEscape(v)}</string>`).join('\n')}\n  </dict>\n`
@@ -361,6 +366,14 @@ async function runWithExternalFallback(run, args, env) {
   return { result: primary, parsed: parsedPrimary, usedExt: false };
 }
 
+function resolveAckEmoji(env = process.env) {
+  const raw = env?.ROOM_LARK_ACK_EMOJI;
+  if (typeof raw !== 'string' || raw.trim() === '') return DEFAULT_ACK_EMOJI;
+  const val = raw.trim();
+  if (/^(?:none|off|false|0)$/i.test(val)) return null;
+  return EMOJI_RE.test(val) ? val : DEFAULT_ACK_EMOJI;
+}
+
 async function serve(interval, once, env = process.env) {
   const bin = larkCliPath(env);
   if (!bin) throw new Error('未找到 lark-cli，请先安装并执行 lark-cli auth login');
@@ -391,6 +404,30 @@ async function serve(interval, once, env = process.env) {
 
   try {
     const ids = await selfIds(run);
+    const ackEmoji = resolveAckEmoji(env);
+    const react = ackEmoji
+      ? async (messageId, as = 'user') => {
+          if (!MESSAGE_ID_RE.test(String(messageId))) return;
+          const parsed = parseLarkJson(
+            await run([
+              'im',
+              'reactions',
+              'create',
+              '--as',
+              as,
+              '--params',
+              JSON.stringify({ message_id: String(messageId) }),
+              '--data',
+              JSON.stringify({ reaction_type: { emoji_type: ackEmoji } }),
+              '--format',
+              'json'
+            ])
+          );
+          if (!parsed.ok) {
+            appendPollerLog(`react ${messageId} (${ackEmoji}) failed: ${parsed.error?.message || parsed.error?.type}`, env);
+          }
+        }
+      : undefined;
     for (;;) {
       const deliver = async (owner, note) => {
         const res = await runRoomDm(owner, note, env);
@@ -401,6 +438,7 @@ async function serve(interval, once, env = process.env) {
         env,
         run,
         deliver,
+        react,
         now: () => Date.now(),
         log: (line) => appendPollerLog(line, env),
         selfIds: ids
@@ -409,6 +447,7 @@ async function serve(interval, once, env = process.env) {
         env,
         run,
         deliver,
+        react,
         now: () => Date.now(),
         log: (line) => appendPollerLog(line, env),
         selfUser: ids.user

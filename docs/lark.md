@@ -38,6 +38,7 @@ room lark autostart on|off
 ```
 
 - 无活跃监听且无协作群时，轮询器会在 30 分钟后自动退出；下次 `send` / `watch` / `party join` 时自动拉起。
+- 轮询器成功将飞书消息投递给 Room 会话后，会自动给原消息贴一个 `OnIt`（「在看了」）表情反应作为即时回执；可用 `ROOM_LARK_ACK_EMOJI` 修改表情（如 `OK`）或设为 `off` 关闭。
 
 ## 多账号 Profile 隔离
 
