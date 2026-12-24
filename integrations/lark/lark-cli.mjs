@@ -637,11 +637,18 @@ async function handleParty(rest, flags, json, env) {
   let text = body;
   if (!flags['as-is']) {
     const membersRes = parseLarkJson(
-      await run(['im', 'chats-members', 'list', '--as', 'user', '--params', JSON.stringify({ chat_id: chat }), '--format', 'json'])
+      await run(['im', '+chat-members-list', '--chat-id', chat, '--as', 'user', '--page-all', '--format', 'json'])
     );
-    const users = membersRes.ok && Array.isArray(membersRes.data.items)
-      ? membersRes.data.items.map((u) => ({ id: String(u.member_id ?? u.open_id ?? ''), name: String(u.name ?? '') })).filter((u) => u.id && u.name)
+    const rawMembers = membersRes.ok
+      ? Array.isArray(membersRes.data.users)
+        ? membersRes.data.users
+        : Array.isArray(membersRes.data.items)
+          ? membersRes.data.items
+          : []
       : [];
+    const users = rawMembers
+      .map((u) => ({ id: String(u.member_id ?? u.open_id ?? ''), name: String(u.name ?? '') }))
+      .filter((u) => u.id && u.name);
     const mentioned = withMentions(body, users);
     if (!mentioned.ok) {
       throw new Error(`群内存在多个同名成员 @${mentioned.name}，请改用 @ou_... 精确指定`);
@@ -654,9 +661,10 @@ async function handleParty(rest, flags, json, env) {
     throw new Error(`已达到连发保护上限（${budget.count}/${LOOP_LIMIT}）。请由本人发言或运行 room lark party resume ${chat} 后继续`);
   }
 
+  const textArgs = text.startsWith('@') || text === '-' ? ['--content', JSON.stringify({ text })] : ['--text', text];
   const sendArgs = flags['reply-to']
-    ? ['im', '+messages-reply', '--as', 'user', '--message-id', flags['reply-to'], '--text', text, '--format', 'json']
-    : ['im', '+messages-send', '--as', 'user', '--chat-id', chat, '--text', text, '--format', 'json'];
+    ? ['im', '+messages-reply', '--as', 'user', '--message-id', flags['reply-to'], ...textArgs, '--format', 'json']
+    : ['im', '+messages-send', '--as', 'user', '--chat-id', chat, ...textArgs, '--format', 'json'];
 
   const { result, parsed } = await runWithExternalFallback(run, sendArgs, env);
   if (!parsed.ok || result.code !== 0) {

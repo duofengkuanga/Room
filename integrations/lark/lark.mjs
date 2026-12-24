@@ -122,6 +122,13 @@ export function updateState(env, fn) {
 export function parseLarkJson(result) {
   const raw = (result?.stdout ?? '').trim();
   const candidates = raw ? [raw, ...raw.split('\n').reverse()] : [];
+  if (raw) {
+    const jsonStart = raw.search(/(?:^|\n)\{/);
+    if (jsonStart >= 0) {
+      const slice = raw.slice(raw[jsonStart] === '\n' ? jsonStart + 1 : jsonStart).trim();
+      if (slice && slice !== raw) candidates.push(slice);
+    }
+  }
   for (const line of candidates) {
     let parsed;
     try {

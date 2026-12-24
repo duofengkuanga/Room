@@ -337,7 +337,7 @@ test('end-to-end room lark send, external fallback, serve --once wake, and party
       "if (args[1] === '+messages-mget') { console.log(JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_sent1', chat_id: 'oc_chat1', message_position: 1 }] } })); process.exit(0); }",
       "if (args.slice(0, 3).join(' ') === 'im chats get') { console.log(JSON.stringify({ ok: true, data: { chat_mode: 'p2p', name: 'TestGroup' } })); process.exit(0); }",
       "if (args[1] === '+chat-messages-list') { console.log(JSON.stringify({ ok: true, data: { has_more: false, messages: [{ message_id: 'om_reply1', message_position: 2, sender: { id: 'ou_bob', name: 'Bob', sender_type: 'user', tenant_key: 't_1' }, content: 'LGTM from Feishu' }] } })); process.exit(0); }",
-      "if (args[1] === 'chats-members') { console.log(JSON.stringify({ ok: true, data: { items: [{ open_id: 'ou_bob', name: 'Bob' }] } })); process.exit(0); }",
+      "if (args[1] === '+chat-members-list') { console.log('[page 1] fetching...\\n' + JSON.stringify({ ok: true, data: { users: [{ member_id: 'ou_bob', name: 'Bob' }] } }, null, 2)); process.exit(0); }",
       "console.log(JSON.stringify({ ok: true, data: {} }));"
     ].join('\n'),
     { mode: 0o700 }
@@ -591,4 +591,49 @@ test('per-profile isolation separates state.json, pollers, and pins --profile on
     () => run(process.execPath, [cli, 'lark', '--profile', '../evil', 'status'], { env: cliEnv }),
     /无效的飞书 Profile 名称/
   );
+});
+
+test('party send resolves +chat-members-list with progress prefix and uses --content for leading @ or -', async t => {
+  const env = makeTempEnv(t);
+  const callsLog = join(env.HOME, 'send-calls.jsonl');
+  const fakeCli = join(env.HOME, 'lark-cli');
+  writeFileSync(
+    fakeCli,
+    [
+      '#!' + process.execPath,
+      "const fs = require('node:fs');",
+      'const args = process.argv.slice(2);',
+      "fs.appendFileSync(process.env.SEND_CALLS, JSON.stringify(args) + '\\n');",
+      "if (args[0] === 'auth') { console.log(JSON.stringify({ appId: 'cli_t', identities: { user: { openId: 'ou_me' } } })); process.exit(0); }",
+      "if (args.slice(0, 3).join(' ') === 'im chats get') { console.log(JSON.stringify({ ok: true, data: { name: 'test1' } })); process.exit(0); }",
+      "if (args[1] === '+chat-messages-list') { console.log(JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_0', message_position: 1 }] } })); process.exit(0); }",
+      "if (args[1] === '+chat-members-list') {",
+      "  console.log('[page 1] fetching...\\nFound 1 user(s) and 0 bot(s)\\n' + JSON.stringify({ ok: true, data: { users: [{ member_id: 'ou_zw', name: '张唯' }] } }, null, 2));",
+      '  process.exit(0);',
+      '}',
+      "if (args[1] === '+messages-send' || args[1] === '+messages-reply') {",
+      "  console.log(JSON.stringify({ ok: true, identity: 'user', data: { message_id: 'om_sent_ok', chat_id: 'oc_t1' } }));",
+      '  process.exit(0);',
+      '}',
+      'console.log(JSON.stringify({ ok: true, data: {} }));'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  const cliEnv = { ...env, ROOM_LARK_CLI: fakeCli, SEND_CALLS: callsLog };
+  const target = new Room('sample:worker', cliEnv.ROOM_HOME);
+  target.close();
+
+  await run(process.execPath, [cli, 'lark', 'party', 'join', 'oc_t1', '--to', 'sample:worker', '--json'], { env: cliEnv });
+  await run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv }).catch(() => {});
+
+  // Known member @张唯 -> converted to <at user_id="ou_zw">张唯</at>, passed via --text
+  await run(process.execPath, [cli, 'lark', 'party', 'send', 'oc_t1', '--json', '--', '@张唯 你好'], { env: cliEnv });
+  // Unknown leading @nobody -> stays leading '@', must be sent via --content JSON to avoid lark-cli @file parsing
+  await run(process.execPath, [cli, 'lark', 'party', 'send', 'oc_t1', '--json', '--', '@nobody 你好'], { env: cliEnv });
+
+  const calls = readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const sends = calls.filter((c) => c[1] === '+messages-send');
+  assert.equal(sends.length, 2);
+  assert.ok(sends[0].includes('--text') && sends[0].includes('<at user_id="ou_zw">张唯</at> 你好'));
+  assert.ok(sends[1].includes('--content') && sends[1].includes(JSON.stringify({ text: '@nobody 你好' })));
 });
