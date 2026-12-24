@@ -90,7 +90,7 @@ async function main() {
   if (raw[0] === 'help') return showHelp(raw.slice(1).find(arg => !arg.startsWith('-')), errorMode === 'json');
   // Subcommands use their own parsers. Leave literal arguments after -- in place.
   const leading = raw.findIndex(arg => !['--json', '--human', '--verbose'].includes(arg));
-  if (leading > 0 && ['agy', 'cmux', 'lan', 'lark'].includes(raw[leading])) {
+  if (leading > 0 && ['agy', 'cmux', 'gate', 'lan', 'lark'].includes(raw[leading])) {
     const display = raw.splice(0, leading);
     const stop = raw.indexOf('--');
     raw.splice(stop < 0 ? raw.length : stop, 0, ...display);
@@ -105,6 +105,10 @@ async function main() {
   if (raw[0] === 'lan') {
     const { lanCommand } = await import('../integrations/lan/index.mjs');
     return lanCommand(raw.slice(1));
+  }
+  if (raw[0] === 'gate') {
+    const { gateCommand } = await import('../lib/gate.mjs');
+    return gateCommand(raw.slice(1));
   }
   if (raw[0] === 'lark') {
     const { larkCommand } = await import('../integrations/lark/index.mjs');

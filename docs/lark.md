@@ -53,6 +53,30 @@ room lark --profile orgQL status    # 也可显式指定某个 profile（或设�
 - 每个 profile 拥有独立的后台轮询器与 LaunchAgent，调用 `lark-cli` 时自动固定 `--profile <profile>`，切换默认 profile 不会串号，也支持多账号并行监听。
 - 若本机 `lark-cli` 未启用 profile，自动回退到 `~/.room/lark/`。
 
+## 个人 Bot 指挥台与聚合待办审批卡（统一融合在 `room lark start`）
+
+启用个人 Bot 指挥台后，同一个 `room lark start` 后台进程会**同时运行**：
+- 原有 HTTP 20 秒轮询（同事单聊 / 协作群）；
+- 两条 `lark-cli event consume` 出站 WebSocket 长连接（`im.message.receive_v1` + `card.action.trigger`），无需公网服务器，下班后用手机 5G 也能实时收发。
+
+```sh
+# 1. 为当前 profile 启用个人 Bot 指挥台并绑定默认接单会话
+room lark hub on --to <会话别名或地址>
+room lark hub status
+room lark hub off
+
+# 2. 为 agy 安装人工介入钩子（仅拦截 ask_question 与 BypassSandbox 提权命令）
+room gate install agy
+room gate list
+
+# 3. 任意 Agent 也可主动向飞书待办卡发起提问并等待回复
+room gate request --kind question --title "选择实现方案" --options "方案A,方案B" --wait
+```
+
+- **单张聚合待办卡**：所有 `pending` 的审批与提问自动汇总在个人 Bot 单聊的 1 张 Card 2.0 卡片中，不设超时自动过期（跨 14 天自动续卡）；点按钮 1 秒内放行并原地更新卡片，也支持直接引用卡片回复自由文本（如 `G-1 改成跳登录页`）。
+- **单聊直接发需求**：直接给个人 Bot 发消息会转发到默认接单会话；消息前加 `#<会话别名>` 可定向派给指定工程会话。
+- **Codex 对接设计**：详见 [docs/lark-gate-codex.md](lark-gate-codex.md)。
+
 ## 多人协作群（`room lark party`）
 
 ```sh

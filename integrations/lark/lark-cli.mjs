@@ -14,6 +14,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { atomicWriteFile, atomicWriteJson, safeUpdateJsonFile } from '../../lib/fs-store.mjs';
+import { listInterventions } from '../../lib/gate.mjs';
 import { assertAllowedHost, assertAllowedRuntime, currentSession, stripHostSessionEnv } from '../../lib/identity.mjs';
 import { processIdentity, processOwnsLease } from '../../lib/process-owner.mjs';
 import { Room } from '../../lib/room.mjs';
@@ -56,6 +57,7 @@ import {
   sendCount,
   withMentions
 } from './party.mjs';
+import { configureHub, hubState, startHubController } from './hub.mjs';
 
 const OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,200}$/;
 const DURATION_RE = /^(\d{1,4})(m|h|d)$/;
@@ -75,6 +77,7 @@ export const larkUsage = [
   '  watch <om_id> [--to 会话] [--for 24h] [--as user|bot] [--wide] [--once]',
   '  unwatch <om_id>  |  list [--json] [--verbose]',
   '  start [--interval 20]  |  serve [--interval 20] [--once]  |  stop  |  status [--json]',
+  '  hub on [--to 会话] [--owner ou_...]  |  hub off  |  hub status [--json]',
   '  autostart on|off',
   '  hook [install|uninstall]',
   '  party join <oc_id> [--to 会话] [--keep] [--mention-only] [--all]',
@@ -402,9 +405,15 @@ async function serve(interval, once, env = process.env) {
   process.once('SIGINT', stop);
   let lastBusy = Date.now();
 
+  let hubController = null;
   try {
     const ids = await selfIds(run);
     const ackEmoji = resolveAckEmoji(env);
+    const deliver = async (owner, note) => {
+      const res = await runRoomDm(owner, note, env);
+      noteWake(env, owner, res.wake, Date.now());
+      return res.code;
+    };
     const react = ackEmoji
       ? async (messageId, as = 'user') => {
           if (!MESSAGE_ID_RE.test(String(messageId))) return;
@@ -428,12 +437,18 @@ async function serve(interval, once, env = process.env) {
           }
         }
       : undefined;
+
+    if (!once && hubState(readState(env)).enabled === true) {
+      hubController = startHubController({
+        bin,
+        env,
+        run,
+        deliver,
+        log: (line) => appendPollerLog(line, env)
+      });
+    }
+
     for (;;) {
-      const deliver = async (owner, note) => {
-        const res = await runRoomDm(owner, note, env);
-        noteWake(env, owner, res.wake, Date.now());
-        return res.code;
-      };
       const poll = await pollOnce({
         env,
         run,
@@ -458,10 +473,11 @@ async function serve(interval, once, env = process.env) {
       else delete record.lastError;
       writePoller(record, env);
 
-      if (poll.watches > 0 || partyReport.members > 0) lastBusy = Date.now();
+      const hubActive = hubState(readState(env)).enabled === true;
+      if (poll.watches > 0 || partyReport.members > 0 || hubActive) lastBusy = Date.now();
       if (once || stopped) break;
       if (Date.now() - lastBusy > IDLE_EXIT_MS) {
-        appendPollerLog('no active watches or party groups for 30m; exiting', env);
+        appendPollerLog('no active watches, party groups, or hub for 30m; exiting', env);
         break;
       }
       await new Promise((resolve) => {
@@ -480,6 +496,7 @@ async function serve(interval, once, env = process.env) {
       if (stopped) break;
     }
   } finally {
+    hubController?.stop();
     process.off('SIGTERM', stop);
     process.off('SIGINT', stop);
     try {
@@ -487,6 +504,100 @@ async function serve(interval, once, env = process.env) {
       if (cur && cur.pid === process.pid) unlinkSync(pollerPath(env));
     } catch {}
   }
+}
+
+async function stopPollerIfRunning(env) {
+  const poller = readPoller(env);
+  if (!poller) return null;
+  try {
+    process.kill(poller.pid, 'SIGTERM');
+  } catch {}
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && readPoller(env)) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return poller.pid;
+}
+
+async function handleHub(rest, flags, json, env) {
+  const sub = rest[0] || 'status';
+  if (!['on', 'off', 'status'].includes(sub) || rest.length > 1) {
+    throw new Error(larkUsage);
+  }
+  const activeProfile = larkProfile(env);
+  const profileTag = activeProfile ? ` (${singleLine(activeProfile)})` : '';
+
+  if (sub === 'status') {
+    const h = hubState(readState(env));
+    const poller = readPoller(env);
+    let pending = 0;
+    try {
+      pending = listInterventions({ all: false }, env).length;
+    } catch {}
+    const out = {
+      profile: activeProfile,
+      running: Boolean(poller),
+      pid: poller?.pid ?? null,
+      enabled: h.enabled,
+      ownerOpenId: h.ownerOpenId,
+      target: h.target,
+      chatId: h.chatId,
+      cardMessageId: h.cardMessageId,
+      pendingInterventions: pending
+    };
+    if (json) return console.log(JSON.stringify(out));
+    const labels = loadSessionLabels(env);
+    console.log(`Bot 指挥台${profileTag}  ${h.enabled ? '已启用' : '未启用'}`);
+    if (h.ownerOpenId) console.log(`本人 ID     ${singleLine(h.ownerOpenId)}`);
+    if (h.target) console.log(`默认接单    ${formatOwner(h.target, labels)}`);
+    console.log(`守护进程    ${poller ? '运行中 (PID ' + poller.pid + ')' : '未运行'}`);
+    console.log(`待办审批    ${pending} 项`);
+    if (h.cardMessageId) console.log(`当前待办卡  ${singleLine(h.cardMessageId)}`);
+    return;
+  }
+
+  if (sub === 'off') {
+    const updated = configureHub({ enabled: false }, env);
+    const prevPid = await stopPollerIfRunning(env);
+    const st = readState(env);
+    const hasHttp = st.watches.some((w) => w.expires > Date.now()) || party(st).members.length > 0;
+    const nextPid = prevPid && hasHttp ? await ensurePoller(LARK_DEFAULT_INTERVAL_S, env) : null;
+    if (json) return console.log(JSON.stringify({ enabled: false, profile: activeProfile, hub: updated, restartedPid: nextPid }));
+    return console.log(`已关闭 Bot 指挥台${profileTag}${nextPid ? `（已保留 HTTP 轮询 PID ${nextPid}）` : ''}`);
+  }
+
+  // hub on
+  const bin = larkCliPath(env);
+  if (!bin) throw new Error('未找到 lark-cli，请先安装并执行 lark-cli auth login');
+  const run = larkCliRunner(bin, env);
+  const existing = hubState(readState(env));
+  let ownerOpenId = typeof flags.owner === 'string' && flags.owner.trim() ? flags.owner.trim() : existing.ownerOpenId;
+  if (!ownerOpenId) {
+    const ids = await selfIds(run);
+    ownerOpenId = ids.user ?? null;
+  }
+  if (!ownerOpenId) {
+    throw new Error('未能识别本人 open_id，请先执行 lark-cli auth login 或传入 --owner ou_...');
+  }
+  let target = existing.target;
+  if (flags.to !== undefined) {
+    target = resolveOwner(flags.to, env);
+  } else if (!target) {
+    try {
+      target = resolveOwner(undefined, env);
+    } catch {
+      target = null;
+    }
+  }
+  const updated = configureHub({ enabled: true, ownerOpenId, target }, env);
+  await stopPollerIfRunning(env);
+  const pid = await ensurePoller(LARK_DEFAULT_INTERVAL_S, env);
+  if (!pid) throw new Error('启动飞书统一守护进程失败，请查看 ' + pollerLogPath(env));
+  if (json) return console.log(JSON.stringify({ enabled: true, profile: activeProfile, pid, hub: updated }));
+  const labels = loadSessionLabels(env);
+  console.log(`已启用 Bot 指挥台${profileTag} (PID ${pid})`);
+  console.log(`  本人 ID   ${singleLine(ownerOpenId)}`);
+  if (target) console.log(`  默认接单  ${formatOwner(target, labels)}`);
 }
 
 function larkHookCommand(env = process.env) {
@@ -738,6 +849,7 @@ export async function larkCommand(argv, env = process.env) {
     options: {
       profile: { type: 'string' },
       to: { type: 'string' },
+      owner: { type: 'string' },
       for: { type: 'string' },
       as: { type: 'string' },
       interval: { type: 'string' },
@@ -775,6 +887,7 @@ export async function larkCommand(argv, env = process.env) {
     const profileTag = activeProfile ? ` (${singleLine(activeProfile)})` : '';
 
     if (sub === 'party') return await handleParty(rest, values, json, scopedEnv);
+    if (sub === 'hub') return await handleHub(rest, values, json, scopedEnv);
 
     if (sub === 'list') {
       if (rest.length !== 0) throw new Error(larkUsage);
@@ -800,19 +913,29 @@ export async function larkCommand(argv, env = process.env) {
       const state = readState(scopedEnv);
       const live = state.watches.filter((w) => w.expires > Date.now());
       const p = party(state);
+      const h = hubState(state);
       const plan = larkAutostartPlan(scopedEnv);
+      let pendingInterventions = 0;
+      try {
+        pendingInterventions = listInterventions({ all: false }, scopedEnv).length;
+      } catch {}
       const result = {
         running: Boolean(poller),
         profile: activeProfile,
         poller,
+        hub: { enabled: h.enabled, ownerOpenId: h.ownerOpenId, target: h.target, cardMessageId: h.cardMessageId },
+        pendingInterventions,
         watches: live.length,
         partyMembers: p.members.length,
         autostart: autostartState(plan),
         cli: larkCliPath(scopedEnv)
       };
       if (json) return console.log(JSON.stringify(result));
+      const labels = loadSessionLabels(scopedEnv);
       console.log('Room Lark  ' + (poller ? '运行中 (PID ' + poller.pid + ')' : '未运行'));
       if (activeProfile) console.log('Profile    ' + singleLine(activeProfile));
+      console.log('Bot 指挥台 ' + (h.enabled ? '已启用' + (h.target ? ' -> ' + formatOwner(h.target, labels) : '') : '未启用'));
+      console.log('待办审批   ' + pendingInterventions + ' 项');
       console.log('lark-cli   ' + (result.cli || '未检测到'));
       console.log('活跃监听   ' + result.watches + ' 个');
       console.log('协作群     ' + result.partyMembers + ' 个');
@@ -939,6 +1062,10 @@ export async function larkCommand(argv, env = process.env) {
       throw new Error('lark-cli 返回中缺少 message_id 或 chat_id');
     }
     const sentAs = parsed.identity === 'bot' || parsed.identity === 'user' ? parsed.identity : as;
+    const h = hubState(readState(scopedEnv));
+    if (h.enabled && sentAs === 'bot' && h.chatId && chat === h.chatId) {
+      return;
+    }
     const watch = registerWatch(
       { id, chat, as: sentAs, owner, ttlMs, chatWide: Boolean(values.wide), once: Boolean(values.once) },
       scopedEnv
