@@ -401,3 +401,106 @@ test('end-to-end room lark send, external fallback, serve --once wake, and party
   const unwatch = JSON.parse((await run(process.execPath, [cli, 'lark', 'unwatch', 'om_sent1', '--json'], { env: cliEnv })).stdout);
   assert.equal(unwatch.removed, true);
 });
+
+test('room lark start stays alive across sleep interval and stops promptly on stop', async t => {
+  const env = makeTempEnv(t);
+  const fakeCli = join(env.HOME, 'lark-cli');
+  writeFileSync(
+    fakeCli,
+    [
+      '#!' + process.execPath,
+      "const args = process.argv.slice(2);",
+      "if (args[0] === 'auth') { console.log(JSON.stringify({ ok: true, data: { open_id: 'ou_self', tenant_key: 't_1' } })); process.exit(0); }",
+      "console.log(JSON.stringify({ ok: true, data: { messages: [] } }));"
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  const cliEnv = { ...env, ROOM_LARK_CLI: fakeCli };
+  let pid = null;
+  t.after(() => {
+    if (pid) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {}
+    }
+  });
+
+  const started = JSON.parse((await run(process.execPath, [cli, 'lark', 'start', '--interval', '5', '--json'], { env: cliEnv })).stdout);
+  assert.equal(started.running, true);
+  assert.ok(Number.isInteger(started.pid) && started.pid > 0);
+  pid = started.pid;
+
+  await new Promise((resolve) => setTimeout(resolve, 400));
+
+  const status = JSON.parse((await run(process.execPath, [cli, 'lark', 'status', '--json'], { env: cliEnv })).stdout);
+  assert.equal(status.running, true);
+  assert.equal(status.poller?.pid, pid);
+
+  const stopStart = Date.now();
+  const stopped = JSON.parse((await run(process.execPath, [cli, 'lark', 'stop', '--json'], { env: cliEnv })).stdout);
+  const elapsed = Date.now() - stopStart;
+  assert.equal(stopped.stopped, true);
+  assert.equal(stopped.running, false);
+  assert.ok(elapsed < 3000, `expected prompt stop, took ${elapsed}ms`);
+  pid = null;
+});
+
+test('party list shows readable group title, session alias, mode tag, and auth status handles real lark-cli JSON shape', async t => {
+  const env = makeTempEnv(t);
+  const fakeCli = join(env.HOME, 'lark-cli');
+  writeFileSync(
+    fakeCli,
+    [
+      '#!' + process.execPath,
+      'const args = process.argv.slice(2);',
+      "if (args[0] === 'auth') {",
+      "  console.log(JSON.stringify({ appId: 'cli_test', identity: 'user', identities: { user: { status: 'ready', openId: 'ou_real_self' } } }));",
+      '  process.exit(0);',
+      '}',
+      "if (args.slice(0, 3).join(' ') === 'im chats get') {",
+      "  console.log(JSON.stringify({ ok: true, data: { name: '测试群 1' } }));",
+      '  process.exit(0);',
+      '}',
+      "if (args[1] === '+chat-messages-list') {",
+      '  const desc = args.includes(\'desc\');',
+      '  const messages = desc',
+      "    ? [{ message_id: 'om_init', message_position: 1 }]",
+      "    : [{ message_id: 'om_from_zhou', message_position: 2, sender: { id: 'ou_zhou', name: '周明波', sender_type: 'user' }, content: '看看前端问题' }];",
+      '  console.log(JSON.stringify({ ok: true, data: { has_more: false, messages } }));',
+      '  process.exit(0);',
+      '}',
+      'console.log(JSON.stringify({ ok: true, data: {} }));'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  const cliEnv = { ...env, ROOM_LARK_CLI: fakeCli };
+
+  const target = new Room('sample:worker', cliEnv.ROOM_HOME);
+  target.catalog.rename('roomtest');
+  target.close();
+
+  const joinOut = (await run(process.execPath, [cli, 'lark', 'party', 'join', 'oc_demo1', '--to', 'sample:worker', '--all', '--human'], { env: cliEnv })).stdout;
+  await run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv }).catch(() => {});
+  assert.match(joinOut, /测试群 1 \(oc_demo1\).*->\s+roomtest/);
+
+  const listOut = (await run(process.execPath, [cli, 'lark', 'party', 'list', '--human'], { env: cliEnv })).stdout;
+  assert.match(listOut, /飞书协作群\s+1 个/);
+  assert.match(listOut, /测试群 1\s+->\s+roomtest\s+\[全量唤醒 · 已发 0\/10\]/);
+  assert.match(listOut, /群 ID\s+oc_demo1/);
+  assert.doesNotMatch(listOut, /sample:worker/);
+
+  const verboseOut = (await run(process.execPath, [cli, 'lark', 'party', 'list', '--human', '--verbose'], { env: cliEnv })).stdout;
+  assert.match(verboseOut, /会话\s+sample:worker/);
+
+  // Verify real lark-cli auth status JSON shape enables pollParty to resolve selfUser and deliver messages
+  await run(process.execPath, [cli, 'lark', 'serve', '--once'], { env: cliEnv });
+  const inboxRoom = new Room('sample:worker', cliEnv.ROOM_HOME);
+  try {
+    const inbox = inboxRoom.inbox();
+    assert.equal(inbox.length, 1);
+    assert.match(inbox[0].body, /周明波/);
+    assert.match(inbox[0].body, /看看前端问题/);
+  } finally {
+    inboxRoom.close();
+  }
+});

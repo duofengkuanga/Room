@@ -271,14 +271,52 @@ function runRoomDm(owner, text, env) {
   });
 }
 
+function parseRawJson(result) {
+  const raw = (result?.stdout ?? '').trim();
+  const candidates = raw ? [raw, ...raw.split('\n').reverse()] : [];
+  for (const line of candidates) {
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch {}
+  }
+  return null;
+}
+
 async function selfIds(run) {
-  const res = parseLarkJson(await run(['auth', 'status', '--format', 'json']));
-  if (!res.ok) return {};
+  let raw = parseRawJson(await run(['auth', 'status', '--json']));
+  if (!raw || raw.ok === false) {
+    raw = parseRawJson(await run(['auth', 'status', '--format', 'json']));
+  }
+  if (!raw || raw.ok === false) return {};
+  const data = raw.ok === true && raw.data && typeof raw.data === 'object' ? raw.data : raw;
+  const userObj = data.identities?.user && typeof data.identities.user === 'object' ? data.identities.user : null;
+  const str = (v) => (typeof v === 'string' && v !== '' ? v : undefined);
   return {
-    user: typeof res.data.open_id === 'string' ? res.data.open_id : typeof res.data.user_open_id === 'string' ? res.data.user_open_id : undefined,
-    bot: typeof res.data.app_id === 'string' ? res.data.app_id : undefined,
-    tenant: typeof res.data.tenant_key === 'string' ? res.data.tenant_key : undefined
+    user: str(userObj?.openId) ?? str(userObj?.open_id) ?? str(data.open_id) ?? str(data.user_open_id) ?? str(data.openId),
+    bot: str(data.app_id) ?? str(data.appId),
+    tenant: str(data.tenant_key) ?? str(data.tenantKey) ?? str(userObj?.tenantKey) ?? str(userObj?.tenant_key)
   };
+}
+
+function loadSessionLabels(env) {
+  const map = new Map();
+  try {
+    const room = new Room(null, env.ROOM_HOME);
+    try {
+      for (const peer of room.catalog.list()) {
+        map.set(peer.address, { name: peer.name || null, id: peer.id || null, cwd: peer.cwd || null });
+      }
+    } finally {
+      room.close();
+    }
+  } catch {}
+  return map;
+}
+
+function formatOwner(owner, labels) {
+  const info = labels.get(owner);
+  return singleLine(info?.name || info?.id || owner);
 }
 
 async function runWithExternalFallback(run, args, env) {
@@ -315,8 +353,10 @@ async function serve(interval, once, env = process.env) {
   writePoller(record, env);
   settleInflight(env, (line) => appendPollerLog(line, env));
   let stopped = false;
+  let wakeSleep = null;
   const stop = () => {
     stopped = true;
+    wakeSleep?.();
   };
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
@@ -359,8 +399,17 @@ async function serve(interval, once, env = process.env) {
         break;
       }
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, interval * 1000);
-        timer.unref();
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (wakeSleep === done) wakeSleep = null;
+          resolve();
+        };
+        const timer = setTimeout(done, interval * 1000);
+        wakeSleep = done;
+        if (stopped) done();
       });
       if (stopped) break;
     }
@@ -465,8 +514,20 @@ async function handleParty(rest, flags, json, env) {
     const p = party(readState(env));
     if (json) return console.log(JSON.stringify(p.members));
     if (!p.members.length) return console.log('尚未加入任何飞书协作群。');
+    const labels = loadSessionLabels(env);
+    console.log(`飞书协作群  ${p.members.length} 个`);
     for (const m of p.members) {
-      console.log(`${m.chat}  ->  ${m.owner}  (已发 ${sendCount(p, m)}/${LOOP_LIMIT})`);
+      const groupName = m.title ? singleLine(m.title) : singleLine(m.chat);
+      const ownerDisplay = formatOwner(m.owner, labels);
+      const modeTag = m.all === true ? '全量唤醒' : m.mentionOnly === true ? '仅 @ 唤醒' : '@ 或回复唤醒';
+      const tags = [modeTag, ...(m.keep === true ? ['常驻'] : []), `已发 ${sendCount(p, m)}/${LOOP_LIMIT}`];
+      console.log(`  ${groupName}  ->  ${ownerDisplay}  [${tags.join(' · ')}]`);
+      if (m.title) console.log(`    群 ID  ${singleLine(m.chat)}`);
+      if (flags.verbose) {
+        console.log(`    会话   ${singleLine(m.owner)}`);
+        const cwd = labels.get(m.owner)?.cwd;
+        if (cwd) console.log(`    目录   ${singleLine(cwd)}`);
+      }
     }
     return;
   }
@@ -515,7 +576,9 @@ async function handleParty(rest, flags, json, env) {
     );
     await ensurePoller(LARK_DEFAULT_INTERVAL_S, env);
     if (json) return console.log(JSON.stringify(joined));
-    return console.log(`已加入飞书协作群 ${chat} -> ${owner}`);
+    const labels = loadSessionLabels(env);
+    const groupDisplay = title ? `${singleLine(title)} (${singleLine(chat)})` : singleLine(chat);
+    return console.log(`已加入飞书协作群  ${groupDisplay}  ->  ${formatOwner(owner, labels)}`);
   }
 
   if (sub === 'read') {
@@ -632,8 +695,15 @@ export async function larkCommand(argv, env = process.env) {
       const watches = readState(env).watches.filter((w) => w.expires > Date.now());
       if (json) return console.log(JSON.stringify(watches));
       if (!watches.length) return console.log('当前没有活跃的飞书监听。');
+      const labels = loadSessionLabels(env);
+      console.log(`飞书监听  ${watches.length} 个`);
       for (const w of watches) {
-        console.log(`${w.id}  (${w.as})  ${w.chat}  ->  ${w.owner}${w.chatWide ? '  [wide]' : w.p2p ? '  [p2p]' : ''}`);
+        const scopeTag = w.chatWide ? '全群' : w.p2p ? '单聊' : '回复/话题';
+        console.log(`  ${singleLine(w.id)}  ->  ${formatOwner(w.owner, labels)}  [${scopeTag} · ${singleLine(w.as)}]`);
+        console.log(`    会话 ID  ${singleLine(w.chat)}`);
+        if (values.verbose) {
+          console.log(`    会话     ${singleLine(w.owner)}`);
+        }
       }
       return;
     }
