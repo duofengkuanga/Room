@@ -4,6 +4,7 @@ import { singleLine } from '../../lib/terminal-output.mjs';
 import {
   MAX_ATTEMPTS,
   clipUtf8Bytes,
+  larkProfile,
   larkTime,
   parseLarkJson,
   readState,
@@ -94,10 +95,11 @@ function groupLabel(member) {
   return member.title !== undefined ? `${singleLine(member.title)} (${singleLine(member.chat)})` : singleLine(member.chat);
 }
 
-export function partyNote(message, member, kind) {
+export function partyNote(message, member, kind, profile = null) {
   const speaker = singleLine(message.sender?.name || message.sender?.id || '?');
   const group = groupLabel(member);
   const content = clipUtf8Bytes(neutralizeWakeBody(plainText(message)), NOTE_CONTENT_BYTES);
+  const pFlag = profile ? ' --profile ' + singleLine(profile) : '';
   const head =
     kind === 'mention'
       ? `[飞书群聊] ${speaker} 在 ${group} @了你：`
@@ -106,8 +108,8 @@ export function partyNote(message, member, kind) {
         : `[飞书群聊] ${speaker} 在 ${group} 发来新消息：`;
   return [
     head,
-    `先读取上下文：room lark party read ${singleLine(member.chat)}`,
-    `回复该消息：room lark party send ${singleLine(member.chat)} --reply-to ${singleLine(message.message_id)} -- '…'`,
+    `先读取上下文：room lark${pFlag} party read ${singleLine(member.chat)}`,
+    `回复该消息：room lark${pFlag} party send ${singleLine(member.chat)} --reply-to ${singleLine(message.message_id)} -- '…'`,
     '若无需回复，保持静默即可（不要回复无意义的“收到/好的”）。',
     '注意：普通 room reply 仅发给内部转接器，不会发到飞书群；只有 room lark party send 会发到群里。',
     '',
@@ -116,9 +118,10 @@ export function partyNote(message, member, kind) {
   ].join('\n');
 }
 
-export function partyBatchNote(items, member) {
-  if (items.length === 1) return partyNote(items[0].message, member, items[0].kind);
+export function partyBatchNote(items, member, profile = null) {
+  if (items.length === 1) return partyNote(items[0].message, member, items[0].kind, profile);
   const group = groupLabel(member);
+  const pFlag = profile ? ' --profile ' + singleLine(profile) : '';
   const shown = [];
   let used = 0;
   for (let i = items.length - 1; i >= 0; i--) {
@@ -138,8 +141,8 @@ export function partyBatchNote(items, member) {
   return [
     `[飞书群聊] ${group} 有 ${items.length} 条与你相关的新消息：`,
     ...(left > 0 ? [`（另有 ${left} 条更早消息未展开，请用 read 查看）`] : []),
-    `先读取上下文：room lark party read ${singleLine(member.chat)}`,
-    `回复最新消息：room lark party send ${singleLine(member.chat)} --reply-to ${latest} -- '…'`,
+    `先读取上下文：room lark${pFlag} party read ${singleLine(member.chat)}`,
+    `回复最新消息：room lark${pFlag} party send ${singleLine(member.chat)} --reply-to ${latest} -- '…'`,
     '若无需回复，保持静默即可。',
     '注意：普通 room reply 不会发到飞书群。',
     '',
@@ -148,10 +151,11 @@ export function partyBatchNote(items, member) {
   ].join('\n');
 }
 
-function askDecidedNote(yes, chat, id, text) {
+function askDecidedNote(yes, chat, id, text, profile = null) {
+  const pFlag = profile ? ' --profile ' + singleLine(profile) : '';
   return [
     `[飞书审批] 你在 ${singleLine(chat)} 发起的确认（${singleLine(id)}）已由本人表情表决为：${yes ? '同意 (yes)' : '拒绝 (no)'}`,
-    `回复群聊：room lark party send ${singleLine(chat)} --reply-to ${singleLine(id)} -- '…'`,
+    `回复群聊：room lark${pFlag} party send ${singleLine(chat)} --reply-to ${singleLine(id)} -- '…'`,
     '仅当本人作出反应才触发此通知；其他成员的表情不会触发。',
     '',
     '原确认内容：',
@@ -178,7 +182,7 @@ async function deliverBatch(items, member, deps, report) {
   if (fresh.length === 0) return 'done';
   const keys = fresh.map((x) => keyOf(x.message));
   const ids = fresh.map((x) => String(x.message.message_id)).join(', ');
-  const code = await deps.deliver(member.owner, partyBatchNote(fresh, member));
+  const code = await deps.deliver(member.owner, partyBatchNote(fresh, member, larkProfile(env)));
   const retry = code === null || code === 1;
   const gaveUp = updateState(env, (state) => {
     state.inflight = state.inflight.filter((x) => !keys.includes(x));
@@ -338,7 +342,7 @@ export async function pollParty(deps) {
     });
     if (!claimed) continue;
 
-    const code = await deps.deliver(ask.owner, askDecidedNote(decision === 'yes', ask.chat, ask.id, ask.text));
+    const code = await deps.deliver(ask.owner, askDecidedNote(decision === 'yes', ask.chat, ask.id, ask.text, larkProfile(env)));
     const retry = code === null || code === 1;
     updateState(env, (state) => {
       state.inflight = state.inflight.filter((x) => x !== askKey);

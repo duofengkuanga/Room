@@ -504,3 +504,91 @@ test('party list shows readable group title, session alias, mode tag, and auth s
     inboxRoom.close();
   }
 });
+
+test('per-profile isolation separates state.json, pollers, and pins --profile on lark-cli calls and wake notes', async t => {
+  const env = makeTempEnv(t);
+  const activeFile = join(env.HOME, 'active-profile.txt');
+  const callsLog = join(env.HOME, 'cli-calls.jsonl');
+  writeFileSync(activeFile, 'orgQL');
+
+  const fakeCli = join(env.HOME, 'lark-cli');
+  writeFileSync(
+    fakeCli,
+    [
+      '#!' + process.execPath,
+      "const fs = require('node:fs');",
+      'const rawArgs = process.argv.slice(2);',
+      "fs.appendFileSync(process.env.CALLS_LOG, JSON.stringify(rawArgs) + '\\n');",
+      'let profile = fs.readFileSync(process.env.ACTIVE_PROFILE, \'utf8\').trim();',
+      'let args = rawArgs;',
+      "if (rawArgs[0] === '--profile') { profile = rawArgs[1]; args = rawArgs.slice(2); }",
+      "if (args[0] === 'whoami') {",
+      "  console.log(JSON.stringify({ profile, appId: 'cli_' + profile, identity: 'user', onBehalfOf: { openId: 'ou_' + profile } }));",
+      '  process.exit(0);',
+      '}',
+      "if (args[0] === 'auth') {",
+      "  console.log(JSON.stringify({ appId: 'cli_' + profile, identity: 'user', identities: { user: { status: 'ready', openId: 'ou_' + profile } } }));",
+      '  process.exit(0);',
+      '}',
+      "if (args.slice(0, 3).join(' ') === 'im chats get') {",
+      "  console.log(JSON.stringify({ ok: true, data: { name: '群-' + profile } }));",
+      '  process.exit(0);',
+      '}',
+      "if (args[1] === '+chat-messages-list') {",
+      "  const desc = args.includes('desc');",
+      '  const messages = desc',
+      "    ? [{ message_id: 'om_init_' + profile, message_position: 1 }]",
+      "    : [{ message_id: 'om_msg_' + profile, message_position: 2, sender: { id: 'ou_peer', name: '同事', sender_type: 'user' }, content: '来自 ' + profile }];",
+      '  console.log(JSON.stringify({ ok: true, data: { has_more: false, messages } }));',
+      '  process.exit(0);',
+      '}',
+      'console.log(JSON.stringify({ ok: true, data: {} }));'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+
+  const cliEnv = { ...env, ROOM_LARK_CLI: fakeCli, ACTIVE_PROFILE: activeFile, CALLS_LOG: callsLog };
+  const target = new Room('sample:worker', cliEnv.ROOM_HOME);
+  target.catalog.rename('roomtest');
+  target.close();
+
+  // 1. Join a group while active profile is orgQL
+  await run(process.execPath, [cli, 'lark', 'party', 'join', 'oc_org1', '--to', 'sample:worker', '--all', '--json'], { env: cliEnv });
+  await run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv }).catch(() => {});
+
+  assert.equal(existsSync(join(cliEnv.ROOM_HOME, 'lark', 'profiles', 'orgQL', 'state.json')), true);
+  assert.equal(existsSync(join(cliEnv.ROOM_HOME, 'lark', 'state.json')), false);
+
+  // 2. Switch lark-cli active profile to forRoom -> party list must be empty and isolated
+  writeFileSync(activeFile, 'forRoom');
+  const forRoomList = JSON.parse((await run(process.execPath, [cli, 'lark', 'party', 'list', '--json'], { env: cliEnv })).stdout);
+  assert.deepEqual(forRoomList, []);
+  const forRoomStatus = JSON.parse((await run(process.execPath, [cli, 'lark', 'status', '--json'], { env: cliEnv })).stdout);
+  assert.equal(forRoomStatus.profile, 'forRoom');
+  assert.equal(forRoomStatus.partyMembers, 0);
+
+  // 3. Explicit --profile orgQL still sees orgQL's group, pins --profile orgQL to lark-cli, and includes --profile orgQL in wake note
+  const orgListHuman = (await run(process.execPath, [cli, 'lark', '--profile', 'orgQL', 'party', 'list', '--human'], { env: cliEnv })).stdout;
+  assert.match(orgListHuman, /飞书协作群 \(orgQL\)\s+1 个/);
+  assert.match(orgListHuman, /群-orgQL\s+->\s+roomtest/);
+
+  await run(process.execPath, [cli, 'lark', '--profile', 'orgQL', 'serve', '--once'], { env: cliEnv });
+  const inboxRoom = new Room('sample:worker', cliEnv.ROOM_HOME);
+  try {
+    const inbox = inboxRoom.inbox();
+    assert.equal(inbox.length, 1);
+    assert.match(inbox[0].body, /来自 orgQL/);
+    assert.match(inbox[0].body, /room lark --profile orgQL party send oc_org1/);
+  } finally {
+    inboxRoom.close();
+  }
+
+  const loggedCalls = readFileSync(callsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.ok(loggedCalls.some((c) => c[0] === '--profile' && c[1] === 'orgQL' && c[2] === 'im' && c[3] === '+chat-messages-list'));
+
+  // 4. Reject invalid profile names (path traversal)
+  await assert.rejects(
+    () => run(process.execPath, [cli, 'lark', '--profile', '../evil', 'status'], { env: cliEnv }),
+    /无效的飞书 Profile 名称/
+  );
+});

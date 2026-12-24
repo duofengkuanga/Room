@@ -39,6 +39,19 @@ room lark autostart on|off
 
 - 无活跃监听且无协作群时，轮询器会在 30 分钟后自动退出；下次 `send` / `watch` / `party join` 时自动拉起。
 
+## 多账号 Profile 隔离
+
+`room lark` 会通过 `lark-cli whoami` 自动识别当前激活的 `lark-cli` profile，并按 profile 独立存放 `state.json`、轮询器与日志（`~/.room/lark/profiles/<profile>/`）：
+
+```sh
+lark-cli profile use work2
+room lark party list                # 自动读取 work2 的监听状态
+room lark --profile orgQL status    # 也可显式指定某个 profile（或设置 ROOM_LARK_PROFILE）
+```
+
+- 每个 profile 拥有独立的后台轮询器与 LaunchAgent，调用 `lark-cli` 时自动固定 `--profile <profile>`，切换默认 profile 不会串号，也支持多账号并行监听。
+- 若本机 `lark-cli` 未启用 profile，自动回退到 `~/.room/lark/`。
+
 ## 多人协作群（`room lark party`）
 
 ```sh
