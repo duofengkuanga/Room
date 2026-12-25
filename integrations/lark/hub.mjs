@@ -993,15 +993,15 @@ function stripHeaderDecor(raw) {
 function detectReplyTone(headerText, firstParagraph) {
   const probe = `${headerText} ${firstParagraph}`.slice(0, 140);
   if (/(?:失败|报错|异常|出错|无法|阻塞|拒绝|未通过|错误)/.test(probe)) {
-    return { template: 'red', accent: 'red' };
+    return { template: 'red', accent: 'red', softBg: 'red-50' };
   }
   if (/(?:警告|注意|提醒|风险|待确认|需确认|暂未)/.test(probe)) {
-    return { template: 'orange', accent: 'orange' };
+    return { template: 'orange', accent: 'orange', softBg: 'orange-50' };
   }
   if (/(?:已完成|已修复|已改好|已发布|已推送|已更新|已切换|已升级|全部通过|成功)/.test(probe)) {
-    return { template: 'green', accent: 'green' };
+    return { template: 'turquoise', accent: 'turquoise', softBg: 'turquoise-50' };
   }
-  return { template: 'blue', accent: 'blue' };
+  return { template: 'wathet', accent: 'blue', softBg: 'blue-50' };
 }
 
 function resolveReplySourceMeta(meta = {}) {
@@ -1020,7 +1020,7 @@ function resolveReplySourceMeta(meta = {}) {
     tagColor = 'indigo';
   }
   const targetLabel = singleLine(meta.target || meta.sender || '');
-  const subtitle = targetLabel ? `${tagText} · ${clipText(targetLabel, 36)}` : tagText;
+  const subtitle = targetLabel ? clipText(targetLabel, 40) : '';
   return { tagText, tagColor, subtitle };
 }
 
@@ -1214,6 +1214,34 @@ function renderChunkElements(text, accent, isLastContainer) {
   return elements;
 }
 
+function formatReplySectionHeading(rawHeading, accent = 'blue') {
+  let text = singleLine(rawHeading || '');
+  let num = null;
+  const numMatch = /^(\d{1,2})[.、)）]\s*(.+)$/.exec(text);
+  if (numMatch) {
+    num = Number(numMatch[1]);
+    text = numMatch[2].trim();
+  }
+  let mainTitle = text;
+  let subNote = '';
+  const parenMatch = /^([^（(]+?)\s*[（(]([^）)]+)[）)]$/.exec(text);
+  if (parenMatch) {
+    mainTitle = parenMatch[1].trim();
+    subNote = parenMatch[2].trim().replace(/^`([^`]+)`$/, '$1');
+  }
+  const prefix =
+    num !== null && num >= 0 && num <= 99
+      ? `<number_tag>${num}</number_tag> `
+      : `<font color='${accent}'>▎</font> `;
+  const titleMd = `**${escapeInlineMd(mainTitle)}**`;
+  const noteMd = subNote ? `  <font color='grey'>${escapeInlineMd(subNote)}</font>` : '';
+  return `${prefix}${titleMd}${noteMd}`;
+}
+
+function isCalloutTailHeading(heading) {
+  return /(?:兜底|降级|总结|结论|验证|交付|注意|提示|提醒|风险|下一步|可选)/.test(String(heading || ''));
+}
+
 export function buildAgentReplyCard(text, meta = {}) {
   const raw = String(text ?? '').trim();
   const lines = raw.split('\n');
@@ -1249,35 +1277,77 @@ export function buildAgentReplyCard(text, meta = {}) {
   if (multiSection) {
     sections.forEach((sec, idx) => {
       const isLast = idx === sections.length - 1;
-      const colElements = [];
+      const sectionGap = isLast ? '0px' : '0px 0px 14px 0px';
+
+      // Lead-in summary without heading -> subtle tinted callout box as visual anchor
+      if (idx === 0 && !sec.heading && sec.content) {
+        elements.push({
+          tag: 'column_set',
+          flex_mode: 'none',
+          margin: sectionGap,
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              background_style: tone.softBg,
+              padding: '10px 12px',
+              vertical_spacing: '4px',
+              elements: renderChunkElements(sec.content, tone.accent, true)
+            }
+          ]
+        });
+        return;
+      }
+
+      // Closing summary/fallback/verification section -> single light grey anchor block
+      if (isLast && sec.heading && isCalloutTailHeading(sec.heading)) {
+        const colElements = [
+          {
+            tag: 'markdown',
+            content: formatReplySectionHeading(sec.heading, tone.accent),
+            text_size: 'normal',
+            margin: '0px'
+          }
+        ];
+        if (sec.content) {
+          colElements.push(...renderChunkElements(sec.content, tone.accent, true));
+        }
+        elements.push({
+          tag: 'column_set',
+          flex_mode: 'none',
+          margin: '0px',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              background_style: 'grey-50',
+              padding: '10px 12px',
+              vertical_spacing: '4px',
+              elements: colElements
+            }
+          ]
+        });
+        return;
+      }
+
+      // Standard reading sections -> clean white background with crisp heading & generous spacing
       if (sec.heading) {
-        colElements.push({
+        elements.push({
           tag: 'markdown',
-          content: `**<font color='${tone.accent}'>${escapeInlineMd(sec.heading)}</font>**`,
+          content: formatReplySectionHeading(sec.heading, tone.accent),
           text_size: 'normal',
-          margin: '0px'
+          margin: sec.content ? '0px 0px 4px 0px' : sectionGap
         });
       }
       if (sec.content) {
-        colElements.push(...renderChunkElements(sec.content, tone.accent, true));
+        const chunks = renderChunkElements(sec.content, tone.accent, true);
+        if (chunks.length > 0 && !isLast) {
+          chunks[chunks.length - 1].margin = sectionGap;
+        }
+        elements.push(...chunks);
       }
-      if (!colElements.length) return;
-      elements.push({
-        tag: 'column_set',
-        flex_mode: 'none',
-        margin: isLast ? '0px' : '0px 0px 8px 0px',
-        columns: [
-          {
-            tag: 'column',
-            width: 'weighted',
-            weight: 1,
-            background_style: 'grey-50',
-            padding: '10px 12px',
-            vertical_spacing: '4px',
-            elements: colElements
-          }
-        ]
-      });
     });
   } else {
     elements.push(...renderChunkElements(bodyText || raw, tone.accent, true));
@@ -1292,6 +1362,16 @@ export function buildAgentReplyCard(text, meta = {}) {
     });
   }
 
+  const header = {
+    title: { tag: 'plain_text', content: clipText(headerTitle, 40) },
+    template: tone.template,
+    icon: { tag: 'standard_icon', token: 'ai-common_colorful' },
+    text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: source.tagText }, color: source.tagColor }]
+  };
+  if (source.subtitle) {
+    header.subtitle = { tag: 'plain_text', content: source.subtitle };
+  }
+
   return {
     schema: '2.0',
     config: {
@@ -1299,16 +1379,10 @@ export function buildAgentReplyCard(text, meta = {}) {
       width_mode: hasTable ? 'fill' : 'default',
       summary: { content: clipText(singleLine(headerTitle), 48) }
     },
-    header: {
-      title: { tag: 'plain_text', content: clipText(headerTitle, 40) },
-      subtitle: { tag: 'plain_text', content: source.subtitle },
-      template: tone.template,
-      icon: { tag: 'standard_icon', token: 'ai-common_colorful' },
-      text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: source.tagText }, color: source.tagColor }]
-    },
+    header,
     body: {
       direction: 'vertical',
-      padding: '12px 12px 16px 12px',
+      padding: '14px 14px 16px 14px',
       elements
     }
   };
