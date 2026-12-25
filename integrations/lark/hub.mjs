@@ -2271,7 +2271,7 @@ export async function createFreshHubSession({ host = null, hub = null, env = pro
         return { ok: false, host: 'antigravity', error: singleLine(res?.error || '未能获取新 Antigravity 会话 ID') };
       }
       const address = 'antigravity:' + String(res.conversationId).toLowerCase();
-      const boundTarget = registerFreshHubPeer(address, cwd, env, 'offline');
+      const boundTarget = registerFreshHubPeer(address, cwd, env, 'registered');
       if (unrestricted) recordUnrestrictedSession(address, env);
       configureHub({ target: boundTarget, defaultCwd: cwd }, env);
       return { ok: true, host: 'antigravity', address, target: boundTarget, mode: unrestricted ? 'unrestricted' : 'offline', unrestricted };
@@ -2301,7 +2301,7 @@ export async function createFreshHubSession({ host = null, hub = null, env = pro
     return { ok: false, host: 'codex', error: singleLine(res?.error || '未能获取新 Codex 会话 ID') };
   }
   const address = 'codex:' + String(res.threadId).toLowerCase();
-  const boundTarget = registerFreshHubPeer(address, cwd, env, 'offline');
+  const boundTarget = registerFreshHubPeer(address, cwd, env, 'registered');
   if (unrestricted) recordUnrestrictedSession(address, env);
   configureHub({ target: boundTarget, defaultCwd: cwd }, env);
   return { ok: true, host: 'codex', address, target: boundTarget, mode: unrestricted ? 'unrestricted' : 'exec', unrestricted };
@@ -2371,15 +2371,31 @@ function buildWhoItemCard(p, isDefault, isLastInGroup) {
   };
 }
 
-export function buildHubWhoCard(peers, h, env) {
+function classifyHubWhoPeers(peers, h, env) {
   const visible = peers.filter((p) => p.host !== 'bridge');
   const currentTargetAddr = h.target ? resolveHubTarget(h.target, env).address || h.target : null;
-  const isDefaultPeer = (p) => Boolean(currentTargetAddr && (p.address === currentTargetAddr || p.name === h.target));
+  const currentTargetKey = typeof h.target === 'string' && h.target.trim() ? h.target.trim().toLowerCase() : null;
+  const currentAddrKey = typeof currentTargetAddr === 'string' && currentTargetAddr.trim() ? currentTargetAddr.trim().toLowerCase() : null;
+  const isDefaultPeer = (p) =>
+    Boolean(
+      (currentAddrKey && p.address?.toLowerCase() === currentAddrKey) ||
+        (currentTargetKey &&
+          (p.id?.toLowerCase() === currentTargetKey ||
+            p.name?.toLowerCase() === currentTargetKey ||
+            p.address?.toLowerCase() === currentTargetKey))
+    );
   const sortGroup = (list) => [...list].sort((a, b) => Number(isDefaultPeer(b)) - Number(isDefaultPeer(a)));
 
   const active = sortGroup(visible.filter((p) => p.active));
-  const registered = sortGroup(visible.filter((p) => !p.active && (p.name || p.status !== 'offline')));
+  const registered = sortGroup(
+    visible.filter((p) => !p.active && (p.name || p.status !== 'offline' || isDefaultPeer(p)))
+  );
   const offlineCount = visible.length - active.length - registered.length;
+  return { visible, active, registered, offlineCount, isDefaultPeer };
+}
+
+export function buildHubWhoCard(peers, h, env) {
+  const { active, registered, offlineCount, isDefaultPeer } = classifyHubWhoPeers(peers, h, env);
   const activeShown = active.slice(0, 8);
   const regShown = registered.slice(0, 8);
 
@@ -2493,14 +2509,7 @@ async function formatHubWhoText(h, env, preloadedPeers = null) {
     if (!res.ok) return '读取本机 Room 会话失败：' + res.error;
     peers = res.peers;
   }
-  const visible = peers.filter((p) => p.host !== 'bridge');
-  const currentTargetAddr = h.target ? resolveHubTarget(h.target, env).address || h.target : null;
-  const isDefaultPeer = (p) => Boolean(currentTargetAddr && (p.address === currentTargetAddr || p.name === h.target));
-  const sortGroup = (list) => [...list].sort((a, b) => Number(isDefaultPeer(b)) - Number(isDefaultPeer(a)));
-
-  const active = sortGroup(visible.filter((p) => p.active));
-  const registered = sortGroup(visible.filter((p) => !p.active && (p.name || p.status !== 'offline')));
-  const offlineCount = visible.length - active.length - registered.length;
+  const { visible, active, registered, offlineCount, isDefaultPeer } = classifyHubWhoPeers(peers, h, env);
 
   const formatEntry = (p) => {
     const idLabel = singleLine(p.name || p.id || p.address);

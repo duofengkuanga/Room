@@ -44,6 +44,7 @@ import { Room } from '../lib/room.mjs';
 import {
   buildAgentReplyCard,
   buildApprovalCard,
+  buildHubWhoCard,
   configureHub,
   createFreshHubSession,
   handleBotMessage,
@@ -1660,6 +1661,23 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.ok(hubState(readState(clearEnv)).unrestrictedSessions.includes('antigravity:' + clearAgyId));
   assert.match(botReplies.at(-1), /无沙盒最大权限/);
 
+  // Freshly cleared headless agy session is registered (not offline) and immediately visible in /who
+  {
+    const inspectRoom = new Room(null, clearEnv.ROOM_HOME);
+    try {
+      const peer = inspectRoom.catalog.list().find((p) => p.address === 'antigravity:' + clearAgyId);
+      assert.equal(peer?.status, 'registered');
+    } finally {
+      inspectRoom.close();
+    }
+    const whoAfterAgyClear = await handleBotMessage(mkMsg('om_cmd_who_after_clear_agy', '/who'), clearDeps);
+    assert.equal(whoAfterAgyClear.handled, 'who');
+    assert.equal(whoAfterAgyClear.mode, 'card');
+    const cardText = JSON.stringify(botCards.at(-1));
+    assert.match(cardText, /antigravity-aaaaaaaa/);
+    assert.match(cardText, /<text_tag color='blue'>默认<\/text_tag>/);
+  }
+
   // Follow-up message to the /clear agy session keeps --dangerously-skip-permissions without --sandbox
   const agyFollowup = await handleBotMessage(mkMsg('om_cmd_clear_agy_msg', '检查一下仓库状态'), clearDeps);
   assert.equal(agyFollowup.handled, 'demand-agy-fallback');
@@ -1672,6 +1690,71 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.equal(codexClear.unrestricted, true);
   assert.equal(hubState(readState(clearEnv)).target, 'codex-11111111');
   assert.ok(hubState(readState(clearEnv)).unrestrictedSessions.includes('codex:' + clearCodexId));
+
+  // Freshly cleared headless codex session is registered (not offline) and immediately visible in /who
+  {
+    const inspectRoom = new Room(null, clearEnv.ROOM_HOME);
+    try {
+      const peer = inspectRoom.catalog.list().find((p) => p.address === 'codex:' + clearCodexId);
+      assert.equal(peer?.status, 'registered');
+    } finally {
+      inspectRoom.close();
+    }
+    const whoAfterCodexClear = await handleBotMessage(mkMsg('om_cmd_who_after_clear_codex', '/who'), clearDeps);
+    assert.equal(whoAfterCodexClear.handled, 'who');
+    assert.equal(whoAfterCodexClear.mode, 'card');
+    const cardText = JSON.stringify(botCards.at(-1));
+    assert.match(cardText, /codex-11111111/);
+    assert.match(cardText, /<text_tag color='blue'>默认<\/text_tag>/);
+  }
+
+  // Legacy offline default session (without alias) is still shown in /who card and text fallback instead of hidden
+  {
+    const offlineDefaultId = '22222222-3333-4444-8555-666666666666';
+    const offlineDefaultAddr = 'antigravity:' + offlineDefaultId;
+    const peers = [
+      {
+        address: offlineDefaultAddr,
+        host: 'antigravity',
+        id: 'antigravity-22222222',
+        session: offlineDefaultId,
+        name: null,
+        status: 'offline',
+        active: false,
+        project: 'Room'
+      }
+    ];
+    const offlineCard = buildHubWhoCard(peers, { ...hubState(readState(clearEnv)), target: 'antigravity-22222222' }, clearEnv);
+    const offlineCardText = JSON.stringify(offlineCard);
+    assert.match(offlineCardText, /antigravity-22222222/);
+    assert.match(offlineCardText, /已登记待机/);
+    assert.doesNotMatch(offlineCardText, /另有 1 个离线历史会话/);
+
+    const inspectRoom = new Room(null, clearEnv.ROOM_HOME);
+    try {
+      inspectRoom.catalog.db.prepare('INSERT OR IGNORE INTO peers(address) VALUES(?)').run(offlineDefaultAddr);
+      inspectRoom.catalog.db
+        .prepare("INSERT OR REPLACE INTO room_activity(address, status, observed_at, cwd, pid) VALUES(?, 'offline', ?, ?, NULL)")
+        .run(offlineDefaultAddr, Date.now(), clearEnv.HOME);
+    } finally {
+      inspectRoom.close();
+    }
+    configureHub({ target: 'antigravity-22222222' }, clearEnv);
+    const textFallbackDeps = {
+      ...clearDeps,
+      run: async (args) => {
+        if (args.includes('interactive')) {
+          return { stdout: JSON.stringify({ ok: false, error: { message: 'card disabled' } }), stderr: '', code: 1 };
+        }
+        return clearDeps.run(args);
+      }
+    };
+    const whoTextRes = await handleBotMessage(mkMsg('om_cmd_who_offline_default_text', '/who'), textFallbackDeps);
+    assert.equal(whoTextRes.handled, 'who');
+    assert.equal(whoTextRes.mode, 'text');
+    assert.match(botReplies.at(-1), /antigravity-22222222 ★默认/);
+    configureHub({ target: 'codex-11111111' }, clearEnv);
+  }
 
   const codexFollowup = await handleBotMessage(mkMsg('om_cmd_clear_codex_msg', '跑下测试'), clearDeps);
   assert.equal(codexFollowup.handled, 'demand-codex-fallback');
