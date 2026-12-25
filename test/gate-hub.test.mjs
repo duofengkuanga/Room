@@ -1426,7 +1426,16 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
 
   const botReplies = [];
   const botCards = [];
+  const patchedCards = [];
   const fakeRun = async (args) => {
+    if (args[0] === 'im' && args[1] === 'messages' && args[2] === 'patch') {
+      const pIdx = args.indexOf('--params');
+      const dIdx = args.indexOf('--data');
+      const params = pIdx >= 0 ? JSON.parse(args[pIdx + 1]) : {};
+      const data = dIdx >= 0 ? JSON.parse(args[dIdx + 1]) : {};
+      patchedCards.push({ messageId: params.message_id, card: JSON.parse(data.content) });
+      return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: {} }) };
+    }
     const tIdx = args.indexOf('--text');
     const cIdx = args.indexOf('--content');
     const mtIdx = args.indexOf('--msg-type');
@@ -1529,9 +1538,14 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   const whoCard = botCards.at(-1);
   assert.equal(whoCard.schema, '2.0');
   assert.equal(whoCard.config.width_mode, 'default');
+  const whoCardJson = JSON.stringify(whoCard);
+  assert.doesNotMatch(whoCardJson, /切换默认.*\/to/);
+  assert.doesNotMatch(whoCardJson, /定向派单/);
+  assert.doesNotMatch(whoCardJson, /离线历史会话/);
   const whoItem = whoCard.body.elements.find((el) => el.tag === 'column_set');
   assert.ok(whoItem, 'expected Card 2.0 list item column_set');
   assert.equal(whoItem.columns[0].background_style, 'blue-50');
+  assert.doesNotMatch(JSON.stringify(whoItem), /"tag":"button"/, 'default session should not show switch button');
   const itemText = whoItem.columns[0].elements.map((e) => e.content).join('\n');
   assert.match(itemText, /<text_tag color='blue'>默认<\/text_tag>/);
   assert.match(itemText, /<text_tag color='violet'>sample<\/text_tag>/);
@@ -1703,9 +1717,82 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     const whoAfterCodexClear = await handleBotMessage(mkMsg('om_cmd_who_after_clear_codex', '/who'), clearDeps);
     assert.equal(whoAfterCodexClear.handled, 'who');
     assert.equal(whoAfterCodexClear.mode, 'card');
-    const cardText = JSON.stringify(botCards.at(-1));
+    const whoMultiCard = botCards.at(-1);
+    const cardText = JSON.stringify(whoMultiCard);
     assert.match(cardText, /codex-11111111/);
     assert.match(cardText, /<text_tag color='blue'>默认<\/text_tag>/);
+    assert.doesNotMatch(cardText, /切换默认.*\/to/);
+    assert.doesNotMatch(cardText, /离线历史会话/);
+
+    // Non-default sessions carry a "切换" callback button; clicking it runs /to logic and refreshes the card in place
+    const itemCards = whoMultiCard.body.elements.filter((el) => el.tag === 'column_set');
+    const defaultItem = itemCards.find((el) => JSON.stringify(el).includes('codex-11111111'));
+    const agyItem = itemCards.find((el) => JSON.stringify(el).includes('antigravity-aaaaaaaa'));
+    assert.ok(defaultItem && agyItem, 'expected both default codex and non-default agy items');
+    assert.doesNotMatch(JSON.stringify(defaultItem), /"tag":"button"/);
+    const agySwitchRow = agyItem.columns[0].elements.find((el) => el.tag === 'column_set');
+    const switchBtn = agySwitchRow?.columns?.[1]?.elements?.[0];
+    assert.equal(switchBtn?.tag, 'button');
+    assert.equal(switchBtn?.text?.content, '切换');
+    assert.deepEqual(switchBtn?.behaviors?.[0], {
+      type: 'callback',
+      value: { action: 'switch_target', target: 'antigravity-aaaaaaaa' }
+    });
+
+    // Non-owner click on switch button is rejected
+    const unauthSwitch = await handleCardAction(
+      {
+        event_id: 'ev_who_switch_bad',
+        operator_id: 'ou_stranger',
+        message_id: 'om_who_card_1',
+        action_value: JSON.stringify(switchBtn.behaviors[0].value)
+      },
+      clearDeps
+    );
+    assert.equal(unauthSwitch.ignored, 'unauthorized');
+    assert.equal(hubState(readState(clearEnv)).target, 'codex-11111111');
+
+    // Owner clicks switch button -> switches default target, sends /to confirmation, and patches /who card
+    const patchBefore = patchedCards.length;
+    const okSwitch = await handleCardAction(
+      {
+        event_id: 'ev_who_switch_ok',
+        operator_id: 'ou_owner',
+        message_id: 'om_who_card_1',
+        action_value: JSON.stringify(switchBtn.behaviors[0].value)
+      },
+      clearDeps
+    );
+    assert.equal(okSwitch.handled, 'to');
+    assert.equal(okSwitch.target, 'antigravity-aaaaaaaa');
+    assert.equal(okSwitch.address, 'antigravity:' + clearAgyId);
+    assert.equal(hubState(readState(clearEnv)).target, 'antigravity-aaaaaaaa');
+    assert.match(botReplies.at(-1), /已切换默认接单会话为：antigravity-aaaaaaaa/);
+    assert.equal(patchedCards.length, patchBefore + 1);
+    assert.equal(patchedCards.at(-1).messageId, 'om_who_card_1');
+    const refreshedItems = patchedCards.at(-1).card.body.elements.filter((el) => el.tag === 'column_set');
+    const refreshedAgy = refreshedItems.find((el) => JSON.stringify(el).includes('antigravity-aaaaaaaa'));
+    const refreshedCodex = refreshedItems.find((el) => JSON.stringify(el).includes('codex-11111111'));
+    assert.equal(refreshedAgy.columns[0].background_style, 'blue-50');
+    assert.doesNotMatch(JSON.stringify(refreshedAgy), /"tag":"button"/);
+    assert.equal(refreshedCodex.columns[0].background_style, 'grey-50');
+    assert.match(JSON.stringify(refreshedCodex), /"action":"switch_target","target":"codex-11111111"/);
+
+    // Clicking switch button for a missing target mirrors /to not-found behavior
+    const missingSwitch = await handleCardAction(
+      {
+        event_id: 'ev_who_switch_missing',
+        operator_id: 'ou_owner',
+        message_id: 'om_who_card_1',
+        action_value: JSON.stringify({ action: 'switch_target', target: 'nonexistent-peer' })
+      },
+      clearDeps
+    );
+    assert.equal(missingSwitch.handled, 'to-not-found');
+    assert.match(botReplies.at(-1), /未找到会话/);
+
+    // Restore default target to codex-11111111 for subsequent follow-up assertions
+    configureHub({ target: 'codex-11111111' }, clearEnv);
   }
 
   // Legacy offline default session (without alias) is still shown in /who card and text fallback instead of hidden

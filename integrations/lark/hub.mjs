@@ -488,6 +488,26 @@ export async function handleCardAction(event, deps) {
   if (dedupKey && !recordHubEvent(dedupKey, env)) return { ignored: 'duplicate' };
 
   const val = parseActionValue(event.action_value);
+  if (val?.action === 'switch_target') {
+    const rawTarget = typeof val.target === 'string' ? val.target.trim() : '';
+    if (!rawTarget) return { ignored: 'no-target' };
+    const sw = await switchHubTarget(rawTarget, h, deps);
+    if (sw.ok && deps.run) {
+      const cardMsgId = event?.message_id || event?.open_message_id || event?.context?.open_message_id || null;
+      if (cardMsgId) {
+        const discovered = await discoverHubPeers(env);
+        if (discovered.ok) {
+          const refreshed = buildHubWhoCard(discovered.peers, sw.hub, env);
+          await patchCardMessage(deps.run, String(cardMsgId), refreshed).catch(() => {});
+        }
+      }
+    }
+    log(`hub: card switched target -> ${rawTarget} (${sw.ok ? sw.address : sw.handled})`);
+    return sw.ok
+      ? { handled: 'to', target: sw.target, address: sw.address }
+      : { handled: sw.handled, target: sw.target };
+  }
+
   const gateId = val?.gateId ? normalizeGateId(val.gateId) : null;
   if (!gateId) return { ignored: 'no-gate-id' };
 
@@ -2333,6 +2353,46 @@ function buildWhoItemCard(p, isDefault, isLastInGroup) {
   const projectText = p.project ? escapeInlineMd(clipText(singleLine(p.project), 24)) : '—';
   const aliasText = p.name ? `**${escapeInlineMd(clipText(singleLine(p.name), 24))}**` : '—';
   const idText = escapeInlineMd(clipText(singleLine(p.id || p.address), 40));
+  const switchTarget = singleLine(p.name || p.id || p.address);
+  const idElement = {
+    tag: 'markdown',
+    content: `<font color='grey'>ID</font> \`${idText}\``,
+    text_size: 'notation',
+    margin: '0px'
+  };
+  const bottomElement = isDefault
+    ? idElement
+    : {
+        tag: 'column_set',
+        flex_mode: 'none',
+        horizontal_spacing: '8px',
+        margin: '2px 0px 0px 0px',
+        columns: [
+          {
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            vertical_align: 'center',
+            elements: [idElement]
+          },
+          {
+            tag: 'column',
+            width: 'auto',
+            vertical_align: 'center',
+            elements: [
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: '切换' },
+                type: 'primary',
+                size: 'small',
+                width: 'default',
+                margin: '0px',
+                behaviors: [{ type: 'callback', value: { action: 'switch_target', target: switchTarget } }]
+              }
+            ]
+          }
+        ]
+      };
 
   return {
     tag: 'column_set',
@@ -2359,12 +2419,7 @@ function buildWhoItemCard(p, isDefault, isLastInGroup) {
             text_size: 'notation',
             margin: '0px'
           },
-          {
-            tag: 'markdown',
-            content: `<font color='grey'>ID</font> \`${idText}\``,
-            text_size: 'notation',
-            margin: '0px'
-          }
+          bottomElement
         ]
       }
     ]
@@ -2395,7 +2450,7 @@ function classifyHubWhoPeers(peers, h, env) {
 }
 
 export function buildHubWhoCard(peers, h, env) {
-  const { active, registered, offlineCount, isDefaultPeer } = classifyHubWhoPeers(peers, h, env);
+  const { active, registered, isDefaultPeer } = classifyHubWhoPeers(peers, h, env);
   const activeShown = active.slice(0, 8);
   const regShown = registered.slice(0, 8);
 
@@ -2412,8 +2467,8 @@ export function buildHubWhoCard(peers, h, env) {
     });
     activeShown.forEach((p, idx) => {
       const isLast = idx === activeShown.length - 1;
-      const item = buildWhoItemCard(p, isDefaultPeer(p), false);
-      if (isLast) item.margin = regShown.length > 0 ? '0px 0px 12px 0px' : '0px 0px 10px 0px';
+      const item = buildWhoItemCard(p, isDefaultPeer(p), isLast && regShown.length === 0);
+      if (isLast && regShown.length > 0) item.margin = '0px 0px 12px 0px';
       elements.push(item);
     });
   }
@@ -2427,8 +2482,7 @@ export function buildHubWhoCard(peers, h, env) {
     });
     regShown.forEach((p, idx) => {
       const isLast = idx === regShown.length - 1;
-      const item = buildWhoItemCard(p, isDefaultPeer(p), false);
-      if (isLast) item.margin = '0px 0px 10px 0px';
+      const item = buildWhoItemCard(p, isDefaultPeer(p), isLast);
       elements.push(item);
     });
   }
@@ -2437,7 +2491,7 @@ export function buildHubWhoCard(peers, h, env) {
     elements.push({
       tag: 'column_set',
       flex_mode: 'none',
-      margin: '0px 0px 10px 0px',
+      margin: '0px',
       columns: [
         {
           tag: 'column',
@@ -2456,17 +2510,6 @@ export function buildHubWhoCard(peers, h, env) {
       ]
     });
   }
-
-  const footLines = ["<font color='grey'>切换默认 `/to <ID或别名>`  ·  定向派单 `#<ID或别名> <需求>`</font>"];
-  if (offlineCount > 0) {
-    footLines.push(`<font color='grey'>另有 ${offlineCount} 个离线历史会话（终端运行 \`room who --verbose\` 查看）</font>`);
-  }
-  elements.push({
-    tag: 'markdown',
-    content: footLines.join('\n'),
-    text_size: 'notation',
-    margin: '0px'
-  });
 
   return {
     schema: '2.0',
@@ -2545,6 +2588,26 @@ async function formatHubWhoText(h, env, preloadedPeers = null) {
   }
   lines.push('切换默认：/to <ID或别名>', '定向派单：#<ID或别名> <需求>');
   return lines.join('\n');
+}
+
+async function switchHubTarget(rawTarget, h, deps) {
+  const { env, run } = deps;
+  const target = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+  if (!target) {
+    return { ok: false, handled: 'to-empty', target: null };
+  }
+  const resolved = resolveHubTarget(target, env);
+  if (!resolved.address) {
+    await sendBotText(run, h.ownerOpenId, `未找到会话「${singleLine(target)}」，请先发 /who 确认可用会话。`).catch(() => {});
+    return { ok: false, handled: 'to-not-found', target };
+  }
+  const updatedHub = configureHub({ target }, env);
+  await sendBotText(
+    run,
+    h.ownerOpenId,
+    `已切换默认接单会话为：${singleLine(target)}${resolved.address !== target ? ` (${resolved.address})` : ''}`
+  ).catch(() => {});
+  return { ok: true, handled: 'to', target, address: resolved.address, hub: updatedHub };
 }
 
 export async function handleBotMessage(event, deps) {
@@ -2626,18 +2689,10 @@ export async function handleBotMessage(event, deps) {
       await sendBotText(run, h.ownerOpenId, `${cur}\n用法：/to <会话别名|短ID|地址>（先发 /who 查看可选会话）`).catch(() => {});
       return { handled: 'to-status', target: h.target };
     }
-    const resolved = resolveHubTarget(rawTarget, env);
-    if (!resolved.address) {
-      await sendBotText(run, h.ownerOpenId, `未找到会话「${singleLine(rawTarget)}」，请先发 /who 确认可用会话。`).catch(() => {});
-      return { handled: 'to-not-found', target: rawTarget };
-    }
-    configureHub({ target: rawTarget }, env);
-    await sendBotText(
-      run,
-      h.ownerOpenId,
-      `已切换默认接单会话为：${singleLine(rawTarget)}${resolved.address !== rawTarget ? ` (${resolved.address})` : ''}`
-    ).catch(() => {});
-    return { handled: 'to', target: rawTarget, address: resolved.address };
+    const sw = await switchHubTarget(rawTarget, h, deps);
+    return sw.ok
+      ? { handled: 'to', target: sw.target, address: sw.address }
+      : { handled: sw.handled, target: sw.target };
   }
 
   if (/^\/status$/i.test(text)) {
