@@ -404,3 +404,52 @@ test('Codex discovery queries live holder PIDs once regardless of the number of 
     [1, 3, 4, 5, 6, 7].map(i => [rollout(i), 41, i === 1 ? cwd : null]));
   assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n'), ['-nP -F0pn -p 40,41']);
 });
+
+test('Codex sessions lazy-enroll on first Room command and are never auto-added or resurrected by room who', t => {
+  const { dir, env } = sandbox(t);
+  const day = join(env.CODEX_HOME, 'sessions', '2026', '12', '25');
+  mkdirSync(day, { recursive: true });
+  const realDay = realpathSync(day);
+  const enrolledId = '11111111-aaaa-4bbb-8ccc-123456789001';
+  const wildId = '22222222-aaaa-4bbb-8ccc-123456789002';
+  const project = join(dir, 'CodexApp');
+  mkdirSync(project, { recursive: true });
+  const enrolledRollout = join(realDay, 'rollout-2026-12-25T10-00-00-' + enrolledId + '.jsonl');
+  const wildRollout = join(realDay, 'rollout-2026-12-25T10-00-00-' + wildId + '.jsonl');
+  writeFileSync(enrolledRollout, JSON.stringify({ type: 'session_meta', payload: { id: enrolledId, cwd: project } }) + '\n');
+  writeFileSync(wildRollout, JSON.stringify({ type: 'session_meta', payload: { id: wildId, cwd: project } }) + '\n');
+
+  writeFileSync(join(dir, 'ps'), "#!/bin/sh\nprintf '%s\\n' '40 1 /bin/codex'\n", { mode: 0o700 });
+  writeFileSync(join(dir, 'lsof'), '#!/bin/sh\ncat "$FIELDS"\nexit 1\n', { mode: 0o700 });
+  const fields = join(dir, 'fields');
+  writeFileSync(fields, 'p40\0\nf1\0n' + enrolledRollout + '\0\nf2\0n' + wildRollout + '\0\n');
+
+  const run = (session, ...args) =>
+    JSON.parse(
+      execFileSync(process.execPath, [bin, ...args, '--json'], {
+        cwd: project,
+        encoding: 'utf8',
+        env: {
+          ...env,
+          PATH: dir + ':' + env.PATH,
+          FIELDS: fields,
+          ROOM_SESSION: session,
+          CODEX_THREAD_ID: session.startsWith('codex:') ? session.slice(6) : ''
+        }
+      })
+    );
+
+  // Before running any Room command, neither live Codex session appears in room who.
+  assert.deepEqual(run('', 'who').entries, []);
+
+  // First Room command inside enrolledId lazy-enrolls only that session; wildId stays out of room who.
+  assert.equal(run('codex:' + enrolledId, 'join').address, 'codex:' + enrolledId);
+  const afterJoin = run('', 'who').entries;
+  assert.deepEqual(afterJoin.map((e) => e.address), ['codex:' + enrolledId]);
+  assert.equal(afterJoin[0].active, true);
+  assert.equal(afterJoin[0].cwd, project);
+
+  // After room leave, room who does NOT resurrect the still-running Codex session.
+  assert.equal(run('', 'leave', 'codex:' + enrolledId).removed, true);
+  assert.deepEqual(run('', 'who').entries, []);
+});
