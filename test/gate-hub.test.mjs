@@ -1533,12 +1533,16 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   const longCode = Array.from({ length: 16 }, (_, i) => `const line${i} = ${i};`).join('\n');
   const replyCard = buildAgentReplyCard(
     `### 已完成修复\n\n【1. 统一收口（integrations/lark/hub.mjs）】\n- 修改 \`hub.mjs\`\n- 补齐单测\n\n【2. 验证与示例代码】\n\`\`\`js\n${longCode}\n\`\`\``,
-    { target: 'antigravity-6343ab15', address: 'antigravity:6343ab15-2d12-4e24-92dc-fbe0039070a9' }
+    {
+      target: 'antigravity-6343ab15',
+      address: 'antigravity:6343ab15-2d12-4e24-92dc-fbe0039070a9',
+      sessionTitle: '1225｜FIX｜绑定飞书Bot与修复命名钩子'
+    }
   );
   assert.equal(replyCard.schema, '2.0');
   assert.equal(replyCard.header.title.content, '已完成修复');
   assert.equal(replyCard.header.template, 'turquoise');
-  assert.equal(replyCard.header.subtitle.content, 'antigravity-6343ab15');
+  assert.equal(replyCard.header.subtitle.content, '1225｜FIX｜绑定飞书Bot与修复命名钩子');
   assert.equal(replyCard.header.text_tag_list[0].text.content, 'Antigravity');
   const firstHeadingMd = replyCard.body.elements.find((el) => el.tag === 'markdown');
   assert.match(firstHeadingMd.content, /<number_tag>1<\/number_tag>/);

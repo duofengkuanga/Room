@@ -1004,6 +1004,21 @@ function detectReplyTone(headerText, firstParagraph) {
   return { template: 'wathet', accent: 'blue', softBg: 'blue-50' };
 }
 
+function lookupSessionTitle(address, env) {
+  if (typeof address !== 'string' || !address.includes(':')) return null;
+  const norm = address.trim().toLowerCase();
+  const split = norm.indexOf(':');
+  const host = split > 0 ? norm.slice(0, split) : '';
+  const session = split > 0 ? norm.slice(split + 1) : '';
+  if ((host !== 'antigravity' && host !== 'codex') || !session) return null;
+  try {
+    const info = loadSessionMetaMap([{ address: norm, host, session }], env).get(norm);
+    return typeof info?.title === 'string' && info.title.trim() ? singleLine(info.title) : null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveReplySourceMeta(meta = {}) {
   const rawAddr = String(meta.address || meta.sender || meta.target || '').trim();
   const lower = rawAddr.toLowerCase();
@@ -1019,8 +1034,10 @@ function resolveReplySourceMeta(meta = {}) {
     tagText = clipText(singleLine(rawAddr.split(':', 1)[0]), 16) || 'Agent';
     tagColor = 'indigo';
   }
-  const targetLabel = singleLine(meta.target || meta.sender || '');
-  const subtitle = targetLabel ? clipText(targetLabel, 40) : '';
+  const explicitTitle = typeof meta.sessionTitle === 'string' && meta.sessionTitle.trim() ? singleLine(meta.sessionTitle) : null;
+  const lookedUpTitle = explicitTitle || lookupSessionTitle(meta.address || meta.sender, meta.env);
+  const fallbackLabel = singleLine(meta.target || meta.sender || '');
+  const subtitle = lookedUpTitle ? clipText(lookedUpTitle, 44) : fallbackLabel ? clipText(fallbackLabel, 40) : '';
   return { tagText, tagColor, subtitle };
 }
 
@@ -1035,7 +1052,7 @@ export function shouldRenderReplyAsCard(text) {
   const listCount = lines.filter((l) => LIST_ITEM_LINE_RE.test(l)).length;
   if (listCount >= 2) return true;
   const hasRichInline = /\*\*[^*\n]+\*\*/.test(s) || /`[^`\n]+`/.test(s);
-  if (hasRichInline && (s.length >= 60 || lines.length >= 3)) return true;
+  if (hasRichInline && (s.length >= 120 || lines.length >= 3)) return true;
   if (s.length >= 220 || lines.length >= 6) return true;
   return false;
 }
@@ -1500,7 +1517,7 @@ export async function syncHubReplies(deps) {
       run,
       h.ownerOpenId,
       body,
-      { sender: reply.sender, target: demand?.target, address: demand?.address },
+      { sender: reply.sender, target: demand?.target, address: demand?.address || reply.sender, env },
       log
     ).catch((error) => ({
       ok: false,
@@ -1565,7 +1582,7 @@ export async function syncHubReplies(deps) {
       run,
       h.ownerOpenId,
       extracted.text,
-      { target: demand.target, address },
+      { target: demand.target, address, env },
       log
     ).catch((error) => ({
       ok: false,
@@ -2718,7 +2735,7 @@ export async function handleBotMessage(event, deps) {
             run,
             h.ownerOpenId,
             res.response,
-            { target: route.target, address: resolved.address },
+            { target: route.target, address: resolved.address, env },
             log
           ).catch((error) => ({
             ok: false,
@@ -2761,7 +2778,7 @@ export async function handleBotMessage(event, deps) {
             run,
             h.ownerOpenId,
             res.response,
-            { target: route.target, address: resolved.address },
+            { target: route.target, address: resolved.address, env },
             log
           ).catch((error) => ({
             ok: false,
