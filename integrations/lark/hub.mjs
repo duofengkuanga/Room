@@ -2342,16 +2342,23 @@ function formatAgentTag(host) {
   return `<text_tag color='violet'>${escapeInlineMd(clipText(raw, 18))}</text_tag>`;
 }
 
-function buildWhoItemCard(p, isDefault, isLastInGroup) {
+function buildWhoItemCard(p, isCurrent, isLastInGroup) {
   const rawTitle = typeof p.title === 'string' && p.title.trim() ? clipText(singleLine(p.title), 36) : '';
   const titlePart = rawTitle ? `**${escapeInlineMd(rawTitle)}**` : "<font color='grey'>**未命名会话**</font>";
-  const tags = [];
-  if (isDefault) tags.push("<text_tag color='blue'>默认</text_tag>");
-  tags.push(p.active ? "<text_tag color='turquoise'>在线</text_tag>" : "<text_tag color='neutral'>待机</text_tag>");
+  const stateTag = p.active
+    ? "<text_tag color='turquoise'>在线</text_tag>"
+    : "<text_tag color='neutral'>待机</text_tag>";
 
   const agentTag = formatAgentTag(p.host);
-  const projectText = p.project ? escapeInlineMd(clipText(singleLine(p.project), 24)) : '—';
-  const aliasText = p.name ? `**${escapeInlineMd(clipText(singleLine(p.name), 24))}**` : '—';
+  const metaParts = [agentTag];
+  if (p.project) {
+    metaParts.push(`<font color='grey'>项目</font> ${escapeInlineMd(clipText(singleLine(p.project), 24))}`);
+  }
+  if (p.name) {
+    const aliasText = `**${escapeInlineMd(clipText(singleLine(p.name), 24))}**`;
+    metaParts.push(p.project ? `<font color='grey'>·  别名</font> ${aliasText}` : `<font color='grey'>别名</font> ${aliasText}`);
+  }
+
   const idText = escapeInlineMd(clipText(singleLine(p.id || p.address), 40));
   const switchTarget = singleLine(p.name || p.id || p.address);
   const idElement = {
@@ -2360,7 +2367,7 @@ function buildWhoItemCard(p, isDefault, isLastInGroup) {
     text_size: 'notation',
     margin: '0px'
   };
-  const bottomElement = isDefault
+  const bottomElement = isCurrent
     ? idElement
     : {
         tag: 'column_set',
@@ -2403,19 +2410,19 @@ function buildWhoItemCard(p, isDefault, isLastInGroup) {
         tag: 'column',
         width: 'weighted',
         weight: 1,
-        background_style: isDefault ? 'blue-50' : 'grey-50',
-        padding: '10px 12px',
+        background_style: isCurrent ? 'blue-50' : 'grey-50',
+        padding: isCurrent ? '12px 14px' : '10px 12px',
         vertical_spacing: '4px',
         elements: [
           {
             tag: 'markdown',
-            content: `${titlePart} ${tags.join(' ')}`,
+            content: `${titlePart} ${stateTag}`,
             text_size: 'normal',
             margin: '0px'
           },
           {
             tag: 'markdown',
-            content: `${agentTag}  <font color='grey'>项目</font> ${projectText}  <font color='grey'>·  别名</font> ${aliasText}`,
+            content: metaParts.join('  '),
             text_size: 'notation',
             margin: '0px'
           },
@@ -2439,55 +2446,38 @@ function classifyHubWhoPeers(peers, h, env) {
             p.name?.toLowerCase() === currentTargetKey ||
             p.address?.toLowerCase() === currentTargetKey))
     );
-  const sortGroup = (list) => [...list].sort((a, b) => Number(isDefaultPeer(b)) - Number(isDefaultPeer(a)));
 
-  const active = sortGroup(visible.filter((p) => p.active));
-  const registered = sortGroup(
-    visible.filter((p) => !p.active && (p.name || p.status !== 'offline' || isDefaultPeer(p)))
-  );
-  const offlineCount = visible.length - active.length - registered.length;
-  return { visible, active, registered, offlineCount, isDefaultPeer };
+  const listed = visible.filter((p) => p.active || p.name || p.status !== 'offline' || isDefaultPeer(p));
+  const current = listed.find((p) => isDefaultPeer(p)) || null;
+  const others = listed
+    .filter((p) => p !== current)
+    .sort((a, b) => {
+      if (Boolean(a.active) !== Boolean(b.active)) return b.active ? 1 : -1;
+      if (Boolean(a.name) !== Boolean(b.name)) return b.name ? 1 : -1;
+      const obsDiff = Number(b.observed_at || 0) - Number(a.observed_at || 0);
+      if (obsDiff !== 0) return obsDiff;
+      return String(a.id || a.address || '').localeCompare(String(b.id || b.address || ''));
+    });
+
+  const onlineCount = listed.filter((p) => p.active).length;
+  const standbyCount = listed.length - onlineCount;
+  const offlineCount = visible.length - listed.length;
+  return { visible, listed, current, others, onlineCount, standbyCount, offlineCount, isDefaultPeer };
 }
 
 export function buildHubWhoCard(peers, h, env) {
-  const { active, registered, isDefaultPeer } = classifyHubWhoPeers(peers, h, env);
-  const activeShown = active.slice(0, 8);
-  const regShown = registered.slice(0, 8);
+  const { listed, current, others, onlineCount, standbyCount } = classifyHubWhoPeers(peers, h, env);
+  const othersShown = others.slice(0, 12);
 
-  const defaultSummary = h.target ? singleLine(h.target) : '未设置';
-  const subtitle = `在线 ${active.length} · 待机 ${registered.length} · 默认 ${defaultSummary}`;
+  const currentSummary = current
+    ? singleLine(current.name || current.id || current.address)
+    : h.target
+      ? singleLine(h.target)
+      : '未设置';
+  const subtitle = listed.length > 0 ? `在线 ${onlineCount} · 待机 ${standbyCount}` : '暂无可用会话';
 
   const elements = [];
-  if (activeShown.length > 0) {
-    elements.push({
-      tag: 'markdown',
-      content: `**<font color='blue'>在线活跃</font>** <font color='grey'>(${active.length})</font>`,
-      text_size: 'notation',
-      margin: '0px 0px 6px 0px'
-    });
-    activeShown.forEach((p, idx) => {
-      const isLast = idx === activeShown.length - 1;
-      const item = buildWhoItemCard(p, isDefaultPeer(p), isLast && regShown.length === 0);
-      if (isLast && regShown.length > 0) item.margin = '0px 0px 12px 0px';
-      elements.push(item);
-    });
-  }
-
-  if (regShown.length > 0) {
-    elements.push({
-      tag: 'markdown',
-      content: `**<font color='grey'>已登记待机</font>** <font color='grey'>(${registered.length})</font>`,
-      text_size: 'notation',
-      margin: '0px 0px 6px 0px'
-    });
-    regShown.forEach((p, idx) => {
-      const isLast = idx === regShown.length - 1;
-      const item = buildWhoItemCard(p, isDefaultPeer(p), isLast);
-      elements.push(item);
-    });
-  }
-
-  if (activeShown.length === 0 && regShown.length === 0) {
+  if (listed.length === 0) {
     elements.push({
       tag: 'column_set',
       flex_mode: 'none',
@@ -2509,6 +2499,54 @@ export function buildHubWhoCard(peers, h, env) {
         }
       ]
     });
+  } else {
+    elements.push({
+      tag: 'markdown',
+      content: "**<font color='blue'>当前</font>**",
+      text_size: 'notation',
+      margin: '0px 0px 6px 0px'
+    });
+    if (current) {
+      const currentCard = buildWhoItemCard(current, true, othersShown.length === 0);
+      if (othersShown.length > 0) currentCard.margin = '0px 0px 12px 0px';
+      elements.push(currentCard);
+    } else {
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        margin: othersShown.length > 0 ? '0px 0px 12px 0px' : '0px',
+        columns: [
+          {
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            background_style: 'grey-50',
+            padding: '10px 12px',
+            elements: [
+              {
+                tag: 'markdown',
+                content: "<font color='grey'>暂未指定当前会话，点击下方「切换」即可设为默认。</font>",
+                text_size: 'notation',
+                margin: '0px'
+              }
+            ]
+          }
+        ]
+      });
+    }
+
+    if (othersShown.length > 0) {
+      elements.push({
+        tag: 'markdown',
+        content: `**<font color='grey'>其他</font>** <font color='grey'>(${others.length})</font>`,
+        text_size: 'notation',
+        margin: '0px 0px 6px 0px'
+      });
+      othersShown.forEach((p, idx) => {
+        const isLast = idx === othersShown.length - 1;
+        elements.push(buildWhoItemCard(p, false, isLast));
+      });
+    }
   }
 
   return {
@@ -2516,14 +2554,14 @@ export function buildHubWhoCard(peers, h, env) {
     config: {
       update_multi: true,
       width_mode: 'default',
-      summary: { content: `本机会话（在线 ${active.length} / 待机 ${registered.length}）` }
+      summary: { content: `本机会话 · 当前 ${currentSummary}（其他 ${others.length}）` }
     },
     header: {
       title: { tag: 'plain_text', content: '本机会话' },
       subtitle: { tag: 'plain_text', content: subtitle },
       template: 'blue',
       icon: { tag: 'standard_icon', token: 'ai-common_colorful' },
-      text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: `在线 ${active.length}` }, color: 'blue' }]
+      text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: `共 ${listed.length} 个` }, color: 'blue' }]
     },
     body: {
       direction: 'vertical',
@@ -2552,7 +2590,7 @@ async function formatHubWhoText(h, env, preloadedPeers = null) {
     if (!res.ok) return '读取本机 Room 会话失败：' + res.error;
     peers = res.peers;
   }
-  const { visible, active, registered, offlineCount, isDefaultPeer } = classifyHubWhoPeers(peers, h, env);
+  const { visible, current, others, onlineCount, standbyCount, offlineCount, isDefaultPeer } = classifyHubWhoPeers(peers, h, env);
 
   const formatEntry = (p) => {
     const idLabel = singleLine(p.name || p.id || p.address);
@@ -2575,18 +2613,16 @@ async function formatHubWhoText(h, env, preloadedPeers = null) {
     return '当前本机没有已登记会话。\n请在目标 Codex / agy 对话中发送 /room 或运行 room join 登记。';
   }
 
-  const lines = [`本机会话（在线 ${active.length} · 已登记 ${active.length + registered.length}）`];
-  if (active.length) {
-    lines.push('', `【在线活跃 (${active.length})】`, ...active.slice(0, 12).map(formatEntry));
+  const lines = [`本机会话（在线 ${onlineCount} · 待机 ${standbyCount}）`];
+  if (current) {
+    lines.push('', '【当前】', formatEntry(current));
   }
-  if (registered.length) {
-    lines.push('', `【已登记 (${registered.length})】`, ...registered.slice(0, 8).map(formatEntry));
+  if (others.length) {
+    lines.push('', `【其他 (${others.length})】`, ...others.slice(0, 12).map(formatEntry));
   }
-  lines.push('', '────────────');
   if (offlineCount > 0) {
-    lines.push(`历史离线：${offlineCount} 个（终端运行 room who --verbose 查看）`);
+    lines.push('', `历史离线：${offlineCount} 个（终端运行 room who --verbose 查看）`);
   }
-  lines.push('切换默认：/to <ID或别名>', '定向派单：#<ID或别名> <需求>');
   return lines.join('\n');
 }
 

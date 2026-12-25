@@ -1539,6 +1539,9 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.equal(whoCard.schema, '2.0');
   assert.equal(whoCard.config.width_mode, 'default');
   const whoCardJson = JSON.stringify(whoCard);
+  assert.match(whoCardJson, /<font color='blue'>当前<\/font>/);
+  assert.doesNotMatch(whoCardJson, /在线活跃/);
+  assert.doesNotMatch(whoCardJson, /已登记待机/);
   assert.doesNotMatch(whoCardJson, /切换默认.*\/to/);
   assert.doesNotMatch(whoCardJson, /定向派单/);
   assert.doesNotMatch(whoCardJson, /离线历史会话/);
@@ -1547,7 +1550,7 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.equal(whoItem.columns[0].background_style, 'blue-50');
   assert.doesNotMatch(JSON.stringify(whoItem), /"tag":"button"/, 'default session should not show switch button');
   const itemText = whoItem.columns[0].elements.map((e) => e.content).join('\n');
-  assert.match(itemText, /<text_tag color='blue'>默认<\/text_tag>/);
+  assert.match(itemText, /<text_tag color='neutral'>待机<\/text_tag>/);
   assert.match(itemText, /<text_tag color='violet'>sample<\/text_tag>/);
   assert.match(itemText, /别名.*alpha/);
   assert.match(itemText, /`sample-worker`/);
@@ -1688,8 +1691,9 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     assert.equal(whoAfterAgyClear.handled, 'who');
     assert.equal(whoAfterAgyClear.mode, 'card');
     const cardText = JSON.stringify(botCards.at(-1));
+    assert.match(cardText, /<font color='blue'>当前<\/font>/);
     assert.match(cardText, /antigravity-aaaaaaaa/);
-    assert.match(cardText, /<text_tag color='blue'>默认<\/text_tag>/);
+    assert.match(cardText, /<font color='grey'>其他<\/font>/);
   }
 
   // Follow-up message to the /clear agy session keeps --dangerously-skip-permissions without --sandbox
@@ -1720,7 +1724,9 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     const whoMultiCard = botCards.at(-1);
     const cardText = JSON.stringify(whoMultiCard);
     assert.match(cardText, /codex-11111111/);
-    assert.match(cardText, /<text_tag color='blue'>默认<\/text_tag>/);
+    assert.match(cardText, /<font color='blue'>当前<\/font>/);
+    assert.match(cardText, /<font color='grey'>其他<\/font>/);
+    assert.doesNotMatch(cardText, /在线活跃|已登记待机/);
     assert.doesNotMatch(cardText, /切换默认.*\/to/);
     assert.doesNotMatch(cardText, /离线历史会话/);
 
@@ -1814,8 +1820,58 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     const offlineCard = buildHubWhoCard(peers, { ...hubState(readState(clearEnv)), target: 'antigravity-22222222' }, clearEnv);
     const offlineCardText = JSON.stringify(offlineCard);
     assert.match(offlineCardText, /antigravity-22222222/);
-    assert.match(offlineCardText, /已登记待机/);
+    assert.match(offlineCardText, /<font color='blue'>当前<\/font>/);
     assert.doesNotMatch(offlineCardText, /另有 1 个离线历史会话/);
+
+    // "当前" + "其他" grouping mixes online and standby sessions in "其他", with online sorted ahead of standby
+    const mixedCard = buildHubWhoCard(
+      [
+        {
+          address: offlineDefaultAddr,
+          host: 'antigravity',
+          id: 'antigravity-22222222',
+          session: offlineDefaultId,
+          name: null,
+          status: 'registered',
+          active: false,
+          project: 'Room',
+          title: '当前无头会话'
+        },
+        {
+          address: 'codex:33333333-4444-4555-8666-777777777777',
+          host: 'codex',
+          id: 'codex-33333333',
+          session: '33333333-4444-4555-8666-777777777777',
+          name: null,
+          status: 'registered',
+          active: false,
+          project: 'Room',
+          title: '其他待机会话'
+        },
+        {
+          address: 'antigravity:44444444-5555-4666-8777-888888888888',
+          host: 'antigravity',
+          id: 'antigravity-44444444',
+          session: '44444444-5555-4666-8777-888888888888',
+          name: null,
+          status: 'available',
+          active: true,
+          project: 'Room',
+          title: '其他在线会话'
+        }
+      ],
+      { ...hubState(readState(clearEnv)), target: 'antigravity-22222222' },
+      clearEnv
+    );
+    const mixedItems = mixedCard.body.elements.filter((el) => el.tag === 'column_set');
+    assert.equal(mixedItems.length, 3);
+    assert.match(JSON.stringify(mixedItems[0]), /当前无头会话/);
+    assert.equal(mixedItems[0].columns[0].background_style, 'blue-50');
+    assert.match(JSON.stringify(mixedItems[1]), /其他在线会话/);
+    assert.match(JSON.stringify(mixedItems[1]), /<text_tag color='turquoise'>在线<\/text_tag>/);
+    assert.match(JSON.stringify(mixedItems[2]), /其他待机会话/);
+    assert.match(JSON.stringify(mixedItems[2]), /<text_tag color='neutral'>待机<\/text_tag>/);
+    assert.doesNotMatch(JSON.stringify(mixedCard), /别名.*—/, 'sessions without alias should omit placeholder');
 
     const inspectRoom = new Room(null, clearEnv.ROOM_HOME);
     try {
