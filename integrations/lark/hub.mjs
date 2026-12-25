@@ -972,7 +972,7 @@ function demandWakeSuffix(code, wake) {
 }
 
 function demandAckText(target, code, wake) {
-  if (wake === 'accepted' || wake === 'queued' || wake === 'submitted') return '[啊？][啊？][啊？]';
+  if (wake === 'accepted' || wake === 'queued' || wake === 'submitted') return '[啊？][啊？][啊？]在看了，别叫';
   return `已派发给 ${singleLine(target)}${demandWakeSuffix(code, wake)}`;
 }
 

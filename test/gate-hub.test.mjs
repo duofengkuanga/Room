@@ -552,7 +552,7 @@ test('hub delivers live antigravity windows via room dm first and falls back to 
   );
   assert.equal(liveRes.handled, 'demand');
   assert.equal(liveRes.wake, 'accepted');
-  assert.equal(sentTexts[0], '[啊？][啊？][啊？]');
+  assert.equal(sentTexts[0], '[啊？][啊？][啊？]在看了，别叫');
   assert.equal(existsSync(invocationsPath), false);
 
   await agySession.reply(liveRes.id, '当前在 main，无未推送提交。');
