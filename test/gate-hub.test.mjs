@@ -25,9 +25,12 @@ import {
   handleBotMessage,
   handleCardAction,
   hubState,
+  parseAgyPrintResponse,
   parseCustomGateReply,
   parseDemandRouting,
-  syncApprovalCard
+  splitBotText,
+  syncApprovalCard,
+  syncHubReplies
 } from '../integrations/lark/hub.mjs';
 import { readState } from '../integrations/lark/lark.mjs';
 
@@ -340,4 +343,256 @@ test('unified room lark hub on starts single daemon running both HTTP polling an
   const stopRes = JSON.parse((await run(process.execPath, [cli, 'lark', 'stop', '--json'], { env: cliEnv })).stdout);
   assert.equal(stopRes.stopped, true);
   daemonPid = null;
+});
+
+test('hub auto-executes interactive antigravity sessions via agy -p and replies back to Feishu', async (t) => {
+  const env = makeTempEnv(t);
+  const convId = '4467f7ea-0fe5-467b-879b-26bbd814a3a8';
+  const agySession = new Room(`antigravity:${convId}`, env.ROOM_HOME);
+  agySession.catalog.rename('roomtest');
+  agySession.close();
+
+  const fakeAgyDir = join(env.HOME, 'fake-bin');
+  mkdirSync(fakeAgyDir, { recursive: true });
+  const fakeAgy = join(fakeAgyDir, 'agy');
+  const invocationsPath = join(env.HOME, 'agy-calls.jsonl');
+  writeFileSync(
+    fakeAgy,
+    [
+      '#!' + process.execPath,
+      "const fs = require('node:fs');",
+      'const args = process.argv.slice(2);',
+      "const pIdx = args.indexOf('-p');",
+      "const cIdx = args.indexOf('--conversation');",
+      'const prompt = pIdx >= 0 ? args[pIdx + 1] : "";',
+      'const conv = cIdx >= 0 ? args[cIdx + 1] : "";',
+      'fs.appendFileSync(process.env.AGY_CALLS, JSON.stringify({ conv, cwd: process.cwd(), prompt }) + "\\n");',
+      'if (prompt.includes("触发报错")) { process.stderr.write("model backend failed\\n"); process.exit(1); }',
+      'console.log(JSON.stringify({ conversation_id: conv, status: "SUCCESS", response: "已核对，代码全部推送到 origin/main。" }));'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+
+  const testEnv = { ...env, ROOM_AGY_BIN: fakeAgy, AGY_CALLS: invocationsPath };
+  configureHub({ enabled: true, ownerOpenId: 'ou_owner', target: 'roomtest', defaultCwd: env.HOME }, testEnv);
+
+  const sentTexts = [];
+  const fakeRun = async (args) => {
+    const tIdx = args.indexOf('--text');
+    const cIdx = args.indexOf('--content');
+    const text = tIdx >= 0 ? args[tIdx + 1] : cIdx >= 0 ? JSON.parse(args[cIdx + 1]).text : '';
+    sentTexts.push(text);
+    return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_bot_${sentTexts.length}` } }) };
+  };
+
+  const deps = {
+    env: testEnv,
+    run: fakeRun,
+    deliver: async () => {
+      throw new Error('antigravity session should not fall back to passive room dm');
+    },
+    log: () => {}
+  };
+
+  const okRes = await handleBotMessage(
+    {
+      message_id: 'om_user_1',
+      chat_id: 'oc_p2p',
+      chat_type: 'p2p',
+      sender_type: 'user',
+      sender_id: 'ou_owner',
+      content: '看下代码全推了没'
+    },
+    deps
+  );
+  assert.equal(okRes.handled, 'demand-agy');
+  assert.equal(okRes.conversationId, convId);
+  assert.equal(sentTexts.length, 2);
+  assert.match(sentTexts[0], /已转交 roomtest 处理中/);
+  assert.equal(sentTexts[1], '已核对，代码全部推送到 origin/main。');
+
+  const calls = readFileSync(invocationsPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].conv, convId);
+  assert.match(calls[0].prompt, /看下代码全推了没/);
+
+  // Failure surfaces error back to Feishu instead of failing silently
+  const failRes = await handleBotMessage(
+    {
+      message_id: 'om_user_2',
+      chat_id: 'oc_p2p',
+      chat_type: 'p2p',
+      sender_type: 'user',
+      sender_id: 'ou_owner',
+      content: '触发报错'
+    },
+    deps
+  );
+  assert.equal(failRes.handled, 'demand-agy');
+  assert.match(sentTexts.at(-1), /处理失败（roomtest）：.*model backend failed/);
+
+  // Long text splitting and JSON parsing helpers
+  const parts = splitBotText('a'.repeat(4000) + '\n' + 'b'.repeat(4000), 3500);
+  assert.ok(parts.length >= 3);
+  assert.equal(parseAgyPrintResponse('noise\n{"status":"SUCCESS","response":"ok","conversation_id":"' + convId + '"}').text, 'ok');
+});
+
+test('hub reports accurate wake state and auto-forwards Room replies back to Feishu once', async (t) => {
+  const env = makeTempEnv(t);
+  configureHub({ enabled: true, ownerOpenId: 'ou_owner', target: 'sample:worker' }, env);
+
+  const worker = new Room('sample:worker', env.ROOM_HOME);
+  const bridge = new Room('bridge:lark', env.ROOM_HOME);
+  t.after(() => {
+    worker.close();
+    bridge.close();
+  });
+
+  const sentTexts = [];
+  const fakeRun = async (args) => {
+    const tIdx = args.indexOf('--text');
+    const cIdx = args.indexOf('--content');
+    const text = tIdx >= 0 ? args[tIdx + 1] : cIdx >= 0 ? JSON.parse(args[cIdx + 1]).text : '';
+    sentTexts.push(text);
+    return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_bot_${sentTexts.length}` } }) };
+  };
+
+  const deps = {
+    env,
+    run: fakeRun,
+    deliver: async (target, note) => {
+      const sent = await bridge.dm(target, note);
+      return { code: 0, wake: 'parked', id: sent.id };
+    },
+    log: () => {}
+  };
+
+  const dispatched = await handleBotMessage(
+    {
+      message_id: 'om_user_dm_1',
+      chat_id: 'oc_p2p',
+      chat_type: 'p2p',
+      sender_type: 'user',
+      sender_id: 'ou_owner',
+      content: '检查一下部署日志'
+    },
+    deps
+  );
+  assert.equal(dispatched.handled, 'demand');
+  assert.ok(dispatched.id);
+  // Accurate parked notice instead of misleading "已通知目标会话"
+  assert.match(sentTexts[0], /仅存入收件箱，目标会话无法自动唤醒/);
+
+  // Worker replies via Room -> syncHubReplies forwards it to Feishu exactly once
+  const taken = worker.take();
+  assert.equal(taken.id, dispatched.id);
+  await worker.reply(taken.id, '部署日志正常，未发现 5xx 错误。');
+
+  const sync1 = await syncHubReplies(deps);
+  assert.equal(sync1.forwarded, 1);
+  assert.equal(sentTexts.at(-1), '部署日志正常，未发现 5xx 错误。');
+
+  // Second sync does not duplicate the reply
+  const sync2 = await syncHubReplies(deps);
+  assert.equal(sync2.forwarded, 0);
+  assert.equal(sentTexts.length, 2);
+});
+
+test('hub agy queue runs per-conversation turns serially without blocking concurrent card approvals', async (t) => {
+  const env = makeTempEnv(t);
+  const convId = '11111111-2222-4333-8444-555555555555';
+  const agySession = new Room(`antigravity:${convId}`, env.ROOM_HOME);
+  agySession.catalog.rename('serialtest');
+  agySession.close();
+  configureHub({ enabled: true, ownerOpenId: 'ou_owner', target: 'serialtest' }, env);
+
+  const sentTexts = [];
+  const fakeRun = async (args) => {
+    if (args[1] === '+messages-send') {
+      const tIdx = args.indexOf('--text');
+      const cIdx = args.indexOf('--content');
+      const text = tIdx >= 0 ? args[tIdx + 1] : cIdx >= 0 ? args[cIdx + 1] : '';
+      sentTexts.push(text);
+      return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_bot_${sentTexts.length}`, chat_id: 'oc_p2p' } }) };
+    }
+    return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: {} }) };
+  };
+
+  // Mimic startHubController's detached per-conversation queue
+  const queues = new Map();
+  const agyQueueDepth = (id) => queues.get(id)?.pending ?? 0;
+  const scheduleAgyJob = (id, fn) => {
+    const slot = queues.get(id) || { tail: Promise.resolve(), pending: 0 };
+    slot.pending += 1;
+    const p = slot.tail.then(fn, fn).finally(() => {
+      slot.pending = Math.max(0, slot.pending - 1);
+      if (slot.pending === 0) queues.delete(id);
+    });
+    slot.tail = p;
+    queues.set(id, slot);
+    return { promise: p };
+  };
+
+  let releaseFirst;
+  const firstStarted = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let finishFirst;
+  const firstHold = new Promise((resolve) => {
+    finishFirst = resolve;
+  });
+  const order = [];
+
+  const deps = {
+    env,
+    run: fakeRun,
+    deliver: async () => ({ code: 0, wake: 'accepted', id: null }),
+    scheduleAgyJob,
+    agyQueueDepth,
+    runAgy: async ({ prompt }) => {
+      if (prompt.includes('第一条')) {
+        order.push('start-1');
+        releaseFirst();
+        await firstHold;
+        order.push('end-1');
+        return { ok: true, response: '第一条完成' };
+      }
+      order.push('start-2');
+      order.push('end-2');
+      return { ok: true, response: '第二条完成' };
+    },
+    log: () => {}
+  };
+
+  const r1 = await handleBotMessage(
+    { message_id: 'om_q_1', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '第一条任务' },
+    deps
+  );
+  await firstStarted;
+
+  // While first turn is still running, second message queues cleanly AND card approval resolves without blocking
+  const r2 = await handleBotMessage(
+    { message_id: 'om_q_2', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '第二条任务' },
+    deps
+  );
+  assert.equal(r1.queuedAhead, 0);
+  assert.equal(r2.queuedAhead, 1);
+  assert.ok(sentTexts.some((t) => /前方 1 项/.test(t)));
+
+  const gate = createIntervention({ kind: 'approval', host: 'agy', title: '运行中触发的审批' }, env);
+  const act = await handleCardAction(
+    { event_id: 'ev_mid', operator_id: 'ou_owner', action_value: JSON.stringify({ gateId: gate.id, decision: 'allow' }) },
+    deps
+  );
+  assert.equal(act.handled, true);
+  assert.equal(getIntervention(gate.id, env).decision, 'allow');
+
+  finishFirst();
+  await Promise.all([r1.job, r2.job]);
+  assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2']);
+  assert.ok(sentTexts.includes('第一条完成'));
+  assert.ok(sentTexts.includes('第二条完成'));
 });

@@ -257,7 +257,7 @@ function runRoomDm(owner, text, env) {
       } catch {}
       if (!settled) {
         settled = true;
-        resolve({ code: 'timeout', wake: null });
+        resolve({ code: 'timeout', wake: null, id: null });
       }
     }, 30_000);
     child.stdout.on('data', (chunk) => {
@@ -267,19 +267,21 @@ function runRoomDm(owner, text, env) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ code: null, wake: null });
+      resolve({ code: null, wake: null, id: null });
     });
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       let wake = null;
+      let id = null;
       try {
         const parsed = JSON.parse(stdout.trim());
         if (typeof parsed?.wake === 'string') wake = parsed.wake;
         else if (typeof parsed?.delivery === 'string') wake = parsed.delivery;
+        if (typeof parsed?.id === 'string' && parsed.id) id = parsed.id;
       } catch {}
-      resolve({ code: code ?? 1, wake });
+      resolve({ code: code ?? 1, wake, id });
     });
   });
 }
@@ -414,6 +416,11 @@ async function serve(interval, once, env = process.env) {
       noteWake(env, owner, res.wake, Date.now());
       return res.code;
     };
+    const deliverHub = async (owner, note) => {
+      const res = await runRoomDm(owner, note, env);
+      noteWake(env, owner, res.wake, Date.now());
+      return res;
+    };
     const react = ackEmoji
       ? async (messageId, as = 'user') => {
           if (!MESSAGE_ID_RE.test(String(messageId))) return;
@@ -443,7 +450,7 @@ async function serve(interval, once, env = process.env) {
         bin,
         env,
         run,
-        deliver,
+        deliver: deliverHub,
         log: (line) => appendPollerLog(line, env)
       });
     }
@@ -589,7 +596,7 @@ async function handleHub(rest, flags, json, env) {
       target = null;
     }
   }
-  const updated = configureHub({ enabled: true, ownerOpenId, target }, env);
+  const updated = configureHub({ enabled: true, ownerOpenId, target, defaultCwd: process.cwd() }, env);
   await stopPollerIfRunning(env);
   const pid = await ensurePoller(LARK_DEFAULT_INTERVAL_S, env);
   if (!pid) throw new Error('启动飞书统一守护进程失败，请查看 ' + pollerLogPath(env));

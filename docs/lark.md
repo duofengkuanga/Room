@@ -74,7 +74,9 @@ room gate request --kind question --title "选择实现方案" --options "方案
 ```
 
 - **单张聚合待办卡**：所有 `pending` 的审批与提问自动汇总在个人 Bot 单聊的 1 张 Card 2.0 卡片中，不设超时自动过期（跨 14 天自动续卡）；点按钮 1 秒内放行并原地更新卡片，也支持直接引用卡片回复自由文本（如 `G-1 改成跳登录页`）。
-- **单聊直接发需求**：直接给个人 Bot 发消息会转发到默认接单会话；消息前加 `#<会话别名>` 可定向派给指定工程会话。
+- **单聊自动处理与自动回复**：直接给个人 Bot 发消息会路由到默认接单会话，消息前加 `#<会话别名>` 可定向派给指定会话：
+  - 目标为普通交互 `agy` 会话（`antigravity:<uuid>`）时，守护进程在按会话串行的后台队列中通过 `agy -p --conversation <uuid>` 自动执行并把最终答复发回飞书（不阻塞审批卡片回调）；
+  - 目标为 `agy:receiver`、`codex:*`、`pi:*` 等其他 Room 会话时，通过 `room dm` 派发并自动监听 `room reply` 回信转发回飞书，同时按真实 `wake` 状态回报是否已唤醒。
 - **Codex 对接设计**：详见 [docs/lark-gate-codex.md](lark-gate-codex.md)。
 
 ## 多人协作群（`room lark party`）

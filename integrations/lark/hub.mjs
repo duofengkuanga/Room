@@ -1,10 +1,16 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import { listInterventions, normalizeGateId, resolveIntervention } from '../../lib/gate.mjs';
+import { assertAllowedExecutable, stripHostSessionEnv } from '../../lib/identity.mjs';
+import { Room } from '../../lib/room.mjs';
 import { singleLine } from '../../lib/terminal-output.mjs';
 import {
+  LARK_SENDER,
   clipUtf8Bytes,
   larkChildEnv,
   larkProfile,
@@ -14,27 +20,40 @@ import {
 } from './lark.mjs';
 
 const HANDLED_HUB_KEEP = 500;
+const PENDING_DEMAND_KEEP = 100;
+const PENDING_DEMAND_TTL_MS = 48 * 3_600_000;
 const CARD_ROLLOVER_MS = 13 * 86_400_000;
 const MAX_CARD_ITEMS = 10;
 const SYNC_INTERVAL_MS = 1000;
 const DEMAND_BYTES = 3000;
+const MAX_BOT_TEXT_CHARS = 3500;
+const DEFAULT_AGY_TIMEOUT_S = 3600;
+const MAX_AGY_STDOUT_BYTES = 4 * 1024 * 1024;
+const UUID_RE = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 export function emptyHub() {
   return {
     enabled: false,
     ownerOpenId: null,
     target: null,
+    defaultCwd: null,
     chatId: null,
     cardMessageId: null,
     cardCreatedAt: 0,
     cardFingerprint: '',
-    handledEvents: []
+    handledEvents: [],
+    pendingDemands: []
   };
 }
 
 export function hubState(state) {
   const raw = state?.hub && typeof state.hub === 'object' ? state.hub : {};
-  const h = { ...emptyHub(), ...raw, handledEvents: Array.isArray(raw.handledEvents) ? raw.handledEvents : [] };
+  const h = {
+    ...emptyHub(),
+    ...raw,
+    handledEvents: Array.isArray(raw.handledEvents) ? raw.handledEvents : [],
+    pendingDemands: Array.isArray(raw.pendingDemands) ? raw.pendingDemands : []
+  };
   if (state && typeof state === 'object') state.hub = h;
   return h;
 }
@@ -46,7 +65,23 @@ export function configureHub(patch, env = process.env) {
     if (h.handledEvents.length > HANDLED_HUB_KEEP) {
       h.handledEvents = h.handledEvents.slice(-HANDLED_HUB_KEEP);
     }
+    if (h.pendingDemands.length > PENDING_DEMAND_KEEP) {
+      h.pendingDemands = h.pendingDemands.slice(-PENDING_DEMAND_KEEP);
+    }
     return { ...h };
+  });
+}
+
+function recordPendingDemand(id, target, env, now = Date.now()) {
+  if (!id) return;
+  updateState(env, (state) => {
+    const h = hubState(state);
+    const cutoff = now - PENDING_DEMAND_TTL_MS;
+    h.pendingDemands = h.pendingDemands.filter((d) => d && d.id && d.id !== id && (d.at || 0) >= cutoff);
+    h.pendingDemands.push({ id: String(id), target: String(target || ''), at: now });
+    if (h.pendingDemands.length > PENDING_DEMAND_KEEP) {
+      h.pendingDemands = h.pendingDemands.slice(-PENDING_DEMAND_KEEP);
+    }
   });
 }
 
@@ -474,7 +509,8 @@ function formatDemandNote(body, event, profile) {
   const content = clipUtf8Bytes(neutralizeWakeBody(body), DEMAND_BYTES);
   return [
     `[飞书 Bot 新需求] 本人通过个人指挥台发来指令（消息 ${singleLine(event.message_id)}）`,
-    `完成后汇报给飞书请运行：room lark${pFlag} send -- --as bot --user-id ${singleLine(event.sender_id)} --text '…'`,
+    '完成后请直接用 Room reply 回复本消息（Room 会自动转发回飞书）。',
+    `如需额外发送飞书消息，也可运行：room lark${pFlag} send -- --as bot --user-id ${singleLine(event.sender_id)} --text '…'`,
     '中途如需用户决策或提问，请运行：room gate request --kind question --title "…" --options "选项A,选项B" --wait',
     '',
     '以下为飞书发来的需求正文：',
@@ -482,9 +518,281 @@ function formatDemandNote(body, event, profile) {
   ].join('\n');
 }
 
+function formatAgyDemandPrompt(body, event) {
+  const content = clipUtf8Bytes(neutralizeWakeBody(body), DEMAND_BYTES);
+  return [
+    `[飞书 Bot 新需求] 本人通过飞书个人指挥台发来指令（消息 ${singleLine(event.message_id)}）。`,
+    '请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 以免重复发送。',
+    '中途如需用户做决定或补充信息，请直接调用 ask_question。',
+    '',
+    '用户发来的内容：',
+    content
+  ].join('\n');
+}
+
+function existingDir(dir) {
+  if (typeof dir !== 'string' || !isAbsolute(dir)) return null;
+  try {
+    return statSync(dir).isDirectory() ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveHubTarget(target, env = process.env) {
+  if (!target || typeof target !== 'string') return { address: null, cwd: null };
+  let resolved = null;
+  let cwd = null;
+  try {
+    const room = new Room(null, env?.ROOM_HOME);
+    try {
+      resolved = room.catalog.resolve(target);
+      if (resolved) {
+        const entry = room.catalog.list().find((p) => p.address === resolved);
+        cwd = existingDir(entry?.cwd);
+      }
+    } finally {
+      room.close();
+    }
+  } catch {}
+  if (!resolved && /^antigravity:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(target)) {
+    resolved = target.toLowerCase();
+  }
+  return { address: resolved, cwd };
+}
+
+export function findAgyBinary(env = process.env) {
+  const paths = env?.ROOM_AGY_BIN
+    ? [env.ROOM_AGY_BIN]
+    : (env?.PATH || '')
+        .split(delimiter)
+        .filter(isAbsolute)
+        .map((dir) => join(dir, 'agy'));
+  for (const candidate of paths) {
+    if (!isAbsolute(candidate) || basename(candidate).toLowerCase() !== 'agy') continue;
+    try {
+      accessSync(candidate, constants.X_OK);
+    } catch {
+      continue;
+    }
+    const resolved = realpathSync(candidate);
+    assertAllowedExecutable(resolved);
+    return resolved;
+  }
+  return null;
+}
+
+export function parseAgyPrintResponse(stdout) {
+  const output = String(stdout ?? '').trim();
+  let lastError = null;
+  for (const candidate of [output, ...output.split('\n').reverse()]) {
+    let result;
+    try {
+      result = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    if (!result || typeof result.status !== 'string') continue;
+    if (result.status === 'SUCCESS' && typeof result.response === 'string' && result.response.trim()) {
+      return {
+        text: result.response.trim(),
+        conversationId: UUID_RE.test(result.conversation_id || '') ? result.conversation_id : null
+      };
+    }
+    if (typeof result.error === 'string' && result.error.trim()) lastError = result.error.trim();
+    else if (typeof result.message === 'string' && result.message.trim()) lastError = result.message.trim();
+    else lastError = `agy 返回状态 ${result.status}`;
+    break;
+  }
+  throw new Error(lastError || 'agy 未返回有效结果');
+}
+
+export function runAgyConversation({ bin, conversationId, prompt, cwd, env = process.env, timeoutS, signal }) {
+  const effectiveTimeoutS =
+    Number.isFinite(timeoutS) && timeoutS > 0
+      ? Math.floor(timeoutS)
+      : Number(env?.ROOM_LARK_AGY_TIMEOUT_S) > 0
+        ? Math.floor(Number(env.ROOM_LARK_AGY_TIMEOUT_S))
+        : DEFAULT_AGY_TIMEOUT_S;
+  const childEnv = stripHostSessionEnv(env);
+  delete childEnv.BUN_BE_BUN;
+  const workDir = existingDir(cwd) || homedir();
+  const args = ['-p', prompt, '--conversation', conversationId, '--output-format', 'json', '--print-timeout', `${effectiveTimeoutS}s`];
+
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, {
+      cwd: workDir,
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true
+    });
+    let failure = null;
+    let bytes = 0;
+    const chunks = [];
+    let stderrText = '';
+
+    const terminate = (reason) => {
+      if (failure) return;
+      failure = reason;
+      if (!child.pid) return;
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch (error) {
+        if (error?.code !== 'ESRCH') {
+          try {
+            child.kill('SIGKILL');
+          } catch {}
+        }
+      }
+    };
+
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+
+    const onAbort = () => terminate('守护进程已停止，本次执行已中断');
+    const timer = setTimeout(() => terminate(`执行超过 ${effectiveTimeoutS} 秒超时`), effectiveTimeoutS * 1000);
+
+    child.stdout.on('data', (chunk) => {
+      bytes += chunk.byteLength;
+      if (bytes > MAX_AGY_STDOUT_BYTES) terminate('agy 输出超过 4MB 上限');
+      else chunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderrText.length < 2048) stderrText += chunk.toString('utf8');
+    });
+    child.once('error', (error) => {
+      const msg = `无法启动 agy：${singleLine(error?.message || String(error))}`;
+      failure = msg;
+      finish({ ok: false, error: msg });
+    });
+    child.once('close', (code) => {
+      const out = Buffer.concat(chunks).toString('utf8');
+      if (failure) return finish({ ok: false, error: failure });
+      try {
+        const parsed = parseAgyPrintResponse(out);
+        if (code === 0) return finish({ ok: true, response: parsed.text, conversationId: parsed.conversationId || conversationId });
+      } catch (error) {
+        if (code === 0) return finish({ ok: false, error: error.message });
+      }
+      const errDetail = singleLine(stderrText.trim()).slice(0, 240);
+      finish({ ok: false, error: errDetail || `agy 异常退出（退出码 ${String(code)}）` });
+    });
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    }
+  });
+}
+
+export function splitBotText(text, maxChars = MAX_BOT_TEXT_CHARS) {
+  const normalized = String(text ?? '').trim();
+  if (!normalized) return [];
+  if (normalized.length <= maxChars) return [normalized];
+  const parts = [];
+  let rest = normalized;
+  while (rest.length > maxChars) {
+    let cut = rest.lastIndexOf('\n', maxChars);
+    if (cut < Math.floor(maxChars * 0.4)) cut = maxChars;
+    parts.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
 async function sendBotText(run, userId, text) {
   const textArgs = text.startsWith('@') || text === '-' ? ['--content', JSON.stringify({ text })] : ['--text', text];
   return parseLarkJson(await run(['im', '+messages-send', '--as', 'bot', '--user-id', userId, ...textArgs, '--format', 'json']));
+}
+
+export async function sendBotLongText(run, userId, text) {
+  const chunks = splitBotText(text);
+  let last = { ok: true, data: {} };
+  for (const chunk of chunks) {
+    last = await sendBotText(run, userId, chunk);
+    if (!last.ok) break;
+  }
+  return last;
+}
+
+function normalizeDeliverResult(raw) {
+  if (typeof raw === 'number' || typeof raw === 'string') return { code: raw, wake: null, id: null };
+  if (raw && typeof raw === 'object') {
+    return {
+      code: raw.code ?? 1,
+      wake: typeof raw.wake === 'string' ? raw.wake : null,
+      id: typeof raw.id === 'string' && raw.id ? raw.id : null
+    };
+  }
+  return { code: 1, wake: null, id: null };
+}
+
+function demandWakeSuffix(code, wake) {
+  if (wake === 'accepted' || wake === 'queued' || wake === 'submitted') return '（已唤醒处理中，完成后自动回复）';
+  if (wake === 'deferred') return '（目标正忙，空闲后自动处理并回复）';
+  if (wake === 'parked' || wake === 'stored') return '（仅存入收件箱，目标会话无法自动唤醒）';
+  if (code === 2) return '（已存入收件箱，待目标会话读取）';
+  return '（已通知目标会话）';
+}
+
+export async function syncHubReplies(deps) {
+  const { env, run, now = () => Date.now(), log = () => {} } = deps;
+  const h = hubState(readState(env));
+  if (!h.enabled || !h.ownerOpenId || h.pendingDemands.length === 0) return { forwarded: 0 };
+
+  const cutoff = now() - PENDING_DEMAND_TTL_MS;
+  const active = h.pendingDemands.filter((d) => d && d.id && (d.at || 0) >= cutoff);
+  if (active.length !== h.pendingDemands.length) {
+    configureHub({ pendingDemands: active }, env);
+  }
+  if (active.length === 0) return { forwarded: 0 };
+
+  const byId = new Map(active.map((d) => [d.id, d]));
+  const claimed = [];
+  let room;
+  try {
+    room = new Room(`bridge:${LARK_SENDER}`, env?.ROOM_HOME);
+    const db = room.catalog.db;
+    const rows = db
+      .prepare("SELECT id, sender, reply_to, body FROM messages WHERE recipient = ? AND reply_to IS NOT NULL AND delivery = 'stored' ORDER BY rowid ASC")
+      .all(`bridge:${LARK_SENDER}`);
+    const claimStmt = db.prepare("UPDATE messages SET delivery = 'submitted', detail = 'Forwarded to Lark Bot hub.' WHERE id = ? AND delivery = 'stored'");
+    for (const row of rows) {
+      if (!byId.has(row.reply_to)) continue;
+      if (claimStmt.run(row.id).changes === 1) {
+        claimed.push(row);
+      }
+    }
+  } catch (error) {
+    log('hub: syncHubReplies read failed: ' + singleLine(error?.message || String(error)));
+    return { forwarded: 0 };
+  } finally {
+    room?.close();
+  }
+
+  let forwarded = 0;
+  for (const reply of claimed) {
+    const body = String(reply.body ?? '').trim();
+    if (!body) continue;
+    const sent = await sendBotLongText(run, h.ownerOpenId, body).catch((error) => ({
+      ok: false,
+      error: { message: error?.message || String(error) }
+    }));
+    if (sent.ok) {
+      forwarded++;
+      log(`hub: forwarded Room reply ${reply.id} (for ${reply.reply_to}) to Lark`);
+    } else {
+      log(`hub: failed forwarding Room reply ${reply.id}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+    }
+  }
+  return { forwarded };
 }
 
 export async function handleBotMessage(event, deps) {
@@ -538,17 +846,74 @@ export async function handleBotMessage(event, deps) {
     return { handled: 'no-target' };
   }
 
-  const note = formatDemandNote(route.body, event, larkProfile(env));
-  const code = await deps.deliver(route.target, note);
-  if (code === 0 || code === 2) {
-    const suffix = code === 2 ? '（已存入收件箱，待目标会话读取）' : '（已通知目标会话）';
-    await sendBotText(run, h.ownerOpenId, `已派发给 ${singleLine(route.target)}${suffix}`).catch(() => {});
-    log(`hub: dispatched demand ${event.message_id} -> ${route.target} (exit ${code})`);
-    return { handled: 'demand', target: route.target, code };
+  // 2a. Interactive Antigravity sessions (`antigravity:<uuid>`) have no native push wake;
+  // execute a turn via `agy -p --conversation <uuid>` in a background per-conversation queue
+  // and forward the final answer directly back to Feishu.
+  const resolved = resolveHubTarget(route.target, env);
+  if (resolved.address?.startsWith('antigravity:')) {
+    const conversationId = resolved.address.slice('antigravity:'.length);
+    const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
+    if (!agyBin) {
+      await sendBotText(run, h.ownerOpenId, `未在本机找到 agy 可执行文件，无法唤醒 ${singleLine(route.target)}。`).catch(() => {});
+      return { handled: 'demand-failed', target: route.target, reason: 'missing-agy' };
+    }
+    const prompt = formatAgyDemandPrompt(route.body, event);
+    const cwd = resolved.cwd || existingDir(h.defaultCwd) || homedir();
+    const runTurn = async () => {
+      log(`hub: running agy turn for ${route.target} (${conversationId}) on ${event.message_id}`);
+      const res = deps.runAgy
+        ? await deps.runAgy({ conversationId, prompt, cwd, target: route.target, event })
+        : await runAgyConversation({ bin: agyBin, conversationId, prompt, cwd, env, signal: deps.signal });
+      if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
+        const sent = await sendBotLongText(run, h.ownerOpenId, res.response).catch((error) => ({
+          ok: false,
+          error: { message: error?.message || String(error) }
+        }));
+        if (sent.ok) {
+          log(`hub: replied to Lark from ${route.target} (${conversationId})`);
+        } else {
+          log(`hub: failed sending agy reply for ${route.target}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+        }
+      } else {
+        const errMsg = singleLine(res?.error || '未知错误');
+        log(`hub: agy turn failed for ${route.target} (${conversationId}): ${errMsg}`);
+        await sendBotText(run, h.ownerOpenId, `处理失败（${singleLine(route.target)}）：${errMsg}`).catch(() => {});
+      }
+      return res;
+    };
+
+    if (deps.scheduleAgyJob) {
+      const ahead = typeof deps.agyQueueDepth === 'function' ? deps.agyQueueDepth(conversationId) : 0;
+      const ack =
+        ahead > 0
+          ? `已加入 ${singleLine(route.target)} 处理队列（前方 ${ahead} 项），完成后自动回复。`
+          : `已转交 ${singleLine(route.target)} 处理中，完成后自动回复。`;
+      await sendBotText(run, h.ownerOpenId, ack).catch(() => {});
+      const { promise } = deps.scheduleAgyJob(conversationId, runTurn);
+      return { handled: 'demand-agy', target: route.target, conversationId, queuedAhead: ahead, job: promise };
+    }
+
+    await sendBotText(run, h.ownerOpenId, `已转交 ${singleLine(route.target)} 处理中，完成后自动回复。`).catch(() => {});
+    const job = runTurn();
+    await job;
+    return { handled: 'demand-agy', target: route.target, conversationId, queuedAhead: 0 };
   }
-  await sendBotText(run, h.ownerOpenId, `派发给 ${singleLine(route.target)} 失败（退出码 ${String(code)}），请检查 room who。`).catch(() => {});
-  log(`hub: failed demand ${event.message_id} -> ${route.target} (exit ${String(code)})`);
-  return { handled: 'demand-failed', target: route.target, code };
+
+  // 2b. Other Room sessions (agy:receiver, codex:*, pi:*, grok:*, lan:*, etc.)
+  const note = formatDemandNote(route.body, event, larkProfile(env));
+  const delivery = normalizeDeliverResult(await deps.deliver(route.target, note));
+  if (delivery.code === 0 || delivery.code === 2) {
+    if (delivery.id) {
+      recordPendingDemand(delivery.id, route.target, env, deps.now ? deps.now() : Date.now());
+    }
+    const suffix = demandWakeSuffix(delivery.code, delivery.wake);
+    await sendBotText(run, h.ownerOpenId, `已派发给 ${singleLine(route.target)}${suffix}`).catch(() => {});
+    log(`hub: dispatched demand ${event.message_id} -> ${route.target} (exit ${delivery.code}, wake ${String(delivery.wake ?? 'unknown')})`);
+    return { handled: 'demand', target: route.target, code: delivery.code, wake: delivery.wake, id: delivery.id };
+  }
+  await sendBotText(run, h.ownerOpenId, `派发给 ${singleLine(route.target)} 失败（退出码 ${String(delivery.code)}），请检查 room who。`).catch(() => {});
+  log(`hub: failed demand ${event.message_id} -> ${route.target} (exit ${String(delivery.code)})`);
+  return { handled: 'demand-failed', target: route.target, code: delivery.code };
 }
 
 export function startHubController(deps) {
@@ -558,12 +923,39 @@ export function startHubController(deps) {
   let stopped = false;
   const children = new Set();
   const retryTimers = new Set();
+  const agyAbort = new AbortController();
+  const agyQueues = new Map();
 
   // Serialize card & event mutations so patch/send never race
   let queue = Promise.resolve();
   const enqueue = (fn) => {
     queue = queue.then(fn, fn).catch((error) => log('hub error: ' + String(error?.message || error)));
     return queue;
+  };
+
+  // Run agy turns in a detached per-conversation serial queue so card actions and approvals never deadlock
+  const scheduleAgyJob = (conversationId, fn) => {
+    const slot = agyQueues.get(conversationId) || { tail: Promise.resolve(), pending: 0 };
+    const ahead = slot.pending;
+    slot.pending += 1;
+    const runNext = async () => {
+      try {
+        if (stopped) return { ok: false, error: '守护进程已停止' };
+        return await fn();
+      } catch (error) {
+        log('hub agy job error: ' + String(error?.message || error));
+        return { ok: false, error: String(error?.message || error) };
+      } finally {
+        slot.pending = Math.max(0, slot.pending - 1);
+        if (slot.pending === 0 && agyQueues.get(conversationId) === slot) {
+          agyQueues.delete(conversationId);
+        }
+      }
+    };
+    const promise = slot.tail.then(runNext, runNext);
+    slot.tail = promise;
+    agyQueues.set(conversationId, slot);
+    return { ahead, promise };
   };
 
   function spawnConsumer(eventKey, onEvent, attempt = 0) {
@@ -624,19 +1016,27 @@ export function startHubController(deps) {
     });
   }
 
-  const handlerDeps = { env, run, deliver, log };
+  const agyQueueDepth = (conversationId) => agyQueues.get(conversationId)?.pending ?? 0;
+
+  const handlerDeps = { env, run, deliver, log, scheduleAgyJob, agyQueueDepth, signal: agyAbort.signal };
   spawnConsumer('im.message.receive_v1', (ev) => handleBotMessage(ev, handlerDeps));
   spawnConsumer('card.action.trigger', (ev) => handleCardAction(ev, handlerDeps));
 
-  // Initial sync + periodic check for new room_interventions
-  enqueue(() => syncApprovalCard(handlerDeps));
+  const periodicSync = async () => {
+    await syncApprovalCard(handlerDeps);
+    await syncHubReplies(handlerDeps);
+  };
+
+  // Initial sync + periodic check for new room_interventions & Room replies
+  enqueue(periodicSync);
   const syncTimer = setInterval(() => {
-    if (!stopped) enqueue(() => syncApprovalCard(handlerDeps));
+    if (!stopped) enqueue(periodicSync);
   }, SYNC_INTERVAL_MS);
 
   return {
     stop() {
       stopped = true;
+      agyAbort.abort();
       clearInterval(syncTimer);
       for (const t of retryTimers) clearTimeout(t);
       retryTimers.clear();
