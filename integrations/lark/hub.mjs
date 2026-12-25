@@ -1349,21 +1349,35 @@ export function buildAgentReplyCard(text, meta = {}) {
         return;
       }
 
-      // Standard reading sections -> clean white background with crisp heading & generous spacing
+      // Standard reading sections -> transparent padded container so numbers/text align pixel-for-pixel with callout boxes
+      const plainElements = [];
       if (sec.heading) {
-        elements.push({
+        plainElements.push({
           tag: 'markdown',
           content: formatReplySectionHeading(sec.heading, tone.accent),
           text_size: 'normal',
-          margin: sec.content ? '0px 0px 4px 0px' : sectionGap
+          margin: '0px'
         });
       }
       if (sec.content) {
-        const chunks = renderChunkElements(sec.content, tone.accent, true);
-        if (chunks.length > 0 && !isLast) {
-          chunks[chunks.length - 1].margin = sectionGap;
-        }
-        elements.push(...chunks);
+        plainElements.push(...renderChunkElements(sec.content, tone.accent, true));
+      }
+      if (plainElements.length) {
+        elements.push({
+          tag: 'column_set',
+          flex_mode: 'none',
+          margin: sectionGap,
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '0px 12px',
+              vertical_spacing: '4px',
+              elements: plainElements
+            }
+          ]
+        });
       }
     });
   } else {
@@ -1399,7 +1413,7 @@ export function buildAgentReplyCard(text, meta = {}) {
     header,
     body: {
       direction: 'vertical',
-      padding: '14px 14px 16px 14px',
+      padding: '12px 12px 16px 12px',
       elements
     }
   };

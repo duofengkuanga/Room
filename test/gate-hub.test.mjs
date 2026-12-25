@@ -1544,13 +1544,16 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.equal(replyCard.header.template, 'turquoise');
   assert.equal(replyCard.header.subtitle.content, '1225｜FIX｜绑定飞书Bot与修复命名钩子');
   assert.equal(replyCard.header.text_tag_list[0].text.content, 'Antigravity');
-  const firstHeadingMd = replyCard.body.elements.find((el) => el.tag === 'markdown');
-  assert.match(firstHeadingMd.content, /<number_tag>1<\/number_tag>/);
-  assert.match(firstHeadingMd.content, /<font color='grey'>integrations\/lark\/hub\.mjs<\/font>/);
-  const tailBox = replyCard.body.elements.find((el) => el.tag === 'column_set');
-  assert.ok(tailBox, 'closing verification section should render as single light grey anchor block');
+  const sectionBoxes = replyCard.body.elements.filter((el) => el.tag === 'column_set');
+  assert.equal(sectionBoxes.length, 2);
+  assert.equal(sectionBoxes[0].columns[0].padding, '0px 12px');
+  assert.equal(sectionBoxes[0].columns[0].background_style, undefined);
+  assert.match(sectionBoxes[0].columns[0].elements[0].content, /<number_tag>1<\/number_tag>/);
+  assert.match(sectionBoxes[0].columns[0].elements[0].content, /<font color='grey'>integrations\/lark\/hub\.mjs<\/font>/);
+  assert.equal(sectionBoxes[1].columns[0].background_style, 'grey-50');
+  assert.equal(sectionBoxes[1].columns[0].padding, '10px 12px');
   assert.ok(
-    tailBox.columns[0].elements.some((el) => el.tag === 'collapsible_panel' && el.expanded === false),
+    sectionBoxes[1].columns[0].elements.some((el) => el.tag === 'collapsible_panel' && el.expanded === false),
     'long code block should collapse into collapsible_panel'
   );
 
