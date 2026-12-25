@@ -107,7 +107,16 @@ test('UUID casing preserves parked messages and existing mixed-case mailboxes', 
   sender.catalog.db.prepare('INSERT INTO peers(address) VALUES (?)').run(legacy);
   const msg = await sender.send('antigravity:' + uuid, 'existing mailbox');
   assert.equal(msg.recipient, legacy);
-  assert.equal(open('antigravity:' + uuid).inbox()[0].id, msg.id);
+  const prevAgyConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  try {
+    process.env.ANTIGRAVITY_CONVERSATION_ID = uuid;
+    assert.equal(open('antigravity:' + uuid).inbox()[0].id, msg.id);
+    process.env.ANTIGRAVITY_CONVERSATION_ID = '';
+    assert.throws(() => open('antigravity:' + uuid), /Register an Antigravity address from its own conversation/);
+  } finally {
+    if (prevAgyConv === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    else process.env.ANTIGRAVITY_CONVERSATION_ID = prevAgyConv;
+  }
   sender.catalog.db.prepare('INSERT INTO peers(address) VALUES (?)').run('antigravity:' + uuid);
   assert.throws(() => sender.catalog.resolve('antigravity:Ab' + uuid.slice(2)), /Ambiguous/);
   assert.equal(sender.catalog.resolve(legacy), legacy);

@@ -21,7 +21,12 @@ function fixture(t) {
     ANTIGRAVITY_LS_ADDRESS:'', ANTIGRAVITY_CSRF_TOKEN:'', ANTIGRAVITY_AGENTAPI_EXE:'', ROOM_VIA:'',
   };
   const run = (session, ...args) => execFileSync(process.execPath, [cli, ...args], {
-    cwd:home, encoding:'utf8', env:{...env, ROOM_SESSION:session, CODEX_THREAD_ID:session.startsWith('codex:') ? thread : ''},
+    cwd:home, encoding:'utf8', env:{
+      ...env,
+      ROOM_SESSION:session,
+      CODEX_THREAD_ID:session.startsWith('codex:') ? thread : '',
+      ANTIGRAVITY_CONVERSATION_ID:session.startsWith('antigravity:') ? session.slice(12) : ''
+    },
   }).trim();
   return {env, run};
 }

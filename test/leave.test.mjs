@@ -41,7 +41,8 @@ function fixture(t) {
       env: {
         ...env,
         ROOM_SESSION: session,
-        CODEX_THREAD_ID: session.startsWith('codex:') ? session.slice(6) : ''
+        CODEX_THREAD_ID: session.startsWith('codex:') ? session.slice(6) : '',
+        ANTIGRAVITY_CONVERSATION_ID: session.startsWith('antigravity:') ? session.slice(12) : ''
       }
     }).trim();
   const runFail = (session, ...args) => {

@@ -78,7 +78,7 @@ export const larkUsage = [
   '  start [--interval 20]  |  serve [--interval 20] [--once]  |  stop  |  status [--json]',
   '  hub on [--to 会话] [--owner ou_...]  |  hub off  |  hub status [--json]',
   '  autostart on|off',
-  '  hook [install|uninstall]',
+  '  hook [install|uninstall] [codex|agy|all]',
   '  party join <oc_id> [--to 会话] [--keep] [--mention-only] [--all]',
   '  party leave <oc_id>  |  list [--json] [--verbose]  |  resume <oc_id>  |  read <oc_id> [--limit 20]',
   '  party send <oc_id> [--reply-to om_id] [--ask] [--as-is] -- <正文>'
@@ -599,14 +599,104 @@ async function handleHub(rest, flags, json, env) {
   if (target) console.log(`  默认接单  ${formatOwner(target, labels)}`);
 }
 
-function larkHookCommand(env = process.env) {
+function larkHookCommand(env = process.env, extraArgs = []) {
   const [cmd, ...base] = roomSelfCommand(env);
-  return [...cmd ? [cmd] : [], ...base, 'lark', 'hook'].map((part) => (/\s/.test(part) ? JSON.stringify(part) : part)).join(' ');
+  return [...(cmd ? [cmd] : []), ...base, 'lark', 'hook', ...extraArgs]
+    .map((part) => (/\s/.test(part) ? JSON.stringify(part) : part))
+    .join(' ');
 }
 
 function codexHooksPath(env = process.env) {
-  const codexHome = env.CODEX_HOME || join(homedir(), '.codex');
+  const codexHome = env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
   return join(codexHome, 'hooks.json');
+}
+
+function agyHooksPath(env = process.env) {
+  return join(env.HOME || homedir(), '.gemini', 'config', 'hooks.json');
+}
+
+function agyReminderPath(env = process.env) {
+  const home = env.ROOM_HOME || join(env.HOME || homedir(), '.room');
+  return join(home, 'lark', 'agy-reminders.json');
+}
+
+const AGY_REMINDER_TTL_MS = 10 * 60_000;
+
+function agyLarkReminderText(command) {
+  if (typeof command !== 'string' || !command.includes('lark-cli')) return null;
+  if (!/\+messages-(?:send|reply)\b/.test(command) || /--dry-run\b/.test(command)) return null;
+  const profMatch = /--profile(?:=|\s+)['"]?([A-Za-z0-9][A-Za-z0-9._-]{0,63})['"]?/.exec(command);
+  const pFlag = profMatch ? ` --profile ${profMatch[1]}` : '';
+  const asMatch = /--as(?:=|\s+)['"]?(bot|user)['"]?/.exec(command);
+  const as = asMatch ? asMatch[1] : 'user';
+  return `[Room Lark] 刚才通过 lark-cli 发出了飞书消息（身份 ${as}）。若需要等对方回复并唤醒当前会话，请用上一条命令输出中的 message_id 运行：room lark${pFlag} watch <message_id> --as ${as}`;
+}
+
+function handleAgyLarkHook(input, env = process.env, now = Date.now()) {
+  if (!input || typeof input !== 'object') return {};
+  const event = String(input.hookEventName ?? '');
+  const convId = typeof input.conversationId === 'string' && input.conversationId.trim() ? input.conversationId.trim().toLowerCase() : '';
+  if (!convId) return {};
+  const storePath = agyReminderPath(env);
+
+  if (event === 'PostToolUse') {
+    if (input.error) return {};
+    const toolName = String(input.toolCall?.name ?? '');
+    if (toolName && toolName !== 'run_command') return {};
+    const command = input.toolCall?.args?.CommandLine ?? input.toolCall?.args?.command ?? '';
+    const reminder = agyLarkReminderText(command);
+    if (!reminder) return {};
+    safeUpdateJsonFile(
+      storePath,
+      (current) => {
+        const next = {};
+        const cutoff = now - AGY_REMINDER_TTL_MS;
+        for (const [k, v] of Object.entries(current)) {
+          if (v && typeof v === 'object' && typeof v.text === 'string' && Number(v.at) >= cutoff) {
+            next[k] = v;
+          }
+        }
+        next[convId] = { text: reminder, at: now };
+        return next;
+      },
+      { mode: 0o600, pretty: false, backup: false }
+    );
+    return {};
+  }
+
+  if (event === 'PreInvocation') {
+    if (!existsSync(storePath)) return {};
+    let popped = null;
+    safeUpdateJsonFile(
+      storePath,
+      (current) => {
+        const next = {};
+        const cutoff = now - AGY_REMINDER_TTL_MS;
+        for (const [k, v] of Object.entries(current)) {
+          if (!v || typeof v !== 'object' || typeof v.text !== 'string' || Number(v.at) < cutoff) continue;
+          if (k === convId) {
+            popped = v.text;
+            continue;
+          }
+          next[k] = v;
+        }
+        return next;
+      },
+      { mode: 0o600, pretty: false, backup: false }
+    );
+    if (!popped) return {};
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: popped
+          }
+        }
+      ]
+    };
+  }
+
+  return {};
 }
 
 function isRoomLarkHookEntry(entry) {
@@ -618,8 +708,11 @@ function isRoomLarkHookEntry(entry) {
 function installOrRemoveCodexHook(action, env = process.env) {
   const target = codexHooksPath(env);
   const codexDir = dirname(target);
+  if (action === 'uninstall' && !existsSync(target)) {
+    return { ok: true, host: 'codex', target, changed: false, missingHost: !existsSync(codexDir) };
+  }
   if (!existsSync(codexDir)) {
-    return { ok: true, target, changed: false, missingHost: true };
+    return { ok: true, host: 'codex', target, changed: false, missingHost: true };
   }
   const command = larkHookCommand(env);
   let changed = false;
@@ -650,14 +743,65 @@ function installOrRemoveCodexHook(action, env = process.env) {
     },
     { mode: 0o600, backup: true }
   );
-  return { ok: true, target, changed, missingHost: false };
+  return { ok: true, host: 'codex', target, changed, missingHost: false };
+}
+
+function installOrRemoveAgyHook(action, env = process.env) {
+  const target = agyHooksPath(env);
+  const agyDir = dirname(target);
+  if (action === 'uninstall' && !existsSync(target)) {
+    return { ok: true, host: 'agy', target, changed: false, missingHost: !existsSync(agyDir) };
+  }
+  if (action === 'install' && !existsSync(agyDir)) {
+    return { ok: true, host: 'agy', target, changed: false, missingHost: true };
+  }
+  const command = larkHookCommand(env, ['agy']);
+  const desired = {
+    PostToolUse: [
+      {
+        matcher: 'run_command',
+        hooks: [{ type: 'command', command, timeout: 10 }]
+      }
+    ],
+    PreInvocation: [
+      {
+        type: 'command',
+        command,
+        timeout: 10
+      }
+    ]
+  };
+  let changed = false;
+  safeUpdateJsonFile(
+    target,
+    (current) => {
+      const next = { ...current };
+      if (action === 'install') {
+        if (JSON.stringify(next['room-lark']) !== JSON.stringify(desired)) {
+          changed = true;
+          next['room-lark'] = desired;
+        }
+      } else if ('room-lark' in next) {
+        changed = true;
+        delete next['room-lark'];
+      }
+      return next;
+    },
+    { mode: 0o600, backup: true }
+  );
+  return { ok: true, host: 'agy', target, changed, missingHost: false };
 }
 
 async function handleHook(rest, json, env) {
-  if (rest.length === 0) {
+  if (rest.length === 0 || (rest.length === 1 && rest[0] === 'agy')) {
+    const isAgy = rest[0] === 'agy';
     try {
       const raw = readFileSync(0, 'utf8');
       const input = JSON.parse(raw);
+      if (isAgy || (typeof input?.hookEventName === 'string' && ('conversationId' in input || 'toolCall' in input))) {
+        console.log(JSON.stringify(handleAgyLarkHook(input, env)));
+        return;
+      }
       const command = input?.tool_input?.command ?? input?.input?.command ?? '';
       if (typeof command !== 'string' || !command.includes('lark-cli')) return;
       const profMatch = /--profile(?:=|\s+)['"]?([A-Za-z0-9][A-Za-z0-9._-]{0,63})['"]?/.exec(command);
@@ -669,17 +813,48 @@ async function handleHook(rest, json, env) {
       }
     } catch {
       // Hook 绝不能阻塞宿主的工具调用
+      if (isAgy) console.log('{}');
     }
     return;
   }
   const action = rest[0];
-  if (rest.length !== 1 || !['install', 'uninstall'].includes(action)) throw new Error(larkUsage);
-  const res = installOrRemoveCodexHook(action, env);
-  if (json) return console.log(JSON.stringify(res));
-  if (res.missingHost) return console.log('未检测到 Codex 配置目录，已跳过 Hook 安装。');
-  if (!res.changed) return console.log((action === 'install' ? '已存在：' : '未配置：') + res.target);
-  console.log((action === 'install' ? '已写入 Codex Hook：' : '已移除 Codex Hook：') + res.target);
-  if (action === 'install') console.log('提示：首次使用请在 Codex 的 /hooks 中确认信任该 Hook。');
+  const hostArg = rest[1] || 'all';
+  if (rest.length > 2 || !['install', 'uninstall'].includes(action) || !['codex', 'agy', 'all'].includes(hostArg)) {
+    throw new Error(larkUsage);
+  }
+  if (hostArg === 'codex' || hostArg === 'agy') {
+    const res = hostArg === 'codex' ? installOrRemoveCodexHook(action, env) : installOrRemoveAgyHook(action, env);
+    if (json) return console.log(JSON.stringify(res));
+    const label = hostArg === 'codex' ? 'Codex' : 'agy';
+    if (res.missingHost) return console.log(`未检测到 ${label} 配置目录，已跳过 Hook 安装。`);
+    if (!res.changed) return console.log((action === 'install' ? '已存在：' : '未配置：') + res.target);
+    console.log((action === 'install' ? `已写入 ${label} Hook：` : `已移除 ${label} Hook：`) + res.target);
+    if (hostArg === 'codex' && action === 'install') console.log('提示：首次使用请在 Codex 的 /hooks 中确认信任该 Hook。');
+    return;
+  }
+
+  const codex = installOrRemoveCodexHook(action, env);
+  const agy = installOrRemoveAgyHook(action, env);
+  const list = [codex, agy];
+  const present = list.filter((r) => !r.missingHost);
+  const changed = list.some((r) => r.changed);
+  const out = {
+    ok: true,
+    changed,
+    target: (present[0] || codex).target,
+    missingHost: present.length === 0,
+    results: { codex, agy }
+  };
+  if (json) return console.log(JSON.stringify(out));
+  if (present.length === 0) return console.log('未检测到 Codex 或 agy 配置目录，已跳过 Hook 安装。');
+  for (const r of present) {
+    const label = r.host === 'codex' ? 'Codex' : 'agy';
+    if (!r.changed) console.log((action === 'install' ? `已存在（${label}）：` : `未配置（${label}）：`) + r.target);
+    else console.log((action === 'install' ? `已写入 ${label} Hook：` : `已移除 ${label} Hook：`) + r.target);
+  }
+  if (action === 'install' && !codex.missingHost && codex.changed) {
+    console.log('提示：首次使用请在 Codex 的 /hooks 中确认信任该 Hook。');
+  }
 }
 
 async function handleParty(rest, flags, json, env) {

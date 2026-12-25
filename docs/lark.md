@@ -99,10 +99,11 @@ room lark party leave oc_xxx
 - **`--ask` 审批**：只认当前登录本人（`operator === selfUser`）的 👍/👎 表情反应触发唤醒。
 - **防 `<at>` 注入**：发送前先中和自带 `<at>` 标签，再将合法 `@name` / `@ou_...` 转为真实提及；同名歧义直接拒发。
 
-## Codex PostToolUse Hook
+## 飞书发信后 Watch 提醒钩子（Codex 与 agy）
 
 ```sh
-room lark hook install
+room lark hook install [codex | agy | all]
+room lark hook uninstall [codex | agy | all]
 ```
 
-为 Codex（`$CODEX_HOME/hooks.json`）注入 `PostToolUse` 提醒（写入前校验证书级 JSON 对象并留时间戳备份），在直接调用 `lark-cli` 发信后提醒 Agent 按需执行 `room lark watch`。Room 永久排除 Claude Code，不会写入任何 Claude Code 配置目录。
+同时支持 Codex（`$CODEX_HOME/hooks.json` 的 `PostToolUse`）与 Antigravity CLI / `agy`（`~/.gemini/config/hooks.json` 的 `room-lark`：`PostToolUse` + `PreInvocation`），默认 `all` 为本机已安装的宿主写入提醒钩子（先校验 JSON 对象并留时间戳备份，完整保留已有钩子与 `room-gate`）。当 Agent 直接调用 `lark-cli im +messages-send|reply` 发信后，自动提醒按需执行 `room lark watch`。Room 永久排除 Claude Code，不会写入任何 Claude Code 配置目录。

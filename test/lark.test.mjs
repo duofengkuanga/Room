@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -310,6 +310,66 @@ test('external chat codes trigger lark-cli-ext fallback and Codex hook install c
   const uninstallRes = await run(process.execPath, [cli, 'lark', 'hook', 'uninstall', '--json'], { env });
   assert.equal(JSON.parse(uninstallRes.stdout).changed, true);
   assert.equal(JSON.parse(readFileSync(hooksFile, 'utf8')).hooks.PostToolUse, undefined);
+
+  // Align agy: install/uninstall writes room-lark (PostToolUse + PreInvocation) while preserving room-gate
+  const agyConfigDir = join(env.HOME, '.gemini', 'config');
+  mkdirSync(agyConfigDir, { recursive: true });
+  const agyHooksFile = join(agyConfigDir, 'hooks.json');
+  writeFileSync(agyHooksFile, JSON.stringify({ 'room-gate': { PreToolUse: [] } }, null, 2));
+
+  const installAll = JSON.parse((await run(process.execPath, [cli, 'lark', 'hook', 'install', '--json'], { env })).stdout);
+  assert.equal(installAll.ok, true);
+  assert.equal(installAll.changed, true);
+  assert.equal(installAll.results.codex.changed, true);
+  assert.equal(installAll.results.agy.changed, true);
+  assert.equal(existsSync(join(env.HOME, '.claude')), false);
+  const agyHooksAfter = JSON.parse(readFileSync(agyHooksFile, 'utf8'));
+  assert.ok(agyHooksAfter['room-gate']);
+  assert.equal(agyHooksAfter['room-lark'].PostToolUse[0].matcher, 'run_command');
+  assert.equal(Array.isArray(agyHooksAfter['room-lark'].PreInvocation), true);
+  assert.equal(readdirSync(agyConfigDir).some((f) => f.startsWith('hooks.json.bak.')), true);
+
+  // End-to-end agy PostToolUse -> PreInvocation reminder (once, preserves stdout, skips --dry-run / errors)
+  const invokeAgyHook = (payload) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, 'lark', 'hook', 'agy'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (c) => (out += c.toString('utf8')));
+      child.once('error', reject);
+      child.once('close', (code) => resolve({ code, out: JSON.parse(out.trim()) }));
+      child.stdin.end(JSON.stringify(payload));
+    });
+
+  const convId = '4467f7ea-0fe5-467b-879b-26bbd814a3a8';
+  const dryRun = await invokeAgyHook({
+    hookEventName: 'PostToolUse',
+    conversationId: convId,
+    toolCall: { name: 'run_command', args: { CommandLine: 'lark-cli im +messages-send --chat-id oc_1 --text hi --dry-run' } }
+  });
+  assert.deepEqual(dryRun, { code: 0, out: {} });
+  const preAfterDry = await invokeAgyHook({ hookEventName: 'PreInvocation', conversationId: convId });
+  assert.deepEqual(preAfterDry, { code: 0, out: {} });
+
+  const postReal = await invokeAgyHook({
+    hookEventName: 'PostToolUse',
+    conversationId: convId,
+    toolCall: { name: 'run_command', args: { CommandLine: 'lark-cli --profile work2 im +messages-send --as bot --user-id ou_1 --text hi' } }
+  });
+  assert.deepEqual(postReal, { code: 0, out: {} });
+
+  const preInject = await invokeAgyHook({ hookEventName: 'PreInvocation', conversationId: convId });
+  assert.equal(preInject.code, 0);
+  assert.match(preInject.out.injectSteps[0].systemMessage.systemMessage, /room lark --profile work2 watch <message_id> --as bot/);
+
+  // Consumed once -> second PreInvocation emits empty {}
+  const preAgain = await invokeAgyHook({ hookEventName: 'PreInvocation', conversationId: convId });
+  assert.deepEqual(preAgain, { code: 0, out: {} });
+
+  const uninstallAgy = JSON.parse((await run(process.execPath, [cli, 'lark', 'hook', 'uninstall', 'agy', '--json'], { env })).stdout);
+  assert.equal(uninstallAgy.changed, true);
+  const agyHooksRemoved = JSON.parse(readFileSync(agyHooksFile, 'utf8'));
+  assert.equal(agyHooksRemoved['room-lark'], undefined);
+  assert.ok(agyHooksRemoved['room-gate']);
 });
 
 test('end-to-end room lark send, external fallback, serve --once wake, and party CLI', async t => {

@@ -471,7 +471,15 @@ test('unified room lark hub on starts single daemon running both HTTP polling an
 test('hub delivers live antigravity windows via room dm first and falls back to agy -p when offline', async (t) => {
   const env = makeTempEnv(t);
   const convId = '4467f7ea-0fe5-467b-879b-26bbd814a3a8';
-  const agySession = new Room(`antigravity:${convId}`, env.ROOM_HOME);
+  const prevAgyConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  process.env.ANTIGRAVITY_CONVERSATION_ID = convId;
+  let agySession;
+  try {
+    agySession = new Room(`antigravity:${convId}`, env.ROOM_HOME);
+  } finally {
+    if (prevAgyConv === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    else process.env.ANTIGRAVITY_CONVERSATION_ID = prevAgyConv;
+  }
   agySession.catalog.rename('roomtest');
   const bridge = new Room('bridge:lark', env.ROOM_HOME);
   t.after(() => {
@@ -716,7 +724,15 @@ test('hub reports accurate wake state and auto-forwards Room replies back to Fei
 test('hub agy queue runs per-conversation turns serially without blocking concurrent card approvals', async (t) => {
   const env = makeTempEnv(t);
   const convId = '11111111-2222-4333-8444-555555555555';
-  const agySession = new Room(`antigravity:${convId}`, env.ROOM_HOME);
+  const prevAgyConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  process.env.ANTIGRAVITY_CONVERSATION_ID = convId;
+  let agySession;
+  try {
+    agySession = new Room(`antigravity:${convId}`, env.ROOM_HOME);
+  } finally {
+    if (prevAgyConv === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    else process.env.ANTIGRAVITY_CONVERSATION_ID = prevAgyConv;
+  }
   agySession.catalog.rename('serialtest');
   agySession.close();
   configureHub({ enabled: true, ownerOpenId: 'ou_owner', target: 'serialtest' }, env);
