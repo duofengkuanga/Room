@@ -42,6 +42,7 @@ import { stripHostSessionEnv } from '../lib/identity.mjs';
 import { doctor } from '../lib/maintenance.mjs';
 import { Room } from '../lib/room.mjs';
 import {
+  buildAgentReplyCard,
   buildApprovalCard,
   configureHub,
   createFreshHubSession,
@@ -54,6 +55,7 @@ import {
   parseDemandRouting,
   queryUsageSummary,
   resolveHubTarget,
+  shouldRenderReplyAsCard,
   splitBotText,
   syncApprovalCard,
   syncHubReplies
@@ -1521,8 +1523,28 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
 
   const agyOnly = await queryUsageSummary('agy', sbEnv);
   assert.match(agyOnly, /Antigravity · Gemini/);
-  assert.match(agyOnly, /Antigravity · Claude \/ GPT/);
+  assert.match(agyOnly, /Antigravity · Claude$/m);
+  assert.doesNotMatch(agyOnly, /GPT/);
   assert.match(agyOnly, /5h 剩余：100%（满额）/);
+
+  // Smart reply routing: short plain replies stay text, structured/markdown replies become Card 2.0
+  assert.equal(shouldRenderReplyAsCard('改好了，已生效。'), false);
+  assert.equal(shouldRenderReplyAsCard('### 排查结论\n- 根因：缺少环境变量\n- 修复：改用 `SessionStart` 注入'), true);
+  const longCode = Array.from({ length: 16 }, (_, i) => `const line${i} = ${i};`).join('\n');
+  const replyCard = buildAgentReplyCard(
+    `### 已完成修复\n\n【改动摘要】\n- 修改 \`hub.mjs\`\n- 补齐单测\n\n【示例代码】\n\`\`\`js\n${longCode}\n\`\`\``,
+    { target: 'antigravity-6343ab15', address: 'antigravity:6343ab15-2d12-4e24-92dc-fbe0039070a9' }
+  );
+  assert.equal(replyCard.schema, '2.0');
+  assert.equal(replyCard.header.title.content, '已完成修复');
+  assert.equal(replyCard.header.template, 'green');
+  assert.equal(replyCard.header.text_tag_list[0].text.content, 'Antigravity');
+  const sectionBlocks = replyCard.body.elements.filter((el) => el.tag === 'column_set');
+  assert.equal(sectionBlocks.length, 2);
+  assert.ok(
+    sectionBlocks[1].columns[0].elements.some((el) => el.tag === 'collapsible_panel' && el.expanded === false),
+    'long code block should collapse into collapsible_panel'
+  );
 
   // 5. Hub Bot /clear: live Antigravity ConversationService, offline agy fallback, and Codex exec
   const oldAgyId = '27df7bdc-9397-4339-96a5-3b004942998d';

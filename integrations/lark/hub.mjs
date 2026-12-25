@@ -971,6 +971,368 @@ export async function sendBotLongText(run, userId, text) {
   return last;
 }
 
+const MAX_REPLY_CARD_BYTES = 26_000;
+const COLLAPSE_CODE_LINES = 14;
+const COLLAPSE_CODE_CHARS = 500;
+const MD_HEADING_LINE_RE = /^#{1,6}\s+(.+)$/;
+const ZH_SECTION_LINE_RE = /^【([^】]{1,28})】\s*(.*)$/;
+const LIST_ITEM_LINE_RE = /^\s*(?:[-*•]|\d+[.)、])\s+\S/;
+const FENCE_OPEN_RE = /^```([A-Za-z0-9_+-]*)\s*$/;
+const MD_TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
+
+function stripHeaderDecor(raw) {
+  return singleLine(
+    String(raw ?? '')
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^【([^】]+)】$/, '$1')
+      .replace(/^\*\*(.+)\*\*$/, '$1')
+      .replace(/[：:]+$/, '')
+  );
+}
+
+function detectReplyTone(headerText, firstParagraph) {
+  const probe = `${headerText} ${firstParagraph}`.slice(0, 140);
+  if (/(?:失败|报错|异常|出错|无法|阻塞|拒绝|未通过|错误)/.test(probe)) {
+    return { template: 'red', accent: 'red' };
+  }
+  if (/(?:警告|注意|提醒|风险|待确认|需确认|暂未)/.test(probe)) {
+    return { template: 'orange', accent: 'orange' };
+  }
+  if (/(?:已完成|已修复|已改好|已发布|已推送|已更新|已切换|已升级|全部通过|成功)/.test(probe)) {
+    return { template: 'green', accent: 'green' };
+  }
+  return { template: 'blue', accent: 'blue' };
+}
+
+function resolveReplySourceMeta(meta = {}) {
+  const rawAddr = String(meta.address || meta.sender || meta.target || '').trim();
+  const lower = rawAddr.toLowerCase();
+  let tagText = 'Agent';
+  let tagColor = 'blue';
+  if (lower.startsWith('antigravity') || lower.startsWith('agy')) {
+    tagText = 'Antigravity';
+    tagColor = 'blue';
+  } else if (lower.startsWith('codex')) {
+    tagText = 'Codex';
+    tagColor = 'purple';
+  } else if (lower.includes(':')) {
+    tagText = clipText(singleLine(rawAddr.split(':', 1)[0]), 16) || 'Agent';
+    tagColor = 'indigo';
+  }
+  const targetLabel = singleLine(meta.target || meta.sender || '');
+  const subtitle = targetLabel ? `${tagText} · ${clipText(targetLabel, 36)}` : tagText;
+  return { tagText, tagColor, subtitle };
+}
+
+export function shouldRenderReplyAsCard(text) {
+  const s = String(text ?? '').trim();
+  if (!s) return false;
+  if (Buffer.byteLength(s, 'utf8') > MAX_REPLY_CARD_BYTES) return false;
+  const lines = s.split('\n');
+  if (lines.some((l) => FENCE_OPEN_RE.test(l.trim()))) return true;
+  if (lines.some((l) => MD_HEADING_LINE_RE.test(l.trim()) || ZH_SECTION_LINE_RE.test(l.trim()))) return true;
+  if (lines.some((l) => MD_TABLE_SEP_RE.test(l))) return true;
+  const listCount = lines.filter((l) => LIST_ITEM_LINE_RE.test(l)).length;
+  if (listCount >= 2) return true;
+  const hasRichInline = /\*\*[^*\n]+\*\*/.test(s) || /`[^`\n]+`/.test(s);
+  if (hasRichInline && (s.length >= 60 || lines.length >= 3)) return true;
+  if (s.length >= 220 || lines.length >= 6) return true;
+  return false;
+}
+
+function normalizeLarkMarkdownBody(body, accent = 'blue') {
+  const lines = String(body ?? '').split('\n');
+  const out = [];
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    const hMatch = MD_HEADING_LINE_RE.exec(trimmed);
+    if (hMatch) {
+      out.push(`**<font color='${accent}'>${stripHeaderDecor(hMatch[1])}</font>**`);
+      continue;
+    }
+    const zMatch = ZH_SECTION_LINE_RE.exec(trimmed);
+    if (zMatch) {
+      const rest = zMatch[2] ? `\n${zMatch[2]}` : '';
+      out.push(`**<font color='${accent}'>${singleLine(zMatch[1])}</font>**${rest}`);
+      continue;
+    }
+    if (/^\s*•\s+/.test(line)) {
+      out.push(line.replace(/^(\s*)•\s+/, '$1- '));
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n').trim();
+}
+
+function splitLongCodeBlocks(text) {
+  const lines = String(text ?? '').split('\n');
+  const chunks = [];
+  let mdBuf = [];
+  let inFence = false;
+  let fenceLang = '';
+  let fenceBuf = [];
+
+  const flushMd = () => {
+    const content = mdBuf.join('\n').trim();
+    if (content) chunks.push({ kind: 'md', content });
+    mdBuf = [];
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!inFence) {
+      const open = FENCE_OPEN_RE.exec(trimmed);
+      if (open) {
+        inFence = true;
+        fenceLang = open[1] || '';
+        fenceBuf = [];
+        continue;
+      }
+      mdBuf.push(line);
+    } else if (trimmed === '```') {
+      const code = fenceBuf.join('\n');
+      const shouldCollapse = fenceBuf.length >= COLLAPSE_CODE_LINES || code.length >= COLLAPSE_CODE_CHARS;
+      if (shouldCollapse) {
+        flushMd();
+        chunks.push({ kind: 'code', lang: fenceLang, lines: fenceBuf.length, content: code });
+      } else {
+        mdBuf.push('```' + fenceLang, code, '```');
+      }
+      inFence = false;
+      fenceLang = '';
+      fenceBuf = [];
+    } else {
+      fenceBuf.push(line);
+    }
+  }
+  if (inFence) {
+    mdBuf.push('```' + fenceLang, ...fenceBuf, '```');
+  }
+  flushMd();
+  return chunks;
+}
+
+function splitReplySections(body) {
+  const lines = String(body ?? '').split('\n');
+  const sections = [];
+  let current = { heading: null, lines: [] };
+  let inFence = false;
+
+  const pushCurrent = () => {
+    const content = current.lines.join('\n').trim();
+    if (current.heading || content) {
+      sections.push({ heading: current.heading, content });
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      current.lines.push(line);
+      continue;
+    }
+    if (!inFence) {
+      const hMatch = /^#{1,3}\s+(.+)$/.exec(trimmed);
+      const zMatch = ZH_SECTION_LINE_RE.exec(trimmed);
+      if (hMatch || zMatch) {
+        pushCurrent();
+        current = {
+          heading: hMatch ? stripHeaderDecor(hMatch[1]) : singleLine(zMatch[1]),
+          lines: zMatch && zMatch[2] ? [zMatch[2]] : []
+        };
+        continue;
+      }
+    }
+    current.lines.push(line);
+  }
+  pushCurrent();
+
+  // Cap visual blocks to <= 5 sections by folding trailing sections into the last one
+  if (sections.length > 5) {
+    const kept = sections.slice(0, 4);
+    const tail = sections
+      .slice(4)
+      .map((s) => (s.heading ? `**${s.heading}**\n${s.content}` : s.content))
+      .filter(Boolean)
+      .join('\n\n');
+    kept.push({ heading: null, content: tail });
+    return kept;
+  }
+  return sections;
+}
+
+function renderChunkElements(text, accent, isLastContainer) {
+  const parts = splitLongCodeBlocks(text);
+  const elements = [];
+  parts.forEach((part, idx) => {
+    const isLast = isLastContainer && idx === parts.length - 1;
+    const margin = isLast ? '0px' : '0px 0px 8px 0px';
+    if (part.kind === 'code') {
+      const langTag = part.lang ? `${part.lang} · ` : '';
+      elements.push({
+        tag: 'collapsible_panel',
+        expanded: false,
+        margin,
+        padding: '8px 10px',
+        border: { color: 'grey', corner_radius: '8px' },
+        header: {
+          title: { tag: 'plain_text', content: `展开代码（${langTag}${part.lines} 行）` }
+        },
+        elements: [
+          {
+            tag: 'markdown',
+            content: '```' + (part.lang || '') + '\n' + part.content + '\n```',
+            text_size: 'notation',
+            margin: '0px'
+          }
+        ]
+      });
+    } else {
+      const normalized = normalizeLarkMarkdownBody(part.content, accent);
+      if (normalized) {
+        elements.push({
+          tag: 'markdown',
+          content: normalized,
+          text_size: 'normal',
+          margin
+        });
+      }
+    }
+  });
+  return elements;
+}
+
+export function buildAgentReplyCard(text, meta = {}) {
+  const raw = String(text ?? '').trim();
+  const lines = raw.split('\n');
+  const firstLine = (lines[0] || '').trim();
+  const source = resolveReplySourceMeta(meta);
+
+  let headerTitle = `${source.tagText} 回复`;
+  let bodyText = raw;
+
+  const h1 = MD_HEADING_LINE_RE.exec(firstLine);
+  const z1 = ZH_SECTION_LINE_RE.exec(firstLine);
+  const boldLine = /^\*\*([^*\n]{2,36})\*\*[：:]?$/.exec(firstLine);
+  if (lines.length > 1 && (h1 || (z1 && !z1[2]) || boldLine)) {
+    headerTitle = clipText(stripHeaderDecor(h1 ? h1[1] : z1 ? z1[1] : boldLine[1]), 34);
+    bodyText = lines.slice(1).join('\n').trim();
+  } else {
+    const cleanFirst = stripHeaderDecor(firstLine).replace(/[`*_~]/g, '');
+    if (cleanFirst && cleanFirst.length <= 30 && lines.length > 1 && !LIST_ITEM_LINE_RE.test(firstLine) && !FENCE_OPEN_RE.test(firstLine)) {
+      headerTitle = clipText(cleanFirst, 30);
+      bodyText = lines.slice(1).join('\n').trim();
+    } else if (cleanFirst) {
+      const sentence = cleanFirst.split(/[。！？!?\n]/, 1)[0].trim();
+      if (sentence && sentence.length <= 28) headerTitle = sentence;
+    }
+  }
+
+  const tone = detectReplyTone(headerTitle, raw);
+  const hasTable = raw.split('\n').some((l) => MD_TABLE_SEP_RE.test(l));
+  const sections = splitReplySections(bodyText);
+  const multiSection = sections.length >= 2 && sections.some((s) => Boolean(s.heading));
+
+  const elements = [];
+  if (multiSection) {
+    sections.forEach((sec, idx) => {
+      const isLast = idx === sections.length - 1;
+      const colElements = [];
+      if (sec.heading) {
+        colElements.push({
+          tag: 'markdown',
+          content: `**<font color='${tone.accent}'>${escapeInlineMd(sec.heading)}</font>**`,
+          text_size: 'normal',
+          margin: '0px'
+        });
+      }
+      if (sec.content) {
+        colElements.push(...renderChunkElements(sec.content, tone.accent, true));
+      }
+      if (!colElements.length) return;
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        margin: isLast ? '0px' : '0px 0px 8px 0px',
+        columns: [
+          {
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            background_style: 'grey-50',
+            padding: '10px 12px',
+            vertical_spacing: '4px',
+            elements: colElements
+          }
+        ]
+      });
+    });
+  } else {
+    elements.push(...renderChunkElements(bodyText || raw, tone.accent, true));
+  }
+
+  if (!elements.length) {
+    elements.push({
+      tag: 'markdown',
+      content: normalizeLarkMarkdownBody(raw, tone.accent) || raw,
+      text_size: 'normal',
+      margin: '0px'
+    });
+  }
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: hasTable ? 'fill' : 'default',
+      summary: { content: clipText(singleLine(headerTitle), 48) }
+    },
+    header: {
+      title: { tag: 'plain_text', content: clipText(headerTitle, 40) },
+      subtitle: { tag: 'plain_text', content: source.subtitle },
+      template: tone.template,
+      icon: { tag: 'standard_icon', token: 'ai-common_colorful' },
+      text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: source.tagText }, color: source.tagColor }]
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 16px 12px',
+      elements
+    }
+  };
+}
+
+export async function sendSmartBotReply(run, userId, text, meta = {}, log = () => {}) {
+  const body = String(text ?? '').trim();
+  if (!body) return { ok: true, data: {}, mode: 'empty' };
+  if (shouldRenderReplyAsCard(body)) {
+    try {
+      const card = buildAgentReplyCard(body, meta);
+      if (Buffer.byteLength(JSON.stringify(card), 'utf8') <= MAX_REPLY_CARD_BYTES) {
+        const cardRes = await sendBotCard(run, userId, card);
+        if (cardRes.ok) return { ...cardRes, mode: 'card' };
+        log('hub: reply card failed, falling back to text: ' + (cardRes.error?.message || cardRes.error?.type || 'unknown'));
+      }
+    } catch (error) {
+      log('hub: reply card error, falling back to text: ' + singleLine(error?.message || String(error)));
+    }
+  }
+  const textRes = await sendBotLongText(run, userId, body);
+  return { ...textRes, mode: 'text' };
+}
+
 function normalizeDeliverResult(raw) {
   if (typeof raw === 'number' || typeof raw === 'string') return { code: raw, wake: null, id: null };
   if (raw && typeof raw === 'object') {
@@ -1059,7 +1421,14 @@ export async function syncHubReplies(deps) {
       completedDemands.add(reply.reply_to);
       continue;
     }
-    const sent = await sendBotLongText(run, h.ownerOpenId, body).catch((error) => ({
+    const demand = byId.get(reply.reply_to);
+    const sent = await sendSmartBotReply(
+      run,
+      h.ownerOpenId,
+      body,
+      { sender: reply.sender, target: demand?.target, address: demand?.address },
+      log
+    ).catch((error) => ({
       ok: false,
       error: { message: error?.message || String(error) }
     }));
@@ -1118,7 +1487,13 @@ export async function syncHubReplies(deps) {
       continue;
     }
 
-    const sent = await sendBotLongText(run, h.ownerOpenId, extracted.text).catch((error) => ({
+    const sent = await sendSmartBotReply(
+      run,
+      h.ownerOpenId,
+      extracted.text,
+      { target: demand.target, address },
+      log
+    ).catch((error) => ({
       ok: false,
       error: { message: error?.message || String(error) }
     }));
@@ -1277,8 +1652,8 @@ function parseAgyUsageGroups(payload) {
       badge = 'Gemini';
       tagColor = 'wathet';
     } else if (lower.includes('claude') || lower.includes('gpt')) {
-      label = 'Antigravity · Claude / GPT';
-      badge = 'Claude/GPT';
+      label = 'Antigravity · Claude';
+      badge = 'Claude';
       tagColor = 'indigo';
     }
     const rawBuckets = Array.isArray(group?.buckets) ? group.buckets : [];
@@ -2265,7 +2640,13 @@ export async function handleBotMessage(event, deps) {
           ? await deps.runAgy({ conversationId, prompt, cwd, target: route.target, event })
           : await runAgyConversation({ bin: agyBin, conversationId, prompt, cwd, env, signal: deps.signal });
         if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
-          const sent = await sendBotLongText(run, h.ownerOpenId, res.response).catch((error) => ({
+          const sent = await sendSmartBotReply(
+            run,
+            h.ownerOpenId,
+            res.response,
+            { target: route.target, address: resolved.address },
+            log
+          ).catch((error) => ({
             ok: false,
             error: { message: error?.message || String(error) }
           }));
@@ -2302,7 +2683,13 @@ export async function handleBotMessage(event, deps) {
           ? await deps.runCodex({ threadId, prompt, cwd, target: route.target, event })
           : await runCodexConversation({ bin: codexBin, threadId, prompt, cwd, env, signal: deps.signal });
         if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
-          const sent = await sendBotLongText(run, h.ownerOpenId, res.response).catch((error) => ({
+          const sent = await sendSmartBotReply(
+            run,
+            h.ownerOpenId,
+            res.response,
+            { target: route.target, address: resolved.address },
+            log
+          ).catch((error) => ({
             ok: false,
             error: { message: error?.message || String(error) }
           }));
