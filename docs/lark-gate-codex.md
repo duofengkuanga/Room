@@ -19,7 +19,19 @@
 
 - **`PermissionRequest`**（`matcher: ".*"`）：拦截 Codex 需人工审批的命令执行、`apply_patch` 文件修改与 MCP 工具，输出标准 `hookSpecificOutput.decision`（`allow` / `deny` + 替代说明），超时或不可达时静默退回终端。
 - **`PreToolUse`**（`matcher: "request_user_input|ask_user_question"`）：将原生提问与选项渲染为飞书卡片按钮，支持点选或引用回复自定义文本。
+- **`Stop`**：本轮回答结束时校验当前回合是否对应未回复的飞书 Bot 需求（通过 transcript/rollout 精确核对消息 ID，绝不串台），若模型因沙盒受限未运行 `room reply`，由宿主在沙盒外代为回写 Room 以便秒级转发回飞书。
 - `room gate install codex` 复用 `safeUpdateJsonFile(..., { backup: true })` 写入，完整保留已有 `PostToolUse`（如 `room lark hook`）与用户自定义钩子，严禁写入任何 Claude Code 目录。
+
+### 与 agy 对齐的飞书自动回传与离线续写
+
+- **在线自动回传双兜底**：飞书派发给 `codex:<uuid>` 后，优先转发显式 `room reply`；若 Codex 默认 `workspace-write` 沙盒拦截 `~/.room/room.sqlite` 写入，除 `Stop` 钩子秒级代写外，`room lark` 守护进程还会读取 `$CODEX_HOME/sessions/**/rollout-*-<uuid>.jsonl`，待本轮 `task_complete` / 最终答复完成后自动去重转发回飞书。
+- **离线自动续写**：当目标 `codex:<uuid>` 离线或无法实时唤醒时，守护进程自动通过按会话串行的后台队列执行 `codex exec resume --json -o <tmp> <thread_id> <prompt>`（自动恢复该线程原本的项目 `cwd`），把最终答复直接发回飞书。
+- **沙盒白名单建议**：为避免 Codex 调用 `room reply` 频繁触发沙盒提权，建议在 `~/.codex/config.toml` 中添加（`room doctor` 与 `room gate install codex` 会自动检测提醒）：
+
+```toml
+[sandbox_workspace_write]
+writable_roots = ["/Users/<用户名>/.room"]
+```
 
 ## 阶段二：Codex App Server 原生双向审批（后续可选演进）
 

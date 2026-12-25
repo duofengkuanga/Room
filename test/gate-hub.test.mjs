@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
+import {
+  extractCodexRolloutReply,
+  extractLatestCodexTurnUserText,
+  findCodexRolloutPath,
+  inspectCodexSandboxConfig,
+  readCodexRolloutCwd
+} from '../lib/codex-rollout.mjs';
+import { formatDoctor } from '../lib/doctor-output.mjs';
 import {
   buildAgyInterventionSpec,
   buildCodexInterventionSpec,
@@ -15,6 +23,7 @@ import {
   formatCodexHookDecision,
   getAwayMode,
   getIntervention,
+  handleCodexStopHook,
   installAgyGateHook,
   installCodexGateHook,
   isAgyGateHookInstalled,
@@ -27,6 +36,7 @@ import {
   waitIntervention
 } from '../lib/gate.mjs';
 import { stripHostSessionEnv } from '../lib/identity.mjs';
+import { doctor } from '../lib/maintenance.mjs';
 import { Room } from '../lib/room.mjs';
 import {
   buildApprovalCard,
@@ -35,8 +45,10 @@ import {
   handleCardAction,
   hubState,
   parseAgyPrintResponse,
+  parseCodexExecResponse,
   parseCustomGateReply,
   parseDemandRouting,
+  resolveHubTarget,
   splitBotText,
   syncApprovalCard,
   syncHubReplies
@@ -1006,4 +1018,261 @@ test('gate intercepts workspace symlinks to protected files, handles exit 3 safe
   const forwarded = await syncHubReplies({ env, run: fakeRun, log: () => {} });
   assert.equal(forwarded.forwarded, 1);
   assert.equal(hubState(readState(env)).pendingDemands.length, 0);
+});
+
+test('codex hub parity: offline codex exec resume fallback, live rollout auto-reply, Stop hook, and sandbox check', async (t) => {
+  const env = makeTempEnv(t);
+  const threadId = '11111111-2222-4333-8444-666666666666';
+  const codexHome = join(env.HOME, '.codex');
+  const projectDir = join(env.HOME, 'demo-repo');
+  const sessionsDir = join(codexHome, 'sessions', '2026', '12', '25');
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(sessionsDir, { recursive: true });
+  const rolloutPath = join(sessionsDir, `rollout-2026-12-25T10-00-00-${threadId}.jsonl`);
+  writeFileSync(
+    rolloutPath,
+    JSON.stringify({ timestamp: '2026-12-25T10:00:00.000Z', type: 'session_meta', payload: { id: threadId, cwd: projectDir } }) + '\n'
+  );
+
+  // Fake codex executable supporting `exec resume --json --skip-git-repo-check -o <file> <threadId> <prompt>`
+  const fakeBinDir = join(env.HOME, 'fake-codex-bin');
+  mkdirSync(fakeBinDir, { recursive: true });
+  const fakeCodex = join(fakeBinDir, 'codex');
+  const callsPath = join(env.HOME, 'codex-exec-calls.jsonl');
+  writeFileSync(
+    fakeCodex,
+    [
+      '#!' + process.execPath,
+      "const fs = require('node:fs');",
+      'const args = process.argv.slice(2);',
+      'const oIdx = args.indexOf("-o");',
+      'const outPath = oIdx >= 0 ? args[oIdx + 1] : null;',
+      'const prompt = args[args.length - 1] || "";',
+      'const tid = args[args.length - 2] || "";',
+      'fs.appendFileSync(process.env.CODEX_CALLS, JSON.stringify({ args, cwd: process.cwd(), tid, prompt }) + "\\n");',
+      'if (prompt.includes("触发失败")) { console.log(JSON.stringify({ type: "turn.failed", error: { message: "sandbox denied" } })); process.exit(1); }',
+      'console.log(JSON.stringify({ type: "thread.started", thread_id: tid }));',
+      'console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "JSON流最终答复" } }));',
+      'if (outPath && prompt.includes("文件模式")) fs.writeFileSync(outPath, "来自 -o 文件的最终答复\\n");',
+      'console.log(JSON.stringify({ type: "turn.completed" }));'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+
+  const codexEnv = { ...env, CODEX_HOME: codexHome, ROOM_CODEX_BIN: fakeCodex, CODEX_CALLS: callsPath };
+
+  // 1. Rollout discovery & bare codex:<uuid> target resolution (with cwd from rollout)
+  assert.equal(findCodexRolloutPath(threadId, codexEnv), rolloutPath);
+  assert.equal(readCodexRolloutCwd(rolloutPath, threadId), projectDir);
+  const resolvedBare = resolveHubTarget(`codex:${threadId}`, codexEnv);
+  assert.equal(resolvedBare.address, `codex:${threadId}`);
+  assert.equal(resolvedBare.cwd, projectDir);
+
+  // 2. Offline codex exec resume fallback (JSONL stream + -o file + error reporting)
+  configureHub({ enabled: true, ownerOpenId: 'ou_owner', target: `codex:${threadId}`, defaultCwd: env.HOME }, codexEnv);
+  const sentTexts = [];
+  const fakeRun = async (args) => {
+    const tIdx = args.indexOf('--text');
+    const cIdx = args.indexOf('--content');
+    const text = tIdx >= 0 ? args[tIdx + 1] : cIdx >= 0 ? JSON.parse(args[cIdx + 1]).text : '';
+    sentTexts.push(text);
+    return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_bot_${sentTexts.length}` } }) };
+  };
+
+  const bridge = new Room('bridge:lark', codexEnv.ROOM_HOME);
+  t.after(() => bridge.close());
+
+  const offlineDeps = {
+    env: codexEnv,
+    run: fakeRun,
+    deliver: async (target, note) => {
+      const sent = await bridge.dm(target, note, undefined, { noWake: true });
+      return { code: 0, wake: 'unavailable', id: sent.id };
+    },
+    log: () => {}
+  };
+
+  const resJson = await handleBotMessage(
+    { message_id: 'om_cx_1', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '查下测试状态' },
+    offlineDeps
+  );
+  assert.equal(resJson.handled, 'demand-codex-fallback');
+  assert.equal(resJson.threadId, threadId);
+  assert.equal(sentTexts.at(-1), 'JSON流最终答复');
+
+  const resFile = await handleBotMessage(
+    { message_id: 'om_cx_2', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '文件模式检查' },
+    offlineDeps
+  );
+  assert.equal(resFile.handled, 'demand-codex-fallback');
+  assert.equal(sentTexts.at(-1), '来自 -o 文件的最终答复');
+
+  const resFail = await handleBotMessage(
+    { message_id: 'om_cx_3', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '触发失败' },
+    offlineDeps
+  );
+  assert.equal(resFail.handled, 'demand-codex-fallback');
+  assert.match(sentTexts.at(-1), /处理失败/);
+
+  const execCalls = readFileSync(callsPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  assert.equal(execCalls.length, 3);
+  assert.equal(execCalls[0].cwd, realpathSync(projectDir));
+  assert.equal(execCalls[0].tid, threadId);
+
+  assert.equal(parseCodexExecResponse('{"type":"item.completed","item":{"type":"agent_message","text":"hi"}}', '', '').text, 'hi');
+  assert.throws(() => parseCodexExecResponse('{"type":"turn.failed","error":{"message":"boom"}}', '', ''), /boom/);
+
+  // 3. Live Codex session blocked by sandbox -> rollout fallback forwards once after turn completion
+  const liveDemandId = '7c52a3bb-9831-4d6f-973e-d41896fb9f34';
+  const liveDeps = {
+    env: codexEnv,
+    run: fakeRun,
+    deliver: async (target, note) => {
+      const sent = await bridge.dm(target, note, liveDemandId, { noWake: true });
+      return { code: 0, wake: 'queued', id: sent.id };
+    },
+    rolloutGraceMs: 0,
+    log: () => {}
+  };
+  const dispatched = await handleBotMessage(
+    { message_id: 'om_cx_live_1', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '你好' },
+    liveDeps
+  );
+  assert.equal(dispatched.handled, 'demand');
+  assert.equal(dispatched.id, liveDemandId);
+
+  // Append user turn + partial assistant reply WITHOUT task_complete -> must NOT forward prematurely
+  writeFileSync(
+    rolloutPath,
+    [
+      JSON.stringify({ timestamp: '2026-12-25T08:00:00.000Z', type: 'session_meta', payload: { id: threadId, cwd: projectDir } }),
+      JSON.stringify({
+        timestamp: '2026-12-25T08:01:00.000Z',
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `消息 ID: ${liveDemandId}\n> 你好` }] }
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-25T08:01:02.000Z',
+        type: 'event_msg',
+        payload: { type: 'agent_message', message: '正在检查中…' }
+      })
+    ].join('\n') + '\n'
+  );
+  assert.equal(extractCodexRolloutReply(rolloutPath, liveDemandId), null);
+  assert.equal((await syncHubReplies(liveDeps)).forwarded, 0);
+
+  // Once task_complete arrives -> rollout fallback forwards final reply exactly once
+  writeFileSync(
+    rolloutPath,
+    JSON.stringify({
+      timestamp: '2026-12-25T08:01:05.000Z',
+      type: 'event_msg',
+      payload: { type: 'task_complete', last_agent_message: '你好！已收到你的飞书消息。' }
+    }) + '\n',
+    { flag: 'a' }
+  );
+  assert.equal(extractCodexRolloutReply(rolloutPath, liveDemandId)?.text, '你好！已收到你的飞书消息。');
+  const forwardedRollout = await syncHubReplies(liveDeps);
+  assert.equal(forwardedRollout.forwarded, 1);
+  assert.equal(sentTexts.at(-1), '你好！已收到你的飞书消息。');
+  assert.equal((await syncHubReplies(liveDeps)).forwarded, 0);
+
+  // 4. Codex Stop hook installs/re-installs idempotently, writes Room reply for matching demand, and ignores unrelated local turns
+  const inst1 = installCodexGateHook('install', {}, codexEnv);
+  assert.equal(inst1.changed, true);
+  const hooks1 = JSON.parse(readFileSync(inst1.target, 'utf8'));
+  assert.equal(hooks1.hooks.Stop.length, 1);
+  // Second install must be idempotent and MUST NOT drop installed hooks
+  const inst2 = installCodexGateHook('install', {}, codexEnv);
+  assert.equal(inst2.changed, false);
+  const hooks2 = JSON.parse(readFileSync(inst2.target, 'utf8'));
+  assert.equal(hooks2.hooks.PermissionRequest.length, 1);
+  assert.equal(hooks2.hooks.PreToolUse.length, 1);
+  assert.equal(hooks2.hooks.Stop.length, 1);
+
+  const stopDemandId = '8d63b4cc-9831-4d6f-973e-d41896fb9f35';
+  await bridge.dm(`codex:${threadId}`, '帮我总结一下', stopDemandId, { noWake: true });
+
+  // Unrelated local turn in rollout -> Stop hook MUST NOT cross-reply to Feishu demand
+  writeFileSync(
+    rolloutPath,
+    JSON.stringify({
+      timestamp: '2026-12-25T10:02:00.000Z',
+      type: 'event_msg',
+      payload: { type: 'user_message', message: '本地终端里随便聊一句' }
+    }) + '\n',
+    { flag: 'a' }
+  );
+  assert.equal(extractLatestCodexTurnUserText(rolloutPath), '本地终端里随便聊一句');
+  const ignoredStop = await handleCodexStopHook(
+    { hook_event_name: 'Stop', session_id: threadId, transcript_path: rolloutPath, last_assistant_message: '本地答复' },
+    codexEnv
+  );
+  assert.equal(ignoredStop.replied, false);
+  assert.equal(ignoredStop.reason, 'no-matching-demand');
+
+  // Matching Feishu demand turn -> Stop hook writes standard Room reply so hub forwards it
+  writeFileSync(
+    rolloutPath,
+    JSON.stringify({
+      timestamp: '2026-12-25T10:03:00.000Z',
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `消息 ID: ${stopDemandId}` }] }
+    }) + '\n',
+    { flag: 'a' }
+  );
+  const appliedStop = await handleCodexStopHook(
+    { hook_event_name: 'Stop', session_id: threadId, transcript_path: rolloutPath, last_assistant_message: 'Stop 钩子自动回传的正文' },
+    codexEnv
+  );
+  assert.equal(appliedStop.replied, true);
+  assert.equal(appliedStop.messageId, stopDemandId);
+
+  // Second Stop invocation for same demand is idempotent
+  const duplicateStop = await handleCodexStopHook(
+    { hook_event_name: 'Stop', session_id: threadId, transcript_path: rolloutPath, last_assistant_message: '重复调用' },
+    codexEnv
+  );
+  assert.equal(duplicateStop.replied, false);
+
+  // Uninstall removes Stop alongside PermissionRequest & PreToolUse
+  const uninst = installCodexGateHook('uninstall', {}, codexEnv);
+  assert.equal(uninst.changed, true);
+  const hooksAfterUninstall = JSON.parse(readFileSync(uninst.target, 'utf8'));
+  assert.equal(hooksAfterUninstall.hooks, undefined);
+
+  // 5. Codex sandbox config inspection & doctor warning
+  const configPath = join(codexHome, 'config.toml');
+  writeFileSync(configPath, 'sandbox_mode = "workspace-write"\n');
+  const warnSandbox = inspectCodexSandboxConfig(codexEnv.ROOM_HOME, codexEnv);
+  assert.equal(warnSandbox.roomWritable, false);
+  assert.match(warnSandbox.snippet, /writable_roots/);
+
+  const prevHome = process.env.HOME;
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevRoomHome = process.env.ROOM_HOME;
+  try {
+    process.env.HOME = codexEnv.HOME;
+    process.env.CODEX_HOME = codexHome;
+    process.env.ROOM_HOME = codexEnv.ROOM_HOME;
+    const reportWarn = await doctor(bridge, false);
+    const sandboxCheck = reportWarn.checks.find((c) => c.name === 'codex_sandbox');
+    assert.equal(sandboxCheck?.status, 'warn');
+    assert.match(formatDoctor(reportWarn), /writable_roots/);
+
+    writeFileSync(configPath, `sandbox_mode = "workspace-write"\n\n[sandbox_workspace_write]\nwritable_roots = [${JSON.stringify(codexEnv.ROOM_HOME)}]\n`);
+    const okSandbox = inspectCodexSandboxConfig(codexEnv.ROOM_HOME, codexEnv);
+    assert.equal(okSandbox.roomWritable, true);
+    const reportOk = await doctor(bridge, false);
+    assert.equal(reportOk.checks.find((c) => c.name === 'codex_sandbox')?.status, 'ok');
+  } finally {
+    process.env.HOME = prevHome;
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevRoomHome === undefined) delete process.env.ROOM_HOME;
+    else process.env.ROOM_HOME = prevRoomHome;
+  }
 });

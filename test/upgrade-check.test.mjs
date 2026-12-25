@@ -33,6 +33,7 @@ test('release check can use the public API without gh and never suggests a downg
   writeFileSync(join(root,'package.json'), JSON.stringify({version:'1.2.0'}));
   const file=join(root,'lib','maintenance.mjs');
   copyFileSync(new URL('../lib/maintenance.mjs',import.meta.url),file);
+  copyFileSync(new URL('../lib/codex-rollout.mjs',import.meta.url),join(root,'lib','codex-rollout.mjs'));
   copyFileSync(new URL('../lib/fs-store.mjs',import.meta.url),join(root,'lib','fs-store.mjs'));
   copyFileSync(new URL('../lib/host-registry.mjs',import.meta.url),join(root,'lib','host-registry.mjs'));
   copyFileSync(new URL('../lib/identity.mjs',import.meta.url),join(root,'lib','identity.mjs'));

@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { isAbsolute } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, rmSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { extractCodexRolloutReply, findCodexRolloutPath } from '../../lib/codex-rollout.mjs';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import {
   getAwayMode,
@@ -14,8 +15,9 @@ import {
   resolveIntervention,
   setAwayMode
 } from '../../lib/gate.mjs';
-import { resolveHostBinary, stripHostSessionEnv } from '../../lib/identity.mjs';
+import { DESKTOP_CODEX_CLI, resolveHostBinary, stripHostSessionEnv } from '../../lib/identity.mjs';
 import { Room } from '../../lib/room.mjs';
+import { loadSessionMetaMap } from '../../lib/session-meta.mjs';
 import { singleLine } from '../../lib/terminal-output.mjs';
 import {
   LARK_SENDER,
@@ -33,9 +35,11 @@ const PENDING_DEMAND_TTL_MS = 48 * 3_600_000;
 const CARD_ROLLOVER_MS = 13 * 86_400_000;
 const MAX_CARD_ITEMS = 10;
 const SYNC_INTERVAL_MS = 1000;
+const ROLLOUT_REPLY_GRACE_MS = 1500;
 const DEMAND_BYTES = 3000;
 const MAX_BOT_TEXT_CHARS = 3500;
 const DEFAULT_AGY_TIMEOUT_S = 3600;
+const DEFAULT_CODEX_TIMEOUT_S = 3600;
 const MAX_AGY_STDOUT_BYTES = 4 * 1024 * 1024;
 const UUID_RE = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
@@ -80,27 +84,29 @@ export function configureHub(patch, env = process.env) {
   });
 }
 
-function recordPendingDemand(id, target, env, now = Date.now()) {
+function recordPendingDemand(id, target, env, now = Date.now(), address = null) {
   if (!id) return;
   updateState(env, (state) => {
     const h = hubState(state);
     const cutoff = now - PENDING_DEMAND_TTL_MS;
     h.pendingDemands = h.pendingDemands.filter((d) => d && d.id && d.id !== id && (d.at || 0) >= cutoff);
-    h.pendingDemands.push({ id: String(id), target: String(target || ''), at: now });
+    const item = { id: String(id), target: String(target || ''), at: now };
+    if (typeof address === 'string' && address) item.address = address;
+    h.pendingDemands.push(item);
     if (h.pendingDemands.length > PENDING_DEMAND_KEEP) {
       h.pendingDemands = h.pendingDemands.slice(-PENDING_DEMAND_KEEP);
     }
   });
 }
 
-function markHandledByOfflineFallback(messageId, env) {
+function markHandledByOfflineFallback(messageId, env, host = 'agy') {
   if (!messageId) return;
   let room;
   try {
     room = new Room(null, env?.ROOM_HOME);
     room.catalog.db
-      .prepare("UPDATE messages SET delivery = 'skipped', detail = 'Handled by Lark Hub offline agy fallback.' WHERE id = ? AND delivery IN ('stored', 'parked', 'unavailable')")
-      .run(messageId);
+      .prepare("UPDATE messages SET delivery = 'skipped', detail = ? WHERE id = ? AND delivery IN ('stored', 'parked', 'unavailable', 'failed')")
+      .run(`Handled by Lark Hub offline ${singleLine(host)} fallback.`, messageId);
   } catch {
   } finally {
     room?.close();
@@ -511,14 +517,21 @@ export function parseDemandRouting(text, defaultTarget) {
   return { target: defaultTarget, body: trimmed, explicitTarget: false };
 }
 
-function formatDemandNote(body, event, profile) {
+function formatDemandNote(body, event, profile, targetAddress = null) {
   const pFlag = profile ? ' --profile ' + singleLine(profile) : '';
   const content = clipUtf8Bytes(neutralizeWakeBody(body), DEMAND_BYTES);
+  const isCodex = typeof targetAddress === 'string' && targetAddress.startsWith('codex:');
+  const replyLine = isCodex
+    ? '完成后请优先用 room reply <消息ID> <最终答复> 回复本消息；若沙盒限制无法写入 ~/.room，请直接输出最终答复正文，Room 会自动捕获并转发回飞书（勿重复申请提权或让用户手动执行命令）。'
+    : '完成后请直接用 room reply <消息ID> <最终答复> 回复本消息（Room 会自动转发回飞书，无需再手动执行 room lark send）。';
+  const askLine = isCodex
+    ? '中途如需用户做决定或提问，请直接调用 request_user_input（或 room gate request --kind question --title "…" --options "A,B" --wait）。'
+    : '中途如需用户做决定或提问，请直接调用 ask_question（或 room gate request --kind question --title "…" --options "A,B" --wait）。';
   return [
     `[飞书 Bot 新需求] 本人通过个人指挥台发来指令（消息 ${singleLine(event.message_id)}）`,
-    '完成后请直接用 room reply <消息ID> <最终答复> 回复本消息（Room 会自动转发回飞书，无需再手动执行 room lark send）。',
+    replyLine,
     `仅当需要额外主动发飞书时再运行：room lark${pFlag} send -- --as bot --user-id ${singleLine(event.sender_id)} --text '…'`,
-    '中途如需用户做决定或提问，请直接调用 ask_question（或 room gate request --kind question --title "…" --options "A,B" --wait）。',
+    askLine,
     '',
     '以下为飞书发来的需求正文：',
     ...content.split('\n').map((line) => '> ' + line)
@@ -531,6 +544,18 @@ function formatAgyDemandPrompt(body, event) {
     `[飞书 Bot 新需求] 本人通过飞书个人指挥台发来指令（消息 ${singleLine(event.message_id)}）。`,
     '请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 以免重复发送。',
     '当前为后台无界面执行模式：优先基于当前工作区内容作答，避免读取非必要的受保护配置目录；若需提权命令、读写受保护/项目外文件或向用户提问，请正常发起调用（已接入飞书审批卡等待确认），若被拒绝请直接依据已有信息完成答复，勿重复尝试。',
+    '',
+    '用户发来的内容：',
+    content
+  ].join('\n');
+}
+
+function formatCodexDemandPrompt(body, event) {
+  const content = clipUtf8Bytes(neutralizeWakeBody(body), DEMAND_BYTES);
+  return [
+    `[飞书 Bot 新需求] 本人通过飞书个人指挥台发来指令（消息 ${singleLine(event.message_id)}）。`,
+    '请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 或 room reply 以免重复发送。',
+    '当前为后台无界面执行模式：优先基于当前工作区内容作答；若触发权限审批或提问（已接入飞书待办卡），请等待确认，若被拒绝请直接依据已有信息完成答复，勿重复尝试。',
     '',
     '用户发来的内容：',
     content
@@ -562,14 +587,35 @@ export function resolveHubTarget(target, env = process.env) {
       room.close();
     }
   } catch {}
-  if (!resolved && /^antigravity:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(target)) {
+  if (!resolved && /^(?:antigravity|codex):[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(target)) {
     resolved = target.toLowerCase();
+  }
+  if (resolved && !cwd) {
+    const split = resolved.indexOf(':');
+    const host = split > 0 ? resolved.slice(0, split) : '';
+    const session = split > 0 ? resolved.slice(split + 1) : '';
+    if ((host === 'antigravity' || host === 'codex') && session) {
+      try {
+        const meta = loadSessionMetaMap([{ address: resolved, host, session }], env).get(resolved);
+        cwd = existingDir(meta?.cwd);
+      } catch {}
+    }
   }
   return { address: resolved, cwd };
 }
 
 export function findAgyBinary(env = process.env) {
   return resolveHostBinary('agy', { override: env?.ROOM_AGY_BIN || undefined, env, returnRealpath: true });
+}
+
+export function findCodexBinary(env = process.env) {
+  const override = env?.ROOM_CODEX_BIN || undefined;
+  return resolveHostBinary('codex', {
+    override,
+    extraPaths: override ? [] : [DESKTOP_CODEX_CLI],
+    env,
+    returnRealpath: true
+  });
 }
 
 function formatDeniedActions(denied) {
@@ -715,6 +761,155 @@ export function runAgyConversation({ bin, conversationId, prompt, cwd, env = pro
   });
 }
 
+function joinCodexContent(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((block) => (typeof block === 'string' ? block : String(block?.text ?? block?.output_text ?? '')))
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function parseCodexExecResponse(stdout, stderr = '', outputFileText = '') {
+  const fileText = String(outputFileText ?? '').trim();
+  const output = String(stdout ?? '').trim();
+  const errOut = String(stderr ?? '').trim();
+  let threadId = null;
+  let lastMessage = null;
+  let lastError = null;
+
+  for (const line of output.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let event;
+    try {
+      event = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!event || typeof event !== 'object') continue;
+    if (event.type === 'thread.started' && UUID_RE.test(event.thread_id || '')) {
+      threadId = String(event.thread_id).toLowerCase();
+    } else if (event.type === 'item.completed' && event.item?.type === 'agent_message') {
+      const text = typeof event.item.text === 'string' ? event.item.text.trim() : joinCodexContent(event.item.content).trim();
+      if (text) lastMessage = text;
+    } else if (event.type === 'event_msg' && event.payload?.type === 'agent_message') {
+      const text = typeof event.payload.message === 'string' ? event.payload.message.trim() : '';
+      if (text) lastMessage = text;
+    } else if (event.type === 'event_msg' && event.payload?.type === 'task_complete') {
+      const text = typeof event.payload.last_agent_message === 'string' ? event.payload.last_agent_message.trim() : '';
+      if (text) lastMessage = text;
+    } else if (event.type === 'error' && typeof event.message === 'string' && event.message.trim()) {
+      lastError = event.message.trim();
+    } else if (event.type === 'turn.failed') {
+      const msg = typeof event.error?.message === 'string' ? event.error.message.trim() : typeof event.message === 'string' ? event.message.trim() : '';
+      if (msg) lastError = msg;
+    }
+  }
+
+  const finalText = fileText || lastMessage;
+  if (finalText) {
+    return { text: finalText, threadId };
+  }
+  if (lastError) throw new Error(lastError);
+  if (/permission|sandbox|approval/i.test(errOut)) {
+    throw new Error('Codex 后台执行触发权限或沙盒拦截，未产出回复。请运行 room gate install codex 接入飞书审批，或在桌面打开会话处理。');
+  }
+  throw new Error('codex 本轮已结束但未输出最终回复（可能被权限拦截或中途取消）');
+}
+
+export function runCodexConversation({ bin, threadId, prompt, cwd, env = process.env, timeoutS, signal }) {
+  const effectiveTimeoutS =
+    Number.isFinite(timeoutS) && timeoutS > 0
+      ? Math.floor(timeoutS)
+      : Number(env?.ROOM_LARK_CODEX_TIMEOUT_S) > 0
+        ? Math.floor(Number(env.ROOM_LARK_CODEX_TIMEOUT_S))
+        : DEFAULT_CODEX_TIMEOUT_S;
+  const childEnv = stripHostSessionEnv(env);
+  delete childEnv.BUN_BE_BUN;
+  const workDir = existingDir(cwd) || homedir();
+  const outputPath = join(tmpdir(), `room-codex-last-${randomUUID()}.txt`);
+  const args = ['exec', 'resume', '--json', '--skip-git-repo-check', '-o', outputPath, threadId, prompt];
+
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, {
+      cwd: workDir,
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true
+    });
+    let failure = null;
+    let bytes = 0;
+    const chunks = [];
+    let stderrText = '';
+
+    const terminate = (reason) => {
+      if (failure) return;
+      failure = reason;
+      if (!child.pid) return;
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch (error) {
+        if (error?.code !== 'ESRCH') {
+          try {
+            child.kill('SIGKILL');
+          } catch {}
+        }
+      }
+    };
+
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      try {
+        rmSync(outputPath, { force: true });
+      } catch {}
+      resolve(value);
+    };
+
+    const onAbort = () => terminate('守护进程已停止，本次执行已中断');
+    const timer = setTimeout(() => terminate(`执行超过 ${effectiveTimeoutS} 秒超时`), effectiveTimeoutS * 1000);
+
+    child.stdout.on('data', (chunk) => {
+      bytes += chunk.byteLength;
+      if (bytes > MAX_AGY_STDOUT_BYTES) terminate('codex 输出超过 4MB 上限');
+      else chunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderrText.length < 2048) stderrText += chunk.toString('utf8');
+    });
+    child.once('error', (error) => {
+      const msg = `无法启动 codex：${singleLine(error?.message || String(error))}`;
+      failure = msg;
+      finish({ ok: false, error: msg });
+    });
+    child.once('close', (code) => {
+      const out = Buffer.concat(chunks).toString('utf8');
+      let fileText = '';
+      try {
+        fileText = readFileSync(outputPath, 'utf8');
+      } catch {}
+      if (failure) return finish({ ok: false, error: failure });
+      try {
+        const parsed = parseCodexExecResponse(out, stderrText, fileText);
+        if (code === 0) return finish({ ok: true, response: parsed.text, threadId: parsed.threadId || threadId });
+      } catch (error) {
+        if (code === 0) return finish({ ok: false, error: error.message });
+      }
+      const errDetail = singleLine(stderrText.trim()).slice(0, 240);
+      finish({ ok: false, error: errDetail || `codex 异常退出（退出码 ${String(code)}）` });
+    });
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    }
+  });
+}
+
 export function splitBotText(text, maxChars = MAX_BOT_TEXT_CHARS) {
   const normalized = String(text ?? '').trim();
   if (!normalized) return [];
@@ -766,6 +961,18 @@ function demandWakeSuffix(code, wake) {
   return '（已通知目标会话）';
 }
 
+function hasDatabaseReply(demandId, env) {
+  let room;
+  try {
+    room = new Room(null, env?.ROOM_HOME);
+    return Boolean(room.catalog.db.prepare('SELECT 1 FROM messages WHERE reply_to = ? LIMIT 1').get(demandId));
+  } catch {
+    return false;
+  } finally {
+    room?.close();
+  }
+}
+
 export async function syncHubReplies(deps) {
   const { env, run, now = () => Date.now(), log = () => {} } = deps;
   const h = hubState(readState(env));
@@ -809,6 +1016,13 @@ export async function syncHubReplies(deps) {
     if (!body) {
       submittedIds.push(reply.id);
       completedDemands.add(reply.reply_to);
+      recordHubEvent('demand-reply:' + reply.reply_to, env);
+      continue;
+    }
+    const dedupOk = recordHubEvent('demand-reply:' + reply.reply_to, env);
+    if (!dedupOk) {
+      submittedIds.push(reply.id);
+      completedDemands.add(reply.reply_to);
       continue;
     }
     const sent = await sendBotLongText(run, h.ownerOpenId, body).catch((error) => ({
@@ -837,6 +1051,52 @@ export async function syncHubReplies(deps) {
       }
     } catch {}
   }
+
+  // Fallback for live Codex sessions blocked by workspace-write sandbox when running `room reply`:
+  // inspect the thread's rollout JSONL after turn completion and forward the final assistant reply.
+  const graceMs = Number.isFinite(deps.rolloutGraceMs) && deps.rolloutGraceMs >= 0 ? deps.rolloutGraceMs : ROLLOUT_REPLY_GRACE_MS;
+  const latestHandled = new Set(hubState(readState(env)).handledEvents);
+  for (const demand of active) {
+    if (completedDemands.has(demand.id)) continue;
+    const dedupKey = 'demand-reply:' + demand.id;
+    if (latestHandled.has(dedupKey)) {
+      completedDemands.add(demand.id);
+      continue;
+    }
+    const address = typeof demand.address === 'string' && demand.address
+      ? demand.address
+      : resolveHubTarget(demand.target, env).address;
+    if (!address?.startsWith('codex:')) continue;
+    const threadId = address.slice('codex:'.length);
+    if (hasDatabaseReply(demand.id, env)) continue;
+
+    const rolloutPath = findCodexRolloutPath(threadId, env);
+    if (!rolloutPath) continue;
+    const extracted = extractCodexRolloutReply(rolloutPath, demand.id);
+    if (!extracted?.text) continue;
+    if (graceMs > 0 && extracted.completedAt != null) {
+      const ageMs = now() - extracted.completedAt;
+      if (ageMs > -5000 && ageMs < graceMs) continue;
+    }
+    if (hasDatabaseReply(demand.id, env)) continue;
+    if (!recordHubEvent(dedupKey, env)) {
+      completedDemands.add(demand.id);
+      continue;
+    }
+
+    const sent = await sendBotLongText(run, h.ownerOpenId, extracted.text).catch((error) => ({
+      ok: false,
+      error: { message: error?.message || String(error) }
+    }));
+    completedDemands.add(demand.id);
+    if (sent.ok) {
+      forwarded++;
+      log(`hub: forwarded Codex rollout reply for ${demand.id} (${address}) to Lark`);
+    } else {
+      log(`hub: failed forwarding Codex rollout reply for ${demand.id}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+    }
+  }
+
   if (completedDemands.size) {
     updateState(env, (state) => {
       const cur = hubState(state);
@@ -920,7 +1180,7 @@ export async function handleBotMessage(event, deps) {
     } catch {}
   }
 
-  const note = formatDemandNote(route.body, event, larkProfile(env));
+  const note = formatDemandNote(route.body, event, larkProfile(env), resolvedTarget.address);
   const delivery = normalizeDeliverResult(await deps.deliver(route.target, note));
   const isOfflineWake =
     delivery.wake === 'parked' ||
@@ -929,14 +1189,32 @@ export async function handleBotMessage(event, deps) {
     delivery.wake === 'unavailable' ||
     delivery.code === 2;
 
-  // Offline fallback: if the target is an antigravity:<uuid> session whose interactive window is closed,
-  // automatically execute a headless `agy -p --conversation <uuid>` turn so Feishu still gets a reply.
+  const scheduleFallbackJob = async (queueKey, runTurn, resultBase) => {
+    const scheduler = deps.scheduleTurnJob || deps.scheduleAgyJob;
+    const depthFn = deps.turnQueueDepth || deps.agyQueueDepth;
+    if (scheduler) {
+      const ahead = typeof depthFn === 'function' ? depthFn(queueKey) : 0;
+      const ack =
+        ahead > 0
+          ? `${singleLine(route.target)} 窗口离线，已加入后台续写队列（前方 ${ahead} 项），完成后自动回复。`
+          : `${singleLine(route.target)} 窗口离线，已转后台自动处理，完成后自动回复。`;
+      await sendBotText(run, h.ownerOpenId, ack).catch(() => {});
+      const { promise } = scheduler(queueKey, runTurn);
+      return { ...resultBase, queuedAhead: ahead, job: promise };
+    }
+    await sendBotText(run, h.ownerOpenId, `${singleLine(route.target)} 窗口离线，已转后台自动处理，完成后自动回复。`).catch(() => {});
+    await runTurn();
+    return { ...resultBase, queuedAhead: 0 };
+  };
+
+  // Offline fallback: if the target is an antigravity:<uuid> or codex:<uuid> session that cannot be woken live,
+  // automatically execute a headless turn (`agy -p` / `codex exec resume`) so Feishu still gets a reply.
   const resolved = isOfflineWake ? resolvedTarget : { address: null, cwd: null };
   if (isOfflineWake && resolved.address?.startsWith('antigravity:')) {
     const conversationId = resolved.address.slice('antigravity:'.length);
     const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
     if (agyBin) {
-      markHandledByOfflineFallback(delivery.id, env);
+      markHandledByOfflineFallback(delivery.id, env, 'agy');
       const prompt = formatAgyDemandPrompt(route.body, event);
       const cwd = resolved.cwd || existingDir(h.defaultCwd) || homedir();
       const runTurn = async () => {
@@ -961,27 +1239,54 @@ export async function handleBotMessage(event, deps) {
         }
         return res;
       };
+      return scheduleFallbackJob(conversationId, runTurn, {
+        handled: 'demand-agy-fallback',
+        target: route.target,
+        conversationId
+      });
+    }
+  }
 
-      if (deps.scheduleAgyJob) {
-        const ahead = typeof deps.agyQueueDepth === 'function' ? deps.agyQueueDepth(conversationId) : 0;
-        const ack =
-          ahead > 0
-            ? `${singleLine(route.target)} 窗口离线，已加入后台续写队列（前方 ${ahead} 项），完成后自动回复。`
-            : `${singleLine(route.target)} 窗口离线，已转后台自动处理，完成后自动回复。`;
-        await sendBotText(run, h.ownerOpenId, ack).catch(() => {});
-        const { promise } = deps.scheduleAgyJob(conversationId, runTurn);
-        return { handled: 'demand-agy-fallback', target: route.target, conversationId, queuedAhead: ahead, job: promise };
-      }
-
-      await sendBotText(run, h.ownerOpenId, `${singleLine(route.target)} 窗口离线，已转后台自动处理，完成后自动回复。`).catch(() => {});
-      await runTurn();
-      return { handled: 'demand-agy-fallback', target: route.target, conversationId, queuedAhead: 0 };
+  if (isOfflineWake && resolved.address?.startsWith('codex:')) {
+    const threadId = resolved.address.slice('codex:'.length);
+    const codexBin = deps.runCodex ? 'injected' : findCodexBinary(env);
+    if (codexBin) {
+      markHandledByOfflineFallback(delivery.id, env, 'codex');
+      const prompt = formatCodexDemandPrompt(route.body, event);
+      const cwd = resolved.cwd || existingDir(h.defaultCwd) || homedir();
+      const runTurn = async () => {
+        log(`hub: offline codex fallback for ${route.target} (${threadId}) on ${event.message_id}`);
+        const res = deps.runCodex
+          ? await deps.runCodex({ threadId, prompt, cwd, target: route.target, event })
+          : await runCodexConversation({ bin: codexBin, threadId, prompt, cwd, env, signal: deps.signal });
+        if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
+          const sent = await sendBotLongText(run, h.ownerOpenId, res.response).catch((error) => ({
+            ok: false,
+            error: { message: error?.message || String(error) }
+          }));
+          if (sent.ok) {
+            log(`hub: replied to Lark from offline codex fallback ${route.target} (${threadId})`);
+          } else {
+            log(`hub: failed sending codex reply for ${route.target}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+          }
+        } else {
+          const errMsg = singleLine(res?.error || '未知错误');
+          log(`hub: offline codex fallback failed for ${route.target} (${threadId}): ${errMsg}`);
+          await sendBotText(run, h.ownerOpenId, `处理失败（${singleLine(route.target)}）：${errMsg}`).catch(() => {});
+        }
+        return res;
+      };
+      return scheduleFallbackJob(resolved.address, runTurn, {
+        handled: 'demand-codex-fallback',
+        target: route.target,
+        threadId
+      });
     }
   }
 
   if (delivery.code === 0 || delivery.code === 2) {
     if (delivery.id) {
-      recordPendingDemand(delivery.id, route.target, env, deps.now ? deps.now() : Date.now());
+      recordPendingDemand(delivery.id, route.target, env, deps.now ? deps.now() : Date.now(), resolvedTarget.address);
     }
     const suffix = demandWakeSuffix(delivery.code, delivery.wake);
     await sendBotText(run, h.ownerOpenId, `已派发给 ${singleLine(route.target)}${suffix}`).catch(() => {});
@@ -990,7 +1295,7 @@ export async function handleBotMessage(event, deps) {
   }
   if (delivery.code === 3) {
     if (delivery.id) {
-      recordPendingDemand(delivery.id, route.target, env, deps.now ? deps.now() : Date.now());
+      recordPendingDemand(delivery.id, route.target, env, deps.now ? deps.now() : Date.now(), resolvedTarget.address);
     }
     await sendBotText(
       run,
@@ -1022,9 +1327,9 @@ export function startHubController(deps) {
     return queue;
   };
 
-  // Run agy turns in a detached per-conversation serial queue so card actions and approvals never deadlock
-  const scheduleAgyJob = (conversationId, fn) => {
-    const slot = agyQueues.get(conversationId) || { tail: Promise.resolve(), pending: 0 };
+  // Run headless agy / codex turns in a detached per-session serial queue so card actions and approvals never deadlock
+  const scheduleTurnJob = (sessionKey, fn) => {
+    const slot = agyQueues.get(sessionKey) || { tail: Promise.resolve(), pending: 0 };
     const ahead = slot.pending;
     slot.pending += 1;
     const runNext = async () => {
@@ -1032,18 +1337,18 @@ export function startHubController(deps) {
         if (stopped) return { ok: false, error: '守护进程已停止' };
         return await fn();
       } catch (error) {
-        log('hub agy job error: ' + String(error?.message || error));
+        log('hub turn job error: ' + String(error?.message || error));
         return { ok: false, error: String(error?.message || error) };
       } finally {
         slot.pending = Math.max(0, slot.pending - 1);
-        if (slot.pending === 0 && agyQueues.get(conversationId) === slot) {
-          agyQueues.delete(conversationId);
+        if (slot.pending === 0 && agyQueues.get(sessionKey) === slot) {
+          agyQueues.delete(sessionKey);
         }
       }
     };
     const promise = slot.tail.then(runNext, runNext);
     slot.tail = promise;
-    agyQueues.set(conversationId, slot);
+    agyQueues.set(sessionKey, slot);
     return { ahead, promise };
   };
 
@@ -1105,9 +1410,19 @@ export function startHubController(deps) {
     });
   }
 
-  const agyQueueDepth = (conversationId) => agyQueues.get(conversationId)?.pending ?? 0;
+  const turnQueueDepth = (sessionKey) => agyQueues.get(sessionKey)?.pending ?? 0;
 
-  const handlerDeps = { env, run, deliver, log, scheduleAgyJob, agyQueueDepth, signal: agyAbort.signal };
+  const handlerDeps = {
+    env,
+    run,
+    deliver,
+    log,
+    scheduleTurnJob,
+    turnQueueDepth,
+    scheduleAgyJob: scheduleTurnJob,
+    agyQueueDepth: turnQueueDepth,
+    signal: agyAbort.signal
+  };
   spawnConsumer('im.message.receive_v1', (ev) => handleBotMessage(ev, handlerDeps));
   spawnConsumer('card.action.trigger', (ev) => handleCardAction(ev, handlerDeps));
 

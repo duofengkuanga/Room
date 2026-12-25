@@ -637,10 +637,8 @@ function installOrRemoveCodexHook(action, env = process.env) {
           hooks: [{ type: 'command', command }]
         };
         const already = list.some((e) => isRoomLarkHookEntry(e) && e.matcher === matcher && e.hooks?.[0]?.command === command);
-        if (!already) {
-          changed = true;
-          filtered.push(desired);
-        }
+        if (!already) changed = true;
+        filtered.push(desired);
       } else if (filtered.length !== list.length) {
         changed = true;
       }
