@@ -1456,17 +1456,15 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.equal(whoRes.mode, 'card');
   const whoCard = botCards.at(-1);
   assert.equal(whoCard.schema, '2.0');
-  assert.equal(whoCard.config.width_mode, 'fill');
-  const whoTable = whoCard.body.elements.find((el) => el.tag === 'table');
-  assert.ok(whoTable, 'expected Card 2.0 table element');
-  assert.deepEqual(
-    whoTable.columns.map((c) => c.name),
-    ['status', 'title', 'agent', 'project', 'id', 'alias']
-  );
-  assert.equal(whoTable.rows[0].alias, 'alpha');
-  assert.equal(whoTable.rows[0].id, 'sample-worker');
-  assert.equal(whoTable.rows[0].agent[0].text, 'sample');
-  assert.equal(whoTable.rows[0].status[0].text, '待机·默认');
+  assert.equal(whoCard.config.width_mode, 'default');
+  const whoItem = whoCard.body.elements.find((el) => el.tag === 'column_set');
+  assert.ok(whoItem, 'expected Card 2.0 list item column_set');
+  assert.equal(whoItem.columns[0].background_style, 'blue-50');
+  const itemText = whoItem.columns[0].elements.map((e) => e.content).join('\n');
+  assert.match(itemText, /<text_tag color='blue'>默认<\/text_tag>/);
+  assert.match(itemText, /<text_tag color='violet'>sample<\/text_tag>/);
+  assert.match(itemText, /别名.*alpha/);
+  assert.match(itemText, /`sample-worker`/);
 
   assert.equal((await handleBotMessage(mkMsg('om_cmd_to_bad', '/to nonexistent'), deps)).handled, 'to-not-found');
   assert.match(botReplies.at(-1), /未找到会话/);

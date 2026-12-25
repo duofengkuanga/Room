@@ -1526,19 +1526,68 @@ export async function createFreshHubSession({ host = null, hub = null, env = pro
   return { ok: true, host: 'codex', address, target: boundTarget, mode: 'exec' };
 }
 
-function formatAgentOption(host) {
-  const raw = singleLine(host || 'unknown');
-  const lower = raw.toLowerCase();
-  if (lower === 'antigravity') return [{ text: 'Antigravity', color: 'blue' }];
-  if (lower === 'codex') return [{ text: 'Codex', color: 'purple' }];
-  return [{ text: clipText(raw, 18), color: 'violet' }];
+function escapeInlineMd(text) {
+  return escapeCardMarkdown(text)
+    .replaceAll('*', '&#42;')
+    .replaceAll('~', '&#126;')
+    .replaceAll('`', '&#96;');
 }
 
-function formatStatusOption(active, isDefault) {
-  if (active && isDefault) return [{ text: '在线·默认', color: 'blue' }];
-  if (active) return [{ text: '在线', color: 'turquoise' }];
-  if (isDefault) return [{ text: '待机·默认', color: 'indigo' }];
-  return [{ text: '待机', color: 'wathet' }];
+function formatAgentTag(host) {
+  const raw = singleLine(host || 'unknown');
+  const lower = raw.toLowerCase();
+  if (lower === 'antigravity') return "<text_tag color='wathet'>Antigravity</text_tag>";
+  if (lower === 'codex') return "<text_tag color='purple'>Codex</text_tag>";
+  return `<text_tag color='violet'>${escapeInlineMd(clipText(raw, 18))}</text_tag>`;
+}
+
+function buildWhoItemCard(p, isDefault, isLastInGroup) {
+  const rawTitle = typeof p.title === 'string' && p.title.trim() ? clipText(singleLine(p.title), 36) : '';
+  const titlePart = rawTitle ? `**${escapeInlineMd(rawTitle)}**` : "<font color='grey'>**未命名会话**</font>";
+  const tags = [];
+  if (isDefault) tags.push("<text_tag color='blue'>默认</text_tag>");
+  tags.push(p.active ? "<text_tag color='turquoise'>在线</text_tag>" : "<text_tag color='neutral'>待机</text_tag>");
+
+  const agentTag = formatAgentTag(p.host);
+  const projectText = p.project ? escapeInlineMd(clipText(singleLine(p.project), 24)) : '—';
+  const aliasText = p.name ? `**${escapeInlineMd(clipText(singleLine(p.name), 24))}**` : '—';
+  const idText = escapeInlineMd(clipText(singleLine(p.id || p.address), 40));
+
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    margin: isLastInGroup ? '0px' : '0px 0px 8px 0px',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        background_style: isDefault ? 'blue-50' : 'grey-50',
+        padding: '10px 12px',
+        vertical_spacing: '4px',
+        elements: [
+          {
+            tag: 'markdown',
+            content: `${titlePart} ${tags.join(' ')}`,
+            text_size: 'normal',
+            margin: '0px'
+          },
+          {
+            tag: 'markdown',
+            content: `${agentTag}  <font color='grey'>项目</font> ${projectText}  <font color='grey'>·  别名</font> ${aliasText}`,
+            text_size: 'notation',
+            margin: '0px'
+          },
+          {
+            tag: 'markdown',
+            content: `<font color='grey'>ID</font> \`${idText}\``,
+            text_size: 'notation',
+            margin: '0px'
+          }
+        ]
+      }
+    ]
+  };
 }
 
 export function buildHubWhoCard(peers, h, env) {
@@ -1550,62 +1599,60 @@ export function buildHubWhoCard(peers, h, env) {
   const active = sortGroup(visible.filter((p) => p.active));
   const registered = sortGroup(visible.filter((p) => !p.active && (p.name || p.status !== 'offline')));
   const offlineCount = visible.length - active.length - registered.length;
-  const shown = [...active, ...registered].slice(0, 20);
+  const activeShown = active.slice(0, 8);
+  const regShown = registered.slice(0, 8);
 
   const defaultSummary = h.target ? singleLine(h.target) : '未设置';
   const subtitle = `在线 ${active.length} · 待机 ${registered.length} · 默认 ${defaultSummary}`;
 
   const elements = [];
-  if (shown.length > 0) {
-    const rows = shown.map((p) => ({
-      status: formatStatusOption(Boolean(p.active), isDefaultPeer(p)),
-      title: typeof p.title === 'string' && p.title.trim() ? clipText(singleLine(p.title), 40) : '—',
-      agent: formatAgentOption(p.host),
-      project: p.project ? clipText(singleLine(p.project), 24) : '—',
-      id: clipText(singleLine(p.id || p.address), 32),
-      alias: p.name ? clipText(singleLine(p.name), 24) : '—'
-    }));
+  if (activeShown.length > 0) {
     elements.push({
-      tag: 'table',
-      page_size: 10,
-      row_height: 'auto',
-      row_max_height: '88px',
-      freeze_first_column: false,
-      margin: '0px 0px 12px 0px',
-      header_style: {
-        text_align: 'left',
-        text_size: 'normal',
-        background_style: 'grey',
-        text_color: 'default',
-        bold: true,
-        lines: 1
-      },
-      columns: [
-        { name: 'status', display_name: '状态', data_type: 'options', width: '92px', horizontal_align: 'left', vertical_align: 'center' },
-        { name: 'title', display_name: '会话标题', data_type: 'text', width: '210px', horizontal_align: 'left', vertical_align: 'center' },
-        { name: 'agent', display_name: 'Agent', data_type: 'options', width: '108px', horizontal_align: 'left', vertical_align: 'center' },
-        { name: 'project', display_name: '项目', data_type: 'text', width: '100px', horizontal_align: 'left', vertical_align: 'center' },
-        { name: 'id', display_name: 'ID', data_type: 'text', width: '160px', horizontal_align: 'left', vertical_align: 'center' },
-        { name: 'alias', display_name: '别名', data_type: 'text', width: '96px', horizontal_align: 'left', vertical_align: 'center' }
-      ],
-      rows
+      tag: 'markdown',
+      content: `**<font color='blue'>在线活跃</font>** <font color='grey'>(${active.length})</font>`,
+      text_size: 'notation',
+      margin: '0px 0px 6px 0px'
     });
-  } else {
+    activeShown.forEach((p, idx) => {
+      const isLast = idx === activeShown.length - 1;
+      const item = buildWhoItemCard(p, isDefaultPeer(p), false);
+      if (isLast) item.margin = regShown.length > 0 ? '0px 0px 12px 0px' : '0px 0px 10px 0px';
+      elements.push(item);
+    });
+  }
+
+  if (regShown.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**<font color='grey'>已登记待机</font>** <font color='grey'>(${registered.length})</font>`,
+      text_size: 'notation',
+      margin: '0px 0px 6px 0px'
+    });
+    regShown.forEach((p, idx) => {
+      const isLast = idx === regShown.length - 1;
+      const item = buildWhoItemCard(p, isDefaultPeer(p), false);
+      if (isLast) item.margin = '0px 0px 10px 0px';
+      elements.push(item);
+    });
+  }
+
+  if (activeShown.length === 0 && regShown.length === 0) {
     elements.push({
       tag: 'column_set',
-      background_style: 'grey-50',
       flex_mode: 'none',
-      margin: '0px 0px 12px 0px',
+      margin: '0px 0px 10px 0px',
       columns: [
         {
           tag: 'column',
           width: 'weighted',
           weight: 1,
+          background_style: 'grey-50',
           padding: '10px 12px',
           elements: [
             {
               tag: 'markdown',
-              content: '当前本机没有在线或已登记会话。\n<font color=\'grey\'>请在目标 Codex / agy 对话中发送 `/room` 或运行 `room join` 登记。</font>'
+              content: '当前本机没有在线或已登记会话。\n<font color=\'grey\'>请在目标 Codex / agy 对话中发送 `/room` 或运行 `room join` 登记。</font>',
+              margin: '0px'
             }
           ]
         }
@@ -1613,35 +1660,26 @@ export function buildHubWhoCard(peers, h, env) {
     });
   }
 
-  const tipLines = ['**快捷操作**：发 `/to <ID或别名>` 切换默认接单 · 发 `#<ID或别名> <需求>` 定向派单'];
+  const footLines = ["<font color='grey'>切换默认 `/to <ID或别名>`  ·  定向派单 `#<ID或别名> <需求>`</font>"];
   if (offlineCount > 0) {
-    tipLines.push(`<font color='grey'>另有 ${offlineCount} 个离线历史会话，可在终端运行 \`room who --verbose\` 查看</font>`);
+    footLines.push(`<font color='grey'>另有 ${offlineCount} 个离线历史会话（终端运行 \`room who --verbose\` 查看）</font>`);
   }
   elements.push({
-    tag: 'column_set',
-    background_style: 'grey-50',
-    flex_mode: 'none',
-    margin: '0px',
-    columns: [
-      {
-        tag: 'column',
-        width: 'weighted',
-        weight: 1,
-        padding: '10px 12px',
-        elements: [{ tag: 'markdown', content: tipLines.join('\n') }]
-      }
-    ]
+    tag: 'markdown',
+    content: footLines.join('\n'),
+    text_size: 'notation',
+    margin: '0px'
   });
 
   return {
     schema: '2.0',
     config: {
       update_multi: true,
-      width_mode: 'fill',
-      summary: { content: `本机会话清单（在线 ${active.length} / 待机 ${registered.length}）` }
+      width_mode: 'default',
+      summary: { content: `本机会话（在线 ${active.length} / 待机 ${registered.length}）` }
     },
     header: {
-      title: { tag: 'plain_text', content: '本机会话清单' },
+      title: { tag: 'plain_text', content: '本机会话' },
       subtitle: { tag: 'plain_text', content: subtitle },
       template: 'blue',
       icon: { tag: 'standard_icon', token: 'ai-common_colorful' },
