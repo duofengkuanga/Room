@@ -1363,12 +1363,19 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   configureHub({ enabled: true, ownerOpenId: 'ou_owner', target: 'alpha' }, env);
 
   const botReplies = [];
+  const botCards = [];
   const fakeRun = async (args) => {
     const tIdx = args.indexOf('--text');
     const cIdx = args.indexOf('--content');
-    const text = tIdx >= 0 ? args[tIdx + 1] : cIdx >= 0 ? JSON.parse(args[cIdx + 1]).text : '';
-    botReplies.push(text);
-    return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_${botReplies.length}` } }) };
+    const mtIdx = args.indexOf('--msg-type');
+    const msgType = mtIdx >= 0 ? args[mtIdx + 1] : 'text';
+    if (msgType === 'interactive' && cIdx >= 0) {
+      botCards.push(JSON.parse(args[cIdx + 1]));
+    } else {
+      const text = tIdx >= 0 ? args[tIdx + 1] : cIdx >= 0 ? JSON.parse(args[cIdx + 1]).text : '';
+      botReplies.push(text);
+    }
+    return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_${botReplies.length + botCards.length}` } }) };
   };
 
   // Fake ags & cxs binaries for /statebar — explicitly drain stdin to EOF to lock down the stdin-hang regression
@@ -1444,11 +1451,22 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.match(botReplies.at(-1), /\/usg/);
   assert.match(botReplies.at(-1), /\/clear/);
 
-  assert.equal((await handleBotMessage(mkMsg('om_cmd_who', '/who'), deps)).handled, 'who');
-  const whoReply = botReplies.at(-1);
-  assert.match(whoReply, /【已登记 \(1\)】/);
-  assert.match(whoReply, /⚪ alpha ★默认\n   sample/);
-  assert.match(whoReply, /切换默认：\/to <ID或别名>/);
+  const whoRes = await handleBotMessage(mkMsg('om_cmd_who', '/who'), deps);
+  assert.equal(whoRes.handled, 'who');
+  assert.equal(whoRes.mode, 'card');
+  const whoCard = botCards.at(-1);
+  assert.equal(whoCard.schema, '2.0');
+  assert.equal(whoCard.config.width_mode, 'fill');
+  const whoTable = whoCard.body.elements.find((el) => el.tag === 'table');
+  assert.ok(whoTable, 'expected Card 2.0 table element');
+  assert.deepEqual(
+    whoTable.columns.map((c) => c.name),
+    ['status', 'title', 'agent', 'project', 'id', 'alias']
+  );
+  assert.equal(whoTable.rows[0].alias, 'alpha');
+  assert.equal(whoTable.rows[0].id, 'sample-worker');
+  assert.equal(whoTable.rows[0].agent[0].text, 'sample');
+  assert.equal(whoTable.rows[0].status[0].text, '待机·默认');
 
   assert.equal((await handleBotMessage(mkMsg('om_cmd_to_bad', '/to nonexistent'), deps)).handled, 'to-not-found');
   assert.match(botReplies.at(-1), /未找到会话/);

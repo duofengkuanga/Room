@@ -942,6 +942,25 @@ async function sendBotText(run, userId, text) {
   return parseLarkJson(await run(['im', '+messages-send', '--as', 'bot', '--user-id', userId, ...textArgs, '--format', 'json']));
 }
 
+async function sendBotCard(run, userId, card) {
+  return parseLarkJson(
+    await run([
+      'im',
+      '+messages-send',
+      '--as',
+      'bot',
+      '--user-id',
+      userId,
+      '--msg-type',
+      'interactive',
+      '--content',
+      JSON.stringify(card),
+      '--format',
+      'json'
+    ])
+  );
+}
+
 export async function sendBotLongText(run, userId, text) {
   const chunks = splitBotText(text);
   let last = { ok: true, data: {} };
@@ -1464,16 +1483,153 @@ export async function createFreshHubSession({ host = null, hub = null, env = pro
   return { ok: true, host: 'codex', address, target: boundTarget, mode: 'exec' };
 }
 
-async function formatHubWhoText(h, env) {
-  let peers = [];
+function formatAgentOption(host) {
+  const raw = singleLine(host || 'unknown');
+  const lower = raw.toLowerCase();
+  if (lower === 'antigravity') return [{ text: 'Antigravity', color: 'blue' }];
+  if (lower === 'codex') return [{ text: 'Codex', color: 'purple' }];
+  return [{ text: clipText(raw, 18), color: 'violet' }];
+}
+
+function formatStatusOption(active, isDefault) {
+  if (active && isDefault) return [{ text: '在线·默认', color: 'blue' }];
+  if (active) return [{ text: '在线', color: 'turquoise' }];
+  if (isDefault) return [{ text: '待机·默认', color: 'indigo' }];
+  return [{ text: '待机', color: 'wathet' }];
+}
+
+export function buildHubWhoCard(peers, h, env) {
+  const visible = peers.filter((p) => p.host !== 'bridge');
+  const currentTargetAddr = h.target ? resolveHubTarget(h.target, env).address || h.target : null;
+  const isDefaultPeer = (p) => Boolean(currentTargetAddr && (p.address === currentTargetAddr || p.name === h.target));
+  const sortGroup = (list) => [...list].sort((a, b) => Number(isDefaultPeer(b)) - Number(isDefaultPeer(a)));
+
+  const active = sortGroup(visible.filter((p) => p.active));
+  const registered = sortGroup(visible.filter((p) => !p.active && (p.name || p.status !== 'offline')));
+  const offlineCount = visible.length - active.length - registered.length;
+  const shown = [...active, ...registered].slice(0, 20);
+
+  const defaultSummary = h.target ? singleLine(h.target) : '未设置';
+  const subtitle = `在线 ${active.length} · 待机 ${registered.length} · 默认 ${defaultSummary}`;
+
+  const elements = [];
+  if (shown.length > 0) {
+    const rows = shown.map((p) => ({
+      status: formatStatusOption(Boolean(p.active), isDefaultPeer(p)),
+      title: typeof p.title === 'string' && p.title.trim() ? clipText(singleLine(p.title), 40) : '—',
+      agent: formatAgentOption(p.host),
+      project: p.project ? clipText(singleLine(p.project), 24) : '—',
+      id: clipText(singleLine(p.id || p.address), 32),
+      alias: p.name ? clipText(singleLine(p.name), 24) : '—'
+    }));
+    elements.push({
+      tag: 'table',
+      page_size: 10,
+      row_height: 'auto',
+      row_max_height: '88px',
+      freeze_first_column: false,
+      margin: '0px 0px 12px 0px',
+      header_style: {
+        text_align: 'left',
+        text_size: 'normal',
+        background_style: 'grey',
+        text_color: 'default',
+        bold: true,
+        lines: 1
+      },
+      columns: [
+        { name: 'status', display_name: '状态', data_type: 'options', width: '92px', horizontal_align: 'left', vertical_align: 'center' },
+        { name: 'title', display_name: '会话标题', data_type: 'text', width: '210px', horizontal_align: 'left', vertical_align: 'center' },
+        { name: 'agent', display_name: 'Agent', data_type: 'options', width: '108px', horizontal_align: 'left', vertical_align: 'center' },
+        { name: 'project', display_name: '项目', data_type: 'text', width: '100px', horizontal_align: 'left', vertical_align: 'center' },
+        { name: 'id', display_name: 'ID', data_type: 'text', width: '160px', horizontal_align: 'left', vertical_align: 'center' },
+        { name: 'alias', display_name: '别名', data_type: 'text', width: '96px', horizontal_align: 'left', vertical_align: 'center' }
+      ],
+      rows
+    });
+  } else {
+    elements.push({
+      tag: 'column_set',
+      background_style: 'grey-50',
+      flex_mode: 'none',
+      margin: '0px 0px 12px 0px',
+      columns: [
+        {
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          padding: '10px 12px',
+          elements: [
+            {
+              tag: 'markdown',
+              content: '当前本机没有在线或已登记会话。\n<font color=\'grey\'>请在目标 Codex / agy 对话中发送 `/room` 或运行 `room join` 登记。</font>'
+            }
+          ]
+        }
+      ]
+    });
+  }
+
+  const tipLines = ['**快捷操作**：发 `/to <ID或别名>` 切换默认接单 · 发 `#<ID或别名> <需求>` 定向派单'];
+  if (offlineCount > 0) {
+    tipLines.push(`<font color='grey'>另有 ${offlineCount} 个离线历史会话，可在终端运行 \`room who --verbose\` 查看</font>`);
+  }
+  elements.push({
+    tag: 'column_set',
+    background_style: 'grey-50',
+    flex_mode: 'none',
+    margin: '0px',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        padding: '10px 12px',
+        elements: [{ tag: 'markdown', content: tipLines.join('\n') }]
+      }
+    ]
+  });
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'fill',
+      summary: { content: `本机会话清单（在线 ${active.length} / 待机 ${registered.length}）` }
+    },
+    header: {
+      title: { tag: 'plain_text', content: '本机会话清单' },
+      subtitle: { tag: 'plain_text', content: subtitle },
+      template: 'blue',
+      icon: { tag: 'standard_icon', token: 'ai-common_colorful' },
+      text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: `在线 ${active.length}` }, color: 'blue' }]
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 16px 12px',
+      elements
+    }
+  };
+}
+
+async function discoverHubPeers(env) {
   let room;
   try {
     room = new Room(null, env?.ROOM_HOME);
-    peers = await room.catalog.discover();
+    return { ok: true, peers: await room.catalog.discover() };
   } catch (error) {
-    return '读取本机 Room 会话失败：' + singleLine(error?.message || String(error));
+    return { ok: false, error: singleLine(error?.message || String(error)), peers: [] };
   } finally {
     room?.close();
+  }
+}
+
+async function formatHubWhoText(h, env, preloadedPeers = null) {
+  let peers = preloadedPeers;
+  if (!Array.isArray(peers)) {
+    const res = await discoverHubPeers(env);
+    if (!res.ok) return '读取本机 Room 会话失败：' + res.error;
+    peers = res.peers;
   }
   const visible = peers.filter((p) => p.host !== 'bridge');
   const currentTargetAddr = h.target ? resolveHubTarget(h.target, env).address || h.target : null;
@@ -1568,9 +1724,27 @@ export async function handleBotMessage(event, deps) {
   }
 
   if (/^\/who$/i.test(text)) {
-    const whoText = deps.formatWho ? await deps.formatWho(h, env) : await formatHubWhoText(h, env);
-    await sendBotLongText(run, h.ownerOpenId, whoText).catch(() => {});
-    return { handled: 'who' };
+    if (deps.formatWho) {
+      const whoText = await deps.formatWho(h, env);
+      await sendBotLongText(run, h.ownerOpenId, whoText).catch(() => {});
+      return { handled: 'who' };
+    }
+    const discovered = await discoverHubPeers(env);
+    if (!discovered.ok) {
+      await sendBotText(run, h.ownerOpenId, '读取本机 Room 会话失败：' + discovered.error).catch(() => {});
+      return { handled: 'who', error: discovered.error };
+    }
+    const card = buildHubWhoCard(discovered.peers, h, env);
+    const cardRes = await sendBotCard(run, h.ownerOpenId, card).catch((error) => ({
+      ok: false,
+      error: { message: error?.message || String(error) }
+    }));
+    if (!cardRes.ok) {
+      log('hub: /who card failed, falling back to text: ' + (cardRes.error?.message || cardRes.error?.type || 'unknown'));
+      const whoText = await formatHubWhoText(h, env, discovered.peers);
+      await sendBotLongText(run, h.ownerOpenId, whoText).catch(() => {});
+    }
+    return { handled: 'who', mode: cardRes.ok ? 'card' : 'text' };
   }
 
   const toCmd = /^\/to(?:\s+([^\s]+))?$/i.exec(text);
