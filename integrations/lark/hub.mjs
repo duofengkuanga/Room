@@ -1,9 +1,10 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { promisify } from 'node:util';
 import { extractCodexRolloutReply, findCodexRolloutPath } from '../../lib/codex-rollout.mjs';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import {
@@ -16,6 +17,7 @@ import {
   setAwayMode
 } from '../../lib/gate.mjs';
 import { DESKTOP_CODEX_CLI, resolveHostBinary, stripHostSessionEnv } from '../../lib/identity.mjs';
+import { codexHistory, version as roomVersion } from '../../lib/maintenance.mjs';
 import { Room } from '../../lib/room.mjs';
 import { loadSessionMetaMap } from '../../lib/session-meta.mjs';
 import { singleLine } from '../../lib/terminal-output.mjs';
@@ -28,6 +30,9 @@ import {
   readState,
   updateState
 } from './lark.mjs';
+
+const execFileAsync = promisify(execFile);
+const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g;
 
 const HANDLED_HUB_KEEP = 500;
 const PENDING_DEMAND_KEEP = 100;
@@ -1106,6 +1111,204 @@ export async function syncHubReplies(deps) {
   return { forwarded };
 }
 
+function formatPct(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return `${Math.round(value * 10) / 10}%`;
+}
+
+function formatQuotaWindow(label, win) {
+  if (!win || typeof win !== 'object') return null;
+  const used = formatPct(win.used_pct ?? win.usedPct ?? win.used_percent);
+  const rem = formatPct(win.remaining_pct ?? win.remainingPct ?? win.remaining_percent);
+  const reset = typeof win.reset_in === 'string' && win.reset_in.trim() ? win.reset_in.trim() : null;
+  const proj = typeof win.projection === 'string' && win.projection.trim() ? win.projection.trim() : null;
+  if (!used && !rem) return null;
+  const main = [used ? `已用 ${used}` : null, rem ? `剩余 ${rem}` : null].filter(Boolean).join(' · ');
+  const tail = [reset ? `重置 ${reset}` : null, proj ? `预计 ${proj}` : null].filter(Boolean).join(' · ');
+  return `  ${label}：${main}${tail ? `（${tail}）` : ''}`;
+}
+
+export function formatStatebarSection(label, payload, plainFallback = '') {
+  if (payload && typeof payload === 'object') {
+    if (payload.success === false) {
+      const err = singleLine(payload.error || '暂无可用额度数据');
+      return `${label}\n  ${err}`;
+    }
+    const modelName = singleLine(payload.model?.display_name || payload.meta?.display_name || payload.meta?.model || '');
+    const tier = singleLine(payload.session?.plan_tier || payload.plan_tier || payload.plan || '');
+    const headerMeta = [modelName, tier].filter(Boolean).join(' · ');
+    const lines = [headerMeta ? `${label}（${headerMeta}）` : label];
+    const five = formatQuotaWindow('5h 额度', payload.five_hour || payload.rate_limits?.primary);
+    const week = formatQuotaWindow('周额度', payload.weekly || payload.rate_limits?.secondary);
+    if (five) lines.push(five);
+    if (week) lines.push(week);
+    const ctxUsed = formatPct(payload.context?.used_pct ?? payload.usage?.context_used_pct);
+    const cacheHit = typeof payload.context?.cache_hit === 'string' ? payload.context.cache_hit.trim() : '';
+    const project = singleLine(payload.workspace?.project || '');
+    const branch = singleLine(payload.workspace?.branch || '');
+    const extra = [
+      ctxUsed ? `上下文 ${ctxUsed}${cacheHit ? `（缓存 ${cacheHit}）` : ''}` : null,
+      project ? `项目 ${project}${branch ? ` (${branch})` : ''}` : null
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    if (extra) lines.push(`  ${extra}`);
+    if (lines.length === 1) {
+      const cleaned = String(plainFallback ?? '').replace(ANSI_ESCAPE_RE, '').trim();
+      if (cleaned) {
+        for (const line of cleaned.split('\n').slice(0, 4)) {
+          if (line.trim()) lines.push('  ' + singleLine(line));
+        }
+      } else {
+        lines.push(`  状态：${singleLine(payload.source || '等待新会话数据')}`);
+      }
+    }
+    return lines.join('\n');
+  }
+  const cleaned = String(plainFallback ?? '').replace(ANSI_ESCAPE_RE, '').trim();
+  if (cleaned) {
+    return `${label}\n` + cleaned.split('\n').slice(0, 4).map((l) => '  ' + singleLine(l)).join('\n');
+  }
+  return `${label}\n  暂无额度快照`;
+}
+
+function findStatebarBinary(name, envKey, env = process.env) {
+  const home = env?.HOME || homedir();
+  const override = env?.[envKey] || undefined;
+  return resolveHostBinary(name, {
+    override,
+    extraPaths: override ? [] : [join(home, '.local', 'bin', name), '/opt/homebrew/bin/' + name, '/usr/local/bin/' + name],
+    env,
+    returnRealpath: false
+  });
+}
+
+async function runStatebarCli(bin, args, env) {
+  try {
+    const childEnv = { ...stripHostSessionEnv(env), CODEX_STATEBAR_NO_UPDATE: '1', NO_COLOR: '1' };
+    const { stdout } = await execFileAsync(bin, args, { env: childEnv, timeout: 8000, maxBuffer: 512 * 1024 });
+    return { ok: true, stdout: String(stdout ?? '') };
+  } catch (error) {
+    return { ok: false, stdout: String(error?.stdout ?? ''), error: singleLine(error?.message || String(error)) };
+  }
+}
+
+function parseJsonObject(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  for (const candidate of [text, ...text.split('\n').reverse()]) {
+    if (!candidate.trim().startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch {}
+  }
+  return null;
+}
+
+export async function queryStatebarSummary(scope = 'all', env = process.env, hub = null) {
+  const wantAgs = scope === 'all' || scope === 'ags' || scope === 'agy';
+  const wantCxs = scope === 'all' || scope === 'cxs' || scope === 'codex';
+  const sections = [];
+
+  if (wantAgs) {
+    const agsBin = findStatebarBinary('ags', 'ROOM_AGS_BIN', env);
+    if (agsBin) {
+      const res = await runStatebarCli(agsBin, ['--json-output'], env);
+      const parsed = parseJsonObject(res.stdout);
+      sections.push(formatStatebarSection('Antigravity (ags)', parsed, parsed ? '' : res.stdout || res.error));
+    } else if (!wantCxs) {
+      sections.push('Antigravity (ags)\n  未检测到 ags 命令（可安装 agy-statebar 后重试）');
+    }
+  }
+
+  if (wantCxs) {
+    const cxsBin = findStatebarBinary('cxs', 'ROOM_CXS_BIN', env);
+    if (cxsBin) {
+      let threadId = null;
+      const targetAddr = hub?.target ? resolveHubTarget(hub.target, env).address : null;
+      if (targetAddr?.startsWith('codex:')) {
+        threadId = targetAddr.slice('codex:'.length);
+      } else {
+        try {
+          const prevCodex = process.env.CODEX_HOME;
+          const prevHome = process.env.HOME;
+          try {
+            if (env?.HOME) process.env.HOME = env.HOME;
+            if (env?.CODEX_HOME) process.env.CODEX_HOME = env.CODEX_HOME;
+            threadId = codexHistory(1)[0]?.threadId ?? null;
+          } finally {
+            if (prevHome === undefined) delete process.env.HOME;
+            else process.env.HOME = prevHome;
+            if (prevCodex === undefined) delete process.env.CODEX_HOME;
+            else process.env.CODEX_HOME = prevCodex;
+          }
+        } catch {}
+      }
+      const baseArgs = threadId ? ['--session', threadId, '--no-auto-update'] : ['--no-auto-update'];
+      const jsonRes = await runStatebarCli(cxsBin, [...baseArgs, '--json-output'], env);
+      const parsed = parseJsonObject(jsonRes.stdout);
+      let plain = '';
+      const hasQuota = Boolean(parsed?.five_hour || parsed?.weekly || parsed?.rate_limits?.primary || parsed?.rate_limits?.secondary);
+      if (!parsed || !hasQuota) {
+        const plainRes = await runStatebarCli(cxsBin, [...baseArgs, '--no-color'], env);
+        plain = plainRes.stdout;
+      }
+      sections.push(formatStatebarSection('Codex (cxs)', parsed, plain || jsonRes.error));
+    } else if (!wantAgs) {
+      sections.push('Codex (cxs)\n  未检测到 cxs 命令（可安装 codex-statebar 后重试）');
+    }
+  }
+
+  if (!sections.length) {
+    return '未检测到本机 ags（Antigravity Statebar）或 cxs（Codex Statebar），安装后即可在飞书用 /statebar 查看实时额度。';
+  }
+  return ['📊 实时额度（Statebar）', '', ...sections].join('\n');
+}
+
+async function formatHubWhoText(h, env) {
+  let peers = [];
+  let room;
+  try {
+    room = new Room(null, env?.ROOM_HOME);
+    peers = await room.catalog.discover();
+  } catch (error) {
+    return '读取本机 Room 会话失败：' + singleLine(error?.message || String(error));
+  } finally {
+    room?.close();
+  }
+  const visible = peers.filter((p) => p.host !== 'bridge');
+  const active = visible.filter((p) => p.active);
+  const registered = visible.filter((p) => !p.active && (p.name || p.status !== 'offline'));
+  const offlineCount = visible.length - active.length - registered.length;
+  const currentTargetAddr = h.target ? resolveHubTarget(h.target, env).address || h.target : null;
+
+  const formatEntry = (p) => {
+    const label = singleLine(p.name || p.id || p.address);
+    const mark = currentTargetAddr && (p.address === currentTargetAddr || p.name === h.target) ? ' ★默认' : '';
+    const icon = p.active ? '●' : '○';
+    const parts = [p.host, p.project ? `项目 ${p.project}` : null, p.title ? `「${clipText(p.title, 28)}」` : null].filter(Boolean);
+    return `${icon} ${label}${mark}${parts.length ? ' · ' + parts.join(' · ') : ''}`;
+  };
+
+  if (!visible.length) {
+    return '当前本机没有已登记会话。\n请在目标 Codex / agy 对话中发送 /room 或运行 room join 登记。';
+  }
+
+  const lines = [`本机会话（在线 ${active.length} / 已登记 ${active.length + registered.length}）`];
+  if (active.length) {
+    lines.push('', '在线活跃：', ...active.slice(0, 12).map(formatEntry));
+  }
+  if (registered.length) {
+    lines.push('', '已登记：', ...registered.slice(0, 8).map(formatEntry));
+  }
+  if (offlineCount > 0) {
+    lines.push('', `另有 ${offlineCount} 个离线历史会话（可在终端运行 room who --verbose 查看）。`);
+  }
+  lines.push('', '用法：发 /to <别名或短ID> 切换默认接单，或直接发 #<别名> <需求> 定向派单。');
+  return lines.join('\n');
+}
+
 export async function handleBotMessage(event, deps) {
   const { env, run, log = () => {} } = deps;
   const h = hubState(readState(env));
@@ -1122,7 +1325,7 @@ export async function handleBotMessage(event, deps) {
   const text = String(event.content ?? '').trim();
   if (!text) return { ignored: 'empty' };
 
-  // 0. Built-in /away command to toggle Ikaga-style Away mode remotely from Feishu
+  // 0. Built-in slash commands in personal Bot 1:1
   const awayCmd = /^\/away(?:\s+(on|off|status))?$/i.exec(text);
   if (awayCmd) {
     const sub = (awayCmd[1] || 'status').toLowerCase();
@@ -1136,6 +1339,77 @@ export async function handleBotMessage(event, deps) {
           : `当前离机模式：${away ? '🌙 已开启 (on)' : '☀️ 已关闭 (off)'} · 待办审批 ${pendingCount} 项\n发送 /away on 或 /away off 可切换。`;
     await sendBotText(run, h.ownerOpenId, reply).catch(() => {});
     return { handled: 'away', away, action: sub };
+  }
+
+  if (/^\/help$/i.test(text)) {
+    const helpMsg = [
+      'Room 飞书个人指挥台指令：',
+      '• /who — 查看本机在线和已登记会话',
+      '• /to <会话别名|短ID|地址> — 切换默认接单会话',
+      '• /status — 查看守护进程、版本、离机状态与待办统计',
+      '• /statebar [ags|cxs] — 查看 agy 与 Codex 实时额度',
+      '• /away [on|off|status] — 切换离机审批模式',
+      '• #<会话> <需求> — 临时派单给指定会话（不改默认接单）'
+    ].join('\n');
+    await sendBotText(run, h.ownerOpenId, helpMsg).catch(() => {});
+    return { handled: 'help' };
+  }
+
+  if (/^\/who$/i.test(text)) {
+    const whoText = deps.formatWho ? await deps.formatWho(h, env) : await formatHubWhoText(h, env);
+    await sendBotLongText(run, h.ownerOpenId, whoText).catch(() => {});
+    return { handled: 'who' };
+  }
+
+  const toCmd = /^\/to(?:\s+([^\s]+))?$/i.exec(text);
+  if (toCmd) {
+    const rawTarget = toCmd[1]?.trim();
+    if (!rawTarget) {
+      const cur = h.target ? `当前默认接单会话：${singleLine(h.target)}` : '当前尚未配置默认接单会话。';
+      await sendBotText(run, h.ownerOpenId, `${cur}\n用法：/to <会话别名|短ID|地址>（先发 /who 查看可选会话）`).catch(() => {});
+      return { handled: 'to-status', target: h.target };
+    }
+    const resolved = resolveHubTarget(rawTarget, env);
+    if (!resolved.address) {
+      await sendBotText(run, h.ownerOpenId, `未找到会话「${singleLine(rawTarget)}」，请先发 /who 确认可用会话。`).catch(() => {});
+      return { handled: 'to-not-found', target: rawTarget };
+    }
+    configureHub({ target: rawTarget }, env);
+    await sendBotText(
+      run,
+      h.ownerOpenId,
+      `已切换默认接单会话为：${singleLine(rawTarget)}${resolved.address !== rawTarget ? ` (${resolved.address})` : ''}`
+    ).catch(() => {});
+    return { handled: 'to', target: rawTarget, address: resolved.address };
+  }
+
+  if (/^\/status$/i.test(text)) {
+    const state = readState(env);
+    const away = getAwayMode(env);
+    const pendingCount = listInterventions({ all: false }, env).length;
+    const liveWatches = (state.watches || []).filter((w) => w.expires > (deps.now ? deps.now() : Date.now())).length;
+    const chatMonitors = Array.isArray(state.party?.members) ? state.party.members.length : 0;
+    const profile = larkProfile(env);
+    const lines = [
+      `Room Lark Hub${profile ? ` (${singleLine(profile)})` : ''}`,
+      `版本：v${roomVersion}`,
+      `默认接单：${h.target ? singleLine(h.target) : '未设置（发 /to <会话> 设置）'}`,
+      `离机模式：${away ? '🌙 已开启 (on)' : '☀️ 已关闭 (off)'}`,
+      `待办审批：${pendingCount} 项 · 待回传任务：${h.pendingDemands.length} 项`,
+      `飞书监听：消息 ${liveWatches} 个 · 会话 ${chatMonitors} 个`
+    ];
+    await sendBotText(run, h.ownerOpenId, lines.join('\n')).catch(() => {});
+    return { handled: 'status', away, pendingCount, pendingDemands: h.pendingDemands.length };
+  }
+
+  const statebarCmd = /^\/statebar(?:\s+(ags|agy|cxs|codex|all))?$/i.exec(text);
+  if (statebarCmd) {
+    const scope = (statebarCmd[1] || 'all').toLowerCase();
+    const summary = deps.queryStatebar
+      ? await deps.queryStatebar(scope, env, h)
+      : await queryStatebarSummary(scope, env, h);
+    await sendBotLongText(run, h.ownerOpenId, summary).catch(() => {});
+    return { handled: 'statebar', scope };
   }
 
   // 1. Check if this message answers a pending approval / question

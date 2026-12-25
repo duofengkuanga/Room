@@ -159,6 +159,12 @@ async function main() {
     const check = Boolean(v.check || (v.json && !v.apply));
     try {
       const result = await upgrade(check);
+      if (!check && result.updated) {
+        try {
+          installSkills();
+          result.skills_refreshed = true;
+        } catch {}
+      }
       return human ? console.log(formatUpgrade(result)) : out(result);
     }
     catch(error) {
@@ -312,6 +318,12 @@ async function main() {
       }
       case 'watch': {
         exact(args, 1);
+        if (/^(?:om|oc|ou)_[A-Za-z0-9_]+$/.test(args[0])) {
+          const hint = args[0].startsWith('ou_')
+            ? `room lark watch --user ${args[0]}`
+            : `room lark watch ${args[0]}`;
+          throw new Error(`「${args[0]}」是飞书 ID。room watch 仅用于前台跟踪 Room 本地频道，订阅飞书消息请运行：${hint}`);
+        }
         const controller = new AbortController();
         const stop = () => controller.abort();
         process.once('SIGINT', stop);

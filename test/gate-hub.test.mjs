@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import {
+  ensureCodexRoomWritable,
   extractCodexRolloutReply,
   extractLatestCodexTurnUserText,
   findCodexRolloutPath,
@@ -27,7 +28,9 @@ import {
   installAgyGateHook,
   installCodexGateHook,
   isAgyGateHookInstalled,
+  isAutoAllowAgyRoomCommand,
   isRemoteSession,
+  isSafeLocalRoomCommand,
   listInterventions,
   markRemoteSession,
   resolveIntervention,
@@ -41,6 +44,7 @@ import { Room } from '../lib/room.mjs';
 import {
   buildApprovalCard,
   configureHub,
+  formatStatebarSection,
   handleBotMessage,
   handleCardAction,
   hubState,
@@ -48,6 +52,7 @@ import {
   parseCodexExecResponse,
   parseCustomGateReply,
   parseDemandRouting,
+  queryStatebarSummary,
   resolveHubTarget,
   splitBotText,
   syncApprovalCard,
@@ -1291,4 +1296,134 @@ test('codex hub parity: offline codex exec resume fallback, live rollout auto-re
     if (prevRoomHome === undefined) delete process.env.ROOM_HOME;
     else process.env.ROOM_HOME = prevRoomHome;
   }
+});
+
+test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable, and Bot /who /to /status /statebar /help commands', async (t) => {
+  const env = makeTempEnv(t);
+
+  // 1. Safe local room commands auto-allow in agy gate hook; shell chaining / outbound commands stay gated
+  assert.equal(isSafeLocalRoomCommand("~/.local/bin/room reply 1234 '已处理完成（无问题）'", env), true);
+  assert.equal(isSafeLocalRoomCommand('room who --json', env), true);
+  assert.equal(isSafeLocalRoomCommand('room inbox --json', env), true);
+  assert.equal(isSafeLocalRoomCommand('room doctor --json', env), true);
+  assert.equal(isSafeLocalRoomCommand('room doctor --fix', env), false);
+  assert.equal(isSafeLocalRoomCommand('room lark send -- --text hi', env), false);
+  assert.equal(isSafeLocalRoomCommand('room dm worker hello', env), false);
+  assert.equal(isSafeLocalRoomCommand('room reply 1234 ok && rm -rf /', env), false);
+  assert.equal(isSafeLocalRoomCommand('room reply 1234 "$(whoami)"', env), false);
+  assert.equal(isSafeLocalRoomCommand('room reply 1234 ok > /tmp/out', env), false);
+
+  const safePayload = {
+    conversationId: 'conv-safe',
+    toolCall: { name: 'run_command', args: { CommandLine: "room reply req-1 '已完成'", BypassSandbox: true } }
+  };
+  assert.equal(isAutoAllowAgyRoomCommand(safePayload, env), true);
+
+  const activeEnv = { ...env, ROOM_GATE_FORCE_ACTIVE: '1' };
+  const autoAllowProc = spawn(process.execPath, [cli, 'gate', 'hook', 'agy'], { env: activeEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  let autoOut = '';
+  autoAllowProc.stdout.on('data', (c) => (autoOut += c.toString('utf8')));
+  autoAllowProc.stdin.end(JSON.stringify(safePayload));
+  assert.equal(await new Promise((r) => autoAllowProc.on('close', r)), 0);
+  assert.equal(JSON.parse(autoOut.trim()).decision, 'allow');
+  assert.equal(listInterventions({}, env).length, 0);
+
+  // 2. ensureCodexRoomWritable safely appends [sandbox_workspace_write].writable_roots with backup
+  const codexHome = join(env.HOME, '.codex');
+  mkdirSync(codexHome, { recursive: true });
+  const cfgPath = join(codexHome, 'config.toml');
+  writeFileSync(cfgPath, 'model = "gpt-5"\n\n[sandbox_workspace_write]\nwritable_roots = ["/tmp/existing"]\n');
+  const codexEnv = { ...env, CODEX_HOME: codexHome };
+  const updatedCfg = ensureCodexRoomWritable(env.ROOM_HOME, codexEnv);
+  assert.equal(updatedCfg.changed, true);
+  assert.equal(updatedCfg.roomWritable, true);
+  assert.ok(readdirSync(codexHome).some((f) => f.startsWith('config.toml.bak.')));
+  const cfgText = readFileSync(cfgPath, 'utf8');
+  assert.match(cfgText, /\/tmp\/existing/);
+  assert.equal(ensureCodexRoomWritable(env.ROOM_HOME, codexEnv).changed, false);
+
+  // 3. room watch rejects Feishu IDs with clear room lark watch guidance
+  let watchErr = '';
+  try {
+    await run(process.execPath, [cli, 'watch', 'om_abc123'], { env });
+    assert.fail('Expected room watch om_abc123 to fail');
+  } catch (error) {
+    watchErr = String(error.stderr || error.message);
+  }
+  assert.match(watchErr, /room lark watch om_abc123/);
+
+  // 4. Hub Bot built-in commands: /help, /who, /to, /status, /statebar
+  const worker = new Room('sample:worker', env.ROOM_HOME);
+  worker.catalog.rename('alpha');
+  t.after(() => worker.close());
+  configureHub({ enabled: true, ownerOpenId: 'ou_owner', target: 'alpha' }, env);
+
+  const botReplies = [];
+  const fakeRun = async (args) => {
+    const tIdx = args.indexOf('--text');
+    const cIdx = args.indexOf('--content');
+    const text = tIdx >= 0 ? args[tIdx + 1] : cIdx >= 0 ? JSON.parse(args[cIdx + 1]).text : '';
+    botReplies.push(text);
+    return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_${botReplies.length}` } }) };
+  };
+
+  // Fake ags & cxs binaries for /statebar
+  const sbDir = join(env.HOME, 'sb-bin');
+  mkdirSync(sbDir, { recursive: true });
+  const fakeAgs = join(sbDir, 'ags');
+  const fakeCxs = join(sbDir, 'cxs');
+  writeFileSync(
+    fakeAgs,
+    [
+      '#!' + process.execPath,
+      'console.log(JSON.stringify({ success: true, model: { display_name: "Gemini Neon (High)" }, session: { plan_tier: "Google AI Pro" }, five_hour: { used_pct: 52.5, remaining_pct: 47.5, reset_in: "1h10m", projection: "→70%" }, weekly: { used_pct: 30, remaining_pct: 70, reset_in: "3d" }, context: { used_pct: 44.2, cache_hit: "98%" }, workspace: { project: "Room", branch: "main" } }));'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  writeFileSync(
+    fakeCxs,
+    [
+      '#!' + process.execPath,
+      'if (process.argv.includes("--json-output")) console.log(JSON.stringify({ success: true, source: "waiting", meta: { display_name: "gpt-6-luna" } }));',
+      'else console.log("7d ··· 12% │ gpt-6-luna ■ 5%\\n⎇ main · Room");'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  const sbEnv = { ...env, ROOM_AGS_BIN: fakeAgs, ROOM_CXS_BIN: fakeCxs };
+  const deps = { env: sbEnv, run: fakeRun, deliver: async () => ({ code: 0, wake: 'accepted', id: 'm1' }), log: () => {} };
+
+  const mkMsg = (id, content) => ({
+    message_id: id,
+    chat_id: 'oc_p2p',
+    chat_type: 'p2p',
+    sender_type: 'user',
+    sender_id: 'ou_owner',
+    content
+  });
+
+  assert.equal((await handleBotMessage(mkMsg('om_cmd_help', '/help'), deps)).handled, 'help');
+  assert.match(botReplies.at(-1), /\/statebar/);
+
+  assert.equal((await handleBotMessage(mkMsg('om_cmd_who', '/who'), deps)).handled, 'who');
+  assert.match(botReplies.at(-1), /alpha ★默认/);
+
+  assert.equal((await handleBotMessage(mkMsg('om_cmd_to_bad', '/to nonexistent'), deps)).handled, 'to-not-found');
+  assert.match(botReplies.at(-1), /未找到会话/);
+
+  assert.equal((await handleBotMessage(mkMsg('om_cmd_to_ok', '/to sample:worker'), deps)).handled, 'to');
+  assert.equal(hubState(readState(sbEnv)).target, 'sample:worker');
+
+  assert.equal((await handleBotMessage(mkMsg('om_cmd_status', '/status'), deps)).handled, 'status');
+  assert.match(botReplies.at(-1), /默认接单：sample:worker/);
+
+  assert.equal((await handleBotMessage(mkMsg('om_cmd_sb', '/statebar'), deps)).handled, 'statebar');
+  assert.match(botReplies.at(-1), /5h 额度：已用 52\.5% · 剩余 47\.5%/);
+  assert.match(botReplies.at(-1), /Antigravity \(ags\)/);
+  assert.match(botReplies.at(-1), /Codex \(cxs\)/);
+  assert.match(botReplies.at(-1), /gpt-6-luna/);
+
+  const agsOnly = await queryStatebarSummary('ags', sbEnv, hubState(readState(sbEnv)));
+  assert.match(agsOnly, /Gemini Neon/);
+  assert.doesNotMatch(agsOnly, /Codex \(cxs\)/);
+  assert.match(formatStatebarSection('Demo', { success: false, error: 'no data' }), /no data/);
 });

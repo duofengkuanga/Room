@@ -13,19 +13,29 @@ lark-cli auth login
 
 2. 可选配置外部群插件 `lark-cli-ext`（遇到外群/外部单聊错误码 `230038`、`230027`、`232033` 时自动降级重试）。可用环境变量 `ROOM_LARK_CLI`、`ROOM_LARK_EXT` 指定二进制绝对路径。
 
-## 单聊 / 话题双向收发
+## 一键接入与链路诊断
+
+```sh
+room lark setup [--to <会话>] [--yes] [--autostart]   # 交互式一键完成 hub、钩子、Codex 沙盒放行与自检发信
+room lark doctor [--json | --human]                    # 检查 lark-cli、守护进程版本、hub、钩子与待办积压
+```
+
+## 单聊 / 群聊 / 话题统一监听（`room lark watch`）
 
 ```sh
 room lark send -- --chat-id oc_xxx --text "可以发布热修了吗？"
 room lark send -- --user-id ou_xxx --text "请帮忙确认一下配置"
 room lark reply -- --message-id om_xxx --text "已确认" [--reply-in-thread]
-room lark watch om_xxx [--to <会话地址>] [--for 24h] [--wide] [--once]
+room lark watch om_xxx [--to <会话地址>] [--for <小时|24h>] [--wide] [--once]
+room lark watch oc_xxx [--to <会话地址>] [--for <小时|24h>] [--all | --mention-only]
+room lark watch --user "张三" [--to <会话地址>] [--for <小时|24h>]
 room lark list [--json]
-room lark unwatch om_xxx
+room lark unwatch <om_xxx | oc_xxx>
 ```
 
-- 发给 1:1 单聊（`chat_mode === "p2p"`）时，轮询器会自动识别并全量唤醒，无需手动加 `--wide`。
-- 群聊默认仅按引用回复和同话题路由，加 `--wide` 可唤醒群内后续消息。
+- `room lark watch` 默认**长期常驻**；传 `--for <数字>` 表示几小时（如 `--for 6` = 6 小时），同时兼容 `30m`、`24h`、`7d`、`forever`。
+- 支持按消息 ID（`om_...`）、会话 ID（`oc_...`）或联系人（`--user <姓名|ou_...>`）监听；1:1 单聊自动全量唤醒，空单聊也能直接监听。
+- 注意：`room watch <频道>` 仅用于前台跟踪 Room 本地频道消息流，与飞书无关；订阅飞书请统一使用 `room lark watch`。
 - 轮询器同时拉取主消息流与话题回复（`+threads-messages-list`）。
 
 ## 后台轮询与开机自启
@@ -75,7 +85,14 @@ room gate list
 room gate request --kind question --title "选择实现方案" --options "方案A,选项B" --wait
 ```
 
-- **离机模式（Away）与探活兜底**：默认 `Away = off`，人在电脑前时审批和提问留在终端零打扰；出门前运行 `room gate away on` 或在飞书 Bot 1:1 发 `/away on` 即可切到飞书接管。由飞书 Bot 1:1 远程派发的会话会自动标记为远程任务，即使 `Away = off` 也会把提问/审批送回飞书。若飞书守护进程未运行或等待超时，钩子自动安全退回终端确认，绝不卡死或粗暴拒绝。
+- **飞书个人 Bot 内置遥控命令**：在个人 Bot 1:1 单聊中可直接发送：
+  - `/who` — 查看本机在线活跃与已登记会话；
+  - `/to <会话别名|短ID|地址>` — 手机端切换默认接单会话；
+  - `/status` — 查看守护进程版本、离机状态、监听与待办统计；
+  - `/statebar [ags|cxs]` — 查看本机 Antigravity (`ags`) 与 Codex (`cxs`) 的实时额度（5h / 周额度 / 上下文）；
+  - `/away [on|off|status]` — 切换离机审批模式；
+  - `/help` — 查看内置命令说明。
+- **离机模式（Away）与探活兜底**：默认 `Away = off`，人在电脑前时审批和提问留在终端零打扰；出门前运行 `room gate away on` 或在飞书 Bot 1:1 发 `/away on` 即可切到飞书接管。由飞书 Bot 1:1 远程派发的会话会自动标记为远程任务，即使 `Away = off` 也会把提问/审批送回飞书；对纯本地无 shell 拼接的 `room reply / who / inbox` 命令自动免二次审批。若飞书守护进程未运行或等待超时，钩子自动安全退回终端确认，绝不卡死或粗暴拒绝。
 - **单张聚合待办卡**：来自 `agy` 与 `codex` 的所有 `pending` 审批与提问自动汇总在个人 Bot 单聊的 1 张 Card 2.0 卡片中，展示项目名与起因（`lastUserInput`），不设超时自动过期（跨 14 天自动续卡）；点按钮 1 秒内放行并原地更新卡片，也支持直接引用卡片回复自由文本或带替代指令的拒绝（如 `G-1 拒绝，先跑完测试再推`）。
 - **单聊自动处理与自动回复**：直接给个人 Bot 发消息会路由到默认接单会话，消息前加 `#<会话别名>` 可定向派给指定会话：
   - 所有目标统一优先走 `room dm` 原生唤醒：活着的交互 `agy` 窗口（`antigravity:<uuid>`）通过本机 `agy agentapi send-message` **实时推送进终端窗口**，活着的 `codex:<uuid>` 通过 `turn/steer` 或 `codex queue` 唤醒，完成后用 `room reply` 回信由守护进程自动转发回飞书；

@@ -9,6 +9,7 @@ import { singleLine } from '../../lib/terminal-output.mjs';
 
 export const LARK_SENDER = 'lark';
 export const LARK_DEFAULT_TTL_MS = 24 * 3_600_000;
+export const LARK_PERMANENT_TTL_MS = 100 * 365 * 86_400_000;
 export const LARK_DEFAULT_INTERVAL_S = 20;
 export const MESSAGE_ID_RE = /^om_[A-Za-z0-9_]{1,128}$/;
 export const CHAT_ID_RE = /^oc_[A-Za-z0-9_]{1,128}$/;
@@ -351,14 +352,18 @@ export async function pollOnce(deps) {
           state.watches = state.watches.filter((x) => x.id !== w.id);
         } else if (w) {
           w.replies = [...(w.replies ?? []), id].slice(-REPLIES_KEEP);
-          w.expires = Math.max(w.expires, Math.min(now() + LARK_DEFAULT_TTL_MS, w.created + MAX_LIFETIME_MS));
+          if (w.permanent !== true) {
+            w.expires = Math.max(w.expires, Math.min(now() + LARK_DEFAULT_TTL_MS, w.created + MAX_LIFETIME_MS));
+          }
         }
       },
       onGaveUp(state) {
         const w = state.watches.find((x) => x.id === watch.id);
         if (w) {
           w.replies = [...(w.replies ?? []), id].slice(-REPLIES_KEEP);
-          w.expires = Math.max(w.expires, Math.min(now() + LARK_DEFAULT_TTL_MS, w.created + MAX_LIFETIME_MS));
+          if (w.permanent !== true) {
+            w.expires = Math.max(w.expires, Math.min(now() + LARK_DEFAULT_TTL_MS, w.created + MAX_LIFETIME_MS));
+          }
         }
       }
     });
@@ -468,13 +473,15 @@ export function registerWatch(input, env, now = Date.now()) {
   if (!CHAT_ID_RE.test(input.chat)) throw new Error('无效的飞书会话 ID: ' + input.chat);
   return updateState(env, (state) => {
     const existing = state.watches.find((w) => w.id === input.id);
+    const permanent = input.permanent === true;
     const watch = {
       id: input.id,
       chat: input.chat,
       as: input.as,
       owner: input.owner,
       created: existing?.created ?? now,
-      expires: now + input.ttlMs,
+      expires: permanent ? now + LARK_PERMANENT_TTL_MS : now + input.ttlMs,
+      ...(permanent ? { permanent: true } : {}),
       position: input.position ?? existing?.position ?? null,
       thread: input.thread ?? existing?.thread ?? null,
       chatWide: Boolean(input.chatWide || existing?.chatWide === true),

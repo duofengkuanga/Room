@@ -372,6 +372,109 @@ test('external chat codes trigger lark-cli-ext fallback and Codex hook install c
   assert.ok(agyHooksRemoved['room-gate']);
 });
 
+test('unified room lark watch (permanent default, numeric hours, oc_id, --user), setup wizard, and lark doctor', async (t) => {
+  const env = makeTempEnv(t);
+  const dir = env.HOME;
+  const fakeCli = join(dir, 'lark-cli');
+  const sentLog = join(dir, 'sent.jsonl');
+  writeFileSync(
+    fakeCli,
+    [
+      '#!' + process.execPath,
+      "const fs = require('node:fs');",
+      'const args = process.argv.slice(2);',
+      "if (args[0] === 'whoami') { console.log(JSON.stringify({ profile: 'demo', appId: 'cli_d', identity: 'user', onBehalfOf: { openId: 'ou_me' } })); process.exit(0); }",
+      "const clean = args[0] === '--profile' ? args.slice(2) : args;",
+      "if (clean[0] === 'auth') { console.log(JSON.stringify({ appId: 'cli_d', identities: { user: { openId: 'ou_me', tenantKey: 't1' } } })); process.exit(0); }",
+      "if (clean[0] === 'event' && clean[1] === 'consume') { process.stderr.write('[event] ready event_key=' + clean[2] + '\\n'); setInterval(() => {}, 10000); process.once('SIGTERM', () => process.exit(0)); return; }",
+      "if (clean[0] === 'contact' && clean[1] === '+search-user') {",
+      "  const q = clean[clean.indexOf('--query') + 1] || '';",
+      "  if (q === '重名') { console.log(JSON.stringify({ ok: true, data: { users: [{ open_id: 'ou_a', localized_name: '重名', p2p_chat_id: 'oc_a' }, { open_id: 'ou_b', localized_name: '重名', p2p_chat_id: 'oc_b' }] } })); process.exit(0); }",
+      "  console.log(JSON.stringify({ ok: true, data: { users: [{ open_id: 'ou_zhong', localized_name: '中', p2p_chat_id: 'oc_p2p_zhong' }] } })); process.exit(0);",
+      '}',
+      "if (clean[0] === 'im' && clean[1] === 'chats' && clean[2] === 'get') {",
+      "  const p = JSON.parse(clean[clean.indexOf('--params') + 1]);",
+      "  const isP2p = p.chat_id === 'oc_p2p_zhong';",
+      "  console.log(JSON.stringify({ ok: true, data: { chat_mode: isP2p ? 'p2p' : 'group', name: isP2p ? '' : '研发群' } })); process.exit(0);",
+      '}',
+      "if (clean[0] === 'im' && clean[1] === '+chat-messages-list') { console.log(JSON.stringify({ ok: true, data: { messages: [] } })); process.exit(0); }",
+      "if (clean[0] === 'im' && clean[1] === '+messages-mget') { console.log(JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_watch_1', chat_id: 'oc_group_1', message_position: 5 }] } })); process.exit(0); }",
+      "if (clean[0] === 'im' && clean[1] === '+messages-send') { fs.appendFileSync(process.env.SENT_LOG, JSON.stringify(clean) + '\\n'); console.log(JSON.stringify({ ok: true, identity: 'bot', data: { message_id: 'om_selftest_1' } })); process.exit(0); }",
+      "console.log(JSON.stringify({ ok: true, data: {} }));"
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+
+  mkdirSync(env.CODEX_HOME, { recursive: true });
+  mkdirSync(join(env.HOME, '.gemini', 'config'), { recursive: true });
+  writeFileSync(join(env.CODEX_HOME, 'config.toml'), 'sandbox_mode = "workspace-write"\n');
+
+  const cliEnv = { ...env, ROOM_LARK_CLI: fakeCli, SENT_LOG: sentLog };
+  const worker = new Room('sample:worker', cliEnv.ROOM_HOME);
+  worker.catalog.rename('duty');
+  worker.close();
+
+  t.after(async () => {
+    await run(process.execPath, [cli, 'lark', 'stop', '--json'], { env: cliEnv }).catch(() => {});
+  });
+
+  // 1. One-shot `room lark setup --yes` enables hub, installs hooks, fixes Codex writable_roots, and sends self-test
+  const setupRes = JSON.parse(
+    (await run(process.execPath, [cli, 'lark', 'setup', '--to', 'duty', '--yes', '--no-autostart', '--json'], { env: cliEnv })).stdout
+  );
+  assert.equal(setupRes.ok, true);
+  assert.equal(setupRes.target, 'duty');
+  assert.equal(setupRes.codexSandbox.roomWritable, true);
+  assert.equal(setupRes.selfTest.ok, true);
+  assert.equal(setupRes.gateHooks.codex.changed, true);
+  assert.equal(setupRes.gateHooks.agy.changed, true);
+  assert.equal(setupRes.larkHooks.codex.changed, true);
+  assert.equal(setupRes.larkHooks.agy.changed, true);
+
+  // 2. `room lark doctor` passes all checks right after setup
+  const docRes = JSON.parse((await run(process.execPath, [cli, 'lark', 'doctor', '--json'], { env: cliEnv })).stdout);
+  assert.equal(docRes.ok, true);
+  assert.equal(docRes.checks.find((c) => c.name === 'daemon')?.status, 'ok');
+  assert.equal(docRes.checks.find((c) => c.name === 'codex_sandbox')?.status, 'ok');
+
+  // 3. `room lark watch --user 中` resolves p2p chat and defaults to permanent
+  const watchUser = JSON.parse(
+    (await run(process.execPath, [cli, 'lark', 'watch', '--user', '中', '--to', 'duty', '--json'], { env: cliEnv })).stdout
+  );
+  assert.equal(watchUser.chat, 'oc_p2p_zhong');
+  assert.equal(watchUser.p2p, true);
+  assert.equal(watchUser.keep, true);
+  assert.equal(watchUser.permanent, true);
+  assert.equal(watchUser.all, true);
+
+  // Ambiguous user name is refused safely
+  await assert.rejects(
+    run(process.execPath, [cli, 'lark', 'watch', '--user', '重名', '--to', 'duty', '--json'], { env: cliEnv }),
+    (err) => /多个匹配用户/.test(String(err.stdout || '') + String(err.stderr || ''))
+  );
+
+  // 4. `room lark watch om_watch_1 --for 6` sets 6-hour timer; omitting --for sets permanent
+  const before = Date.now();
+  const watchTimed = JSON.parse(
+    (await run(process.execPath, [cli, 'lark', 'watch', 'om_watch_1', '--for', '6', '--to', 'duty', '--json'], { env: cliEnv })).stdout
+  );
+  assert.equal(watchTimed.permanent, undefined);
+  assert.ok(watchTimed.expires - before >= 5.9 * 3_600_000 && watchTimed.expires - before <= 6.1 * 3_600_000);
+
+  const watchPerm = JSON.parse(
+    (await run(process.execPath, [cli, 'lark', 'watch', 'om_watch_1', '--to', 'duty', '--json'], { env: cliEnv })).stdout
+  );
+  assert.equal(watchPerm.permanent, true);
+
+  // 5. `room lark list --human` shows both message and chat watches, and `unwatch` removes oc_id too
+  const listHuman = (await run(process.execPath, [cli, 'lark', 'list', '--human'], { env: cliEnv })).stdout;
+  assert.match(listHuman, /om_watch_1[\s\S]*长期/);
+  assert.match(listHuman, /oc_p2p_zhong[\s\S]*单聊 · 长期/);
+
+  const unwatchChat = JSON.parse((await run(process.execPath, [cli, 'lark', 'unwatch', 'oc_p2p_zhong', '--json'], { env: cliEnv })).stdout);
+  assert.equal(unwatchChat.removed, true);
+});
+
 test('end-to-end room lark send, external fallback, serve --once wake, and party CLI', async t => {
   const env = makeTempEnv(t);
   const dir = env.HOME;
