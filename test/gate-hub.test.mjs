@@ -1445,7 +1445,10 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.match(botReplies.at(-1), /\/clear/);
 
   assert.equal((await handleBotMessage(mkMsg('om_cmd_who', '/who'), deps)).handled, 'who');
-  assert.match(botReplies.at(-1), /alpha ★默认/);
+  const whoReply = botReplies.at(-1);
+  assert.match(whoReply, /【已登记 \(1\)】/);
+  assert.match(whoReply, /⚪ alpha ★默认\n   sample/);
+  assert.match(whoReply, /切换默认：\/to <ID或别名>/);
 
   assert.equal((await handleBotMessage(mkMsg('om_cmd_to_bad', '/to nonexistent'), deps)).handled, 'to-not-found');
   assert.match(botReplies.at(-1), /未找到会话/);
@@ -1463,7 +1466,7 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     ['Antigravity', '  5h 剩余：47.5%', '  7d 剩余：70%', 'Codex', '  5h 剩余：87.5%', '  7d 剩余：96%'].join('\n')
   );
   assert.doesNotMatch(sbReply, /Gemini Neon|Google AI Pro|gpt-6-luna|上下文|项目|重置|预计|已用/);
-  assert.equal((await handleBotMessage(mkMsg('om_cmd_sb_alias', '/statebar ags'), deps)).handled, 'usg');
+  assert.equal((await handleBotMessage(mkMsg('om_cmd_usg_ags', '/usg ags'), deps)).handled, 'usg');
   assert.equal(botReplies.at(-1), ['Antigravity', '  5h 剩余：47.5%', '  7d 剩余：70%'].join('\n'));
 
   const agsOnly = await queryStatebarSummary('ags', sbEnv, hubState(readState(sbEnv)));

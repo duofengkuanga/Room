@@ -1476,34 +1476,47 @@ async function formatHubWhoText(h, env) {
     room?.close();
   }
   const visible = peers.filter((p) => p.host !== 'bridge');
-  const active = visible.filter((p) => p.active);
-  const registered = visible.filter((p) => !p.active && (p.name || p.status !== 'offline'));
-  const offlineCount = visible.length - active.length - registered.length;
   const currentTargetAddr = h.target ? resolveHubTarget(h.target, env).address || h.target : null;
+  const isDefaultPeer = (p) => Boolean(currentTargetAddr && (p.address === currentTargetAddr || p.name === h.target));
+  const sortGroup = (list) => [...list].sort((a, b) => Number(isDefaultPeer(b)) - Number(isDefaultPeer(a)));
+
+  const active = sortGroup(visible.filter((p) => p.active));
+  const registered = sortGroup(visible.filter((p) => !p.active && (p.name || p.status !== 'offline')));
+  const offlineCount = visible.length - active.length - registered.length;
 
   const formatEntry = (p) => {
-    const label = singleLine(p.name || p.id || p.address);
-    const mark = currentTargetAddr && (p.address === currentTargetAddr || p.name === h.target) ? ' ★默认' : '';
-    const icon = p.active ? '●' : '○';
-    const parts = [p.host, p.project ? `项目 ${p.project}` : null, p.title ? `「${clipText(p.title, 28)}」` : null].filter(Boolean);
-    return `${icon} ${label}${mark}${parts.length ? ' · ' + parts.join(' · ') : ''}`;
+    const idLabel = singleLine(p.name || p.id || p.address);
+    const title = typeof p.title === 'string' && p.title.trim() ? clipText(singleLine(p.title), 36) : '';
+    const mark = isDefaultPeer(p) ? ' ★默认' : '';
+    const icon = p.active ? '🟢' : '⚪';
+    const hostPrefix = p.host ? `${p.host.toLowerCase()}-` : '';
+    const showHost = Boolean(p.host) && !idLabel.toLowerCase().startsWith(hostPrefix) && idLabel.toLowerCase() !== p.host.toLowerCase();
+    const project = p.project ? singleLine(p.project) : null;
+
+    if (title) {
+      const meta = [idLabel, showHost ? p.host : null, project].filter(Boolean).join(' · ');
+      return `${icon} ${title}${mark}\n   ${meta}`;
+    }
+    const meta = [showHost ? p.host : null, project].filter(Boolean).join(' · ');
+    return meta ? `${icon} ${idLabel}${mark}\n   ${meta}` : `${icon} ${idLabel}${mark}`;
   };
 
   if (!visible.length) {
     return '当前本机没有已登记会话。\n请在目标 Codex / agy 对话中发送 /room 或运行 room join 登记。';
   }
 
-  const lines = [`本机会话（在线 ${active.length} / 已登记 ${active.length + registered.length}）`];
+  const lines = [`本机会话（在线 ${active.length} · 已登记 ${active.length + registered.length}）`];
   if (active.length) {
-    lines.push('', '在线活跃：', ...active.slice(0, 12).map(formatEntry));
+    lines.push('', `【在线活跃 (${active.length})】`, ...active.slice(0, 12).map(formatEntry));
   }
   if (registered.length) {
-    lines.push('', '已登记：', ...registered.slice(0, 8).map(formatEntry));
+    lines.push('', `【已登记 (${registered.length})】`, ...registered.slice(0, 8).map(formatEntry));
   }
+  lines.push('', '────────────');
   if (offlineCount > 0) {
-    lines.push('', `另有 ${offlineCount} 个离线历史会话（可在终端运行 room who --verbose 查看）。`);
+    lines.push(`历史离线：${offlineCount} 个（终端运行 room who --verbose 查看）`);
   }
-  lines.push('', '用法：发 /to <别名或短ID> 切换默认接单，或直接发 #<别名> <需求> 定向派单。');
+  lines.push('切换默认：/to <ID或别名>', '定向派单：#<ID或别名> <需求>');
   return lines.join('\n');
 }
 
@@ -1618,7 +1631,7 @@ export async function handleBotMessage(event, deps) {
     return { handled: 'clear', host: res.host, address: res.address, target: res.target, mode: res.mode };
   }
 
-  const usgCmd = /^\/(?:usg|statebar)(?:\s+(ags|agy|cxs|codex|all))?$/i.exec(text);
+  const usgCmd = /^\/usg(?:\s+(ags|agy|cxs|codex|all))?$/i.exec(text);
   if (usgCmd) {
     const scope = (usgCmd[1] || 'all').toLowerCase();
     const summary = deps.queryStatebar
