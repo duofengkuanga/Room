@@ -8,9 +8,9 @@ import { isSupportedPlatform } from '../lib/identity.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
-if (args.length !== 1 && args.length !== 2)
-  throw new Error('Use node scripts/build-standalone.mjs <outfile> [bun-target].');
-if (!isSupportedPlatform() || (args[1] !== undefined && args[1] !== 'bun-darwin-arm64'))
+if (args.length !== 1)
+  throw new Error('Use node scripts/build-standalone.mjs <outfile>.');
+if (!isSupportedPlatform())
   throw new Error('Room builds require an Apple Silicon Mac and target bun-darwin-arm64.');
 const output = resolve(args[0]),
   dir = mkdtempSync(join(tmpdir(), 'room-build-'));
@@ -22,7 +22,9 @@ function collect(path) {
     if (entry.isDirectory()) collect(relative);
     else if (
       entry.isFile() &&
-      (entry.name === 'LICENSE.upstream' || /\.(?:mjs|js|md|json|yaml|py)$/i.test(entry.name))
+      (entry.name === 'LICENSE.upstream' ||
+        (relative.startsWith('skills/') && /\.md$/i.test(entry.name)) ||
+        /\.(?:mjs|js|json|yaml|py)$/i.test(entry.name))
     ) {
       files[relative] = readFileSync(join(root, relative)).toString('base64');
     }

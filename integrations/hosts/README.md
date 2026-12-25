@@ -39,7 +39,7 @@ room agy stop
 
 `serve` 用于前台运行。`start`、`serve` 支持 `--model` 和以秒为单位的 `--timeout`。接收端按顺序处理已接纳任务，使用公开的 `-p`、`--output-format json`、`--conversation` 接口。同一工作区和消息频道沿用返回的 conversation ID。终态回答由 Room 回复到原请求，过长结果会在接收机私有的 `ROOM_HOME/agy-results` 保留全文。工作进程意外退出后，已接纳但在途的操作会产生结果未知的回信。启动接收端不会自动执行之前离线时未接纳的消息。
 
-交互窗口在工具环境中携带 `ANTIGRAVITY_CONVERSATION_ID`、`ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。在该窗口内执行任意 Room 命令（如 `room join` / `room rename` / `room whoami`）时，Room 会将其本机回环端点安全写入私有 `ROOM_HOME/agy-endpoints.json`（权限 `0600`）。此后无论是 Codex、Pi 还是飞书 Bot 1:1，向该 `antigravity:<UUID>` 发私信都会通过 `agy agentapi send-message` 实时送入正在运行的交互窗口；窗口关闭后自动清理失效端点，必要时可由飞书 Hub 退回 `agy -p --conversation` 后台续写。无界面接收端 `agy:receiver` 仍可用于无交互窗口时的常驻接单。[Antigravity 官方 Hooks](https://antigravity.google/docs/hooks/) · [CLI 无界面模式](https://antigravity.google/docs/cli/headless/)
+交互窗口在工具环境中携带 `ANTIGRAVITY_CONVERSATION_ID`、`ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。在该窗口内执行任意 Room 命令（如 `room join` / `room rename` / `room whoami`）时，Room 会将其本机回环端点安全写入私有 `ROOM_HOME/agy-endpoints.json`（权限 `0600`）。此后无论是 Codex、Pi 还是飞书 Bot 1:1，向该 `antigravity:<UUID>` 发私信都会通过 `agy agentapi send-message` 实时送入正在运行的交互窗口；窗口关闭后自动清理失效端点，必要时可由飞书 Hub 退回 `agy -p --conversation` 后台续写。无界面接收端 `agy:receiver` 仍可用于无交互窗口时的常驻接单。审批与人工介入通过 `room gate install agy` 接入（见 [飞书集成与审批闸](../../docs/lark.md)）。[CLI 无界面模式](https://antigravity.google/docs/cli/headless/)
 
 ## cmux
 

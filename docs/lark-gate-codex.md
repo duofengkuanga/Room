@@ -11,9 +11,9 @@
 
 ## 已实现底座与阶段一（Codex Hooks）
 
-- 存储、离机开关、探活与双宿主钩子：[lib/gate.mjs](file:///Users/xujiequan/bingo/Room/lib/gate.mjs)（`room gate install codex` / `uninstall codex` / `hook codex` / `away on|off|status`）
-- 飞书 Bot 长连接、`/away` 远程开关与单张聚合待办卡：[integrations/lark/hub.mjs](file:///Users/xujiequan/bingo/Room/integrations/lark/hub.mjs)
-- 统一单进程守护（HTTP 轮询 + WS 长连接）：[integrations/lark/lark-cli.mjs](file:///Users/xujiequan/bingo/Room/integrations/lark/lark-cli.mjs)
+- 存储、离机开关、探活与双宿主钩子：[lib/gate.mjs](../lib/gate.mjs)（`room gate install codex` / `uninstall codex` / `hook codex` / `away on|off|status`）
+- 飞书 Bot 长连接、`/away` 远程开关与单张聚合待办卡：[integrations/lark/hub.mjs](../integrations/lark/hub.mjs)
+- 统一单进程守护（HTTP 轮询 + WS 长连接）：[integrations/lark/lark-cli.mjs](../integrations/lark/lark-cli.mjs)
 
 ### 钩子挂载点（`$CODEX_HOME/hooks.json` 或 `.codex/hooks.json`）
 
@@ -23,7 +23,7 @@
 
 ## 阶段二：Codex App Server 原生双向审批（后续可选演进）
 
-相较于同步子进程 Hook，**Codex App Server**（JSON-RPC / WebSocket，见 [lib/codex-turn.mjs](file:///Users/xujiequan/bingo/Room/lib/codex-turn.mjs)）可提供不依赖子进程超时的原生异步审批协议：
+相较于同步子进程 Hook，**Codex App Server**（JSON-RPC / WebSocket，见 [lib/codex-turn.mjs](../lib/codex-turn.mjs)）可提供不依赖子进程超时的原生异步审批协议：
 
 | Codex App Server 事件 | 映射到 `room_interventions` | 飞书卡片操作 | 回写 App Server |
 | --- | --- | --- | --- |

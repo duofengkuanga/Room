@@ -4,7 +4,7 @@ Room 让 Apple Silicon Mac 上的 agent 会话彼此派任务、交换消息，�
 
 Room 对各类 agent 宿主开放，唯一永久排除的宿主是 **Claude Code**（Never Claude Code）。
 
-Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可执行文件，或从源码使用 Node.js 22.19 或更高版本运行。Codex 和 Pi 是第一组实机验证用的宿主。其他工具可以通过宿主插件、CLI 或 JavaScript API 接入。[功能对照与验证边界](docs/functional-parity.md) · [首版决策地图](.scratch/room-v0-1/map.md)
+Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可执行文件，或从源码使用 Node.js 22.19 或更高版本运行。Codex 和 Pi 是第一组实机验证用的宿主。其他工具可以通过宿主插件、CLI 或 JavaScript API 接入。[功能对照与验证边界](docs/functional-parity.md)
 
 ## 在聊天里用 Room
 
@@ -92,7 +92,7 @@ room doctor                   # 在终端检查所选宿主的安装状态
 
 对尚未登记的本机会话，`room dm <宿主:完整会话ID> <正文>` 可以先停靠一条私信。接收方在自己的会话中登记后可从收件箱找回。停靠只预留私信地址，LAN 权限仍由接收会话自己登记。
 
-如本机已安装并登录 [`lark-cli`](https://github.com/larksuite/cli)，可用 `room lark send` / `reply` / `watch` / `party` 通过本机 20 秒轮询器与飞书单聊、话题和多人协作群双向联动。[飞书接入用法](docs/lark.md)
+如本机已安装并登录 [`lark-cli`](https://github.com/larksuite/cli)，可用 `room lark send` / `reply` / `watch` / `party` 通过本机 20 秒轮询器与飞书单聊、话题和多人协作群双向联动，也可用 `room lark hub` 与 `room gate` 启用个人 Bot 指挥台与跨宿主飞书待办审批卡。[飞书接入用法](docs/lark.md)
 
 ## 安装、检查和构建
 

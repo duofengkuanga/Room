@@ -20,7 +20,7 @@ function owned(path, type) {
 }
 
 function isGrokProcess(pid) {
-  const ps = spawnSync('ps',['-p',String(pid),'-o','uid=,comm='],{encoding:'utf8',timeout:1000});
+  const ps = spawnSync('/bin/ps',['-p',String(pid),'-o','uid=,comm='],{encoding:'utf8',timeout:1000});
   const match = ps.stdout?.trim().match(/^(\d+)\s+(.+)$/);
   return Boolean(match) && Number(match[1]) === process.getuid() && GROK_EXECUTABLE.test(basename(match[2]));
 }
@@ -159,13 +159,19 @@ async function inspect(options, visit) {
   try {
     const candidates = findGrokLeaders(options.env || process.env);
     for (const candidate of candidates) {
-      const socket = connect(candidate.path);
-      const leader = new Leader(socket,options.timeoutMs ?? 4000);
-      leaders.push(leader);
-      await leader.register();
-      for (const session of await leader.sessions()) {
-        // Repeated IDs are ambiguous, even when both entries came from the same leader.
-        sessions.set(session.id, sessions.has(session.id) ? null : {session, leader});
+      let leader;
+      try {
+        const socket = connect(candidate.path);
+        leader = new Leader(socket, options.timeoutMs ?? 4000);
+        await leader.register();
+        const found = await leader.sessions();
+        leaders.push(leader);
+        for (const session of found) {
+          // Repeated IDs are ambiguous, even when both entries came from the same leader.
+          sessions.set(session.id, sessions.has(session.id) ? null : {session, leader});
+        }
+      } catch {
+        leader?.close();
       }
     }
     return await visit(sessions);

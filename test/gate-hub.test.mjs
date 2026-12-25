@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -953,4 +953,57 @@ test('codex gate hooks: PermissionRequest, apply_patch, question, Away toggle, r
   assert.equal(hooksRemoved.hooks.PermissionRequest, undefined);
   assert.equal(hooksRemoved.hooks.PreToolUse, undefined);
   assert.equal(hooksRemoved.hooks.PostToolUse.length, 1);
+});
+
+test('gate intercepts workspace symlinks to protected files, handles exit 3 safely, and prunes forwarded demands', async t => {
+  const env = makeTempEnv(t);
+  const workspace = join(env.HOME, 'workspace');
+  const customCodex = join(env.HOME, 'custom-codex');
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(customCodex, { recursive: true });
+  const secretFile = join(customCodex, 'auth.json');
+  writeFileSync(secretFile, '{"token":"secret"}\n');
+  const linkPath = join(workspace, 'innocent.json');
+  symlinkSync(secretFile, linkPath);
+
+  const policyEnv = { ...env, CODEX_HOME: customCodex };
+  const symlinkSpec = buildAgyInterventionSpec(
+    {
+      cwd: workspace,
+      workspacePaths: [workspace],
+      toolCall: { name: 'read_file', args: { Path: linkPath } }
+    },
+    policyEnv
+  );
+  assert.ok(symlinkSpec, 'symlink pointing to protected $CODEX_HOME/auth.json must be intercepted');
+  assert.equal(symlinkSpec.kind, 'approval');
+
+  // handleBotMessage exit 3 must preserve uncertainty (I-2) instead of reporting failure
+  configureHub({ enabled: true, ownerOpenId: 'ou_owner', target: 'sample:worker' }, env);
+  const sentTexts = [];
+  const fakeRun = async (args) => {
+    const idx = args.indexOf('--text');
+    if (idx >= 0) sentTexts.push(args[idx + 1]);
+    return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_${sentTexts.length}` } }) };
+  };
+  const unknownRes = await handleBotMessage(
+    { message_id: 'om_exit3', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: 'run check' },
+    { env, run: fakeRun, deliver: async () => ({ code: 3, wake: 'unknown', id: 'req-exit-3' }), log: () => {} }
+  );
+  assert.equal(unknownRes.handled, 'demand-unknown');
+  assert.match(sentTexts.at(-1), /结果未知.*勿重复发送/);
+
+  // syncHubReplies prunes forwarded pendingDemands once delivered to Lark
+  const bridge = new Room('bridge:lark', env.ROOM_HOME);
+  const worker = new Room('sample:worker', env.ROOM_HOME);
+  try {
+    const req = await bridge.send('sample:worker', 'hello', 'req-exit-3', { noWake: true });
+    await worker.reply(req.id, 'all good', 'rep-exit-3');
+  } finally {
+    worker.close();
+    bridge.close();
+  }
+  const forwarded = await syncHubReplies({ env, run: fakeRun, log: () => {} });
+  assert.equal(forwarded.forwarded, 1);
+  assert.equal(hubState(readState(env)).pendingDemands.length, 0);
 });

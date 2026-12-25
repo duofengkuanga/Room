@@ -1,6 +1,6 @@
 // Adapted from Open Cross-session src/lark.ts, Copyright (c) 2026 leeguooooo, MIT. See ../lan/LICENSE.upstream.
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
@@ -64,9 +64,7 @@ export function emptyState() {
     threads: {},
     handled: [],
     inflight: [],
-    attempts: {},
-    authNotified: 0,
-    parked: {}
+    attempts: {}
   };
 }
 
@@ -83,9 +81,7 @@ function normalizeState(raw) {
     threads: raw.threads && typeof raw.threads === 'object' ? raw.threads : {},
     handled: Array.isArray(raw.handled) ? raw.handled : [],
     inflight: Array.isArray(raw.inflight) ? raw.inflight : [],
-    attempts: raw.attempts && typeof raw.attempts === 'object' ? raw.attempts : {},
-    authNotified: Number.isFinite(raw.authNotified) ? raw.authNotified : 0,
-    parked: raw.parked && typeof raw.parked === 'object' ? raw.parked : {}
+    attempts: raw.attempts && typeof raw.attempts === 'object' ? raw.attempts : {}
   };
 }
 
@@ -173,25 +169,39 @@ export function isExternalChatError(json) {
   return json?.ok === false && json.error?.code !== undefined && EXTERNAL_CHAT_CODES.has(json.error.code);
 }
 
-export function noteWake(env, owner, wake, now = Date.now()) {
-  if (wake === null || wake === undefined) return;
-  updateState(env, (state) => {
-    const parked = typeof state.parked === 'object' && state.parked !== null ? state.parked : {};
-    state.parked = parked;
-    if (wake === 'accepted' || wake === 'deferred') {
-      delete parked[owner];
-      return;
-    }
-    if (wake !== 'parked') return;
-    const old = parked[owner];
-    parked[owner] = { since: old?.since ?? now, last: now, count: (old?.count ?? 0) + 1 };
-  });
-}
-
-const num = (value) => {
+export const num = (value) => {
   const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
   return Number.isFinite(n) ? n : null;
 };
+
+export async function deliverWithRetry(env, keys, { deliver, onCommitted, onGaveUp } = {}) {
+  const list = Array.isArray(keys) ? keys : [keys];
+  const fresh = updateState(env, (state) => {
+    const kept = list.filter((k) => !state.handled.includes(k) && !state.inflight.includes(k));
+    state.inflight.push(...kept);
+    return kept;
+  });
+  if (fresh.length === 0) return { outcome: 'skipped', code: 0, fresh };
+  const code = await deliver(fresh);
+  const retry = code === null || code === 1;
+  const unknown = code === 'timeout';
+  const gaveUp = updateState(env, (state) => {
+    state.inflight = state.inflight.filter((x) => !fresh.includes(x));
+    if (retry) {
+      const attempts = Math.max(...fresh.map((k) => (state.attempts[k] ?? 0) + 1));
+      for (const k of fresh) state.attempts[k] = attempts;
+      if (attempts < MAX_ATTEMPTS) return false;
+    }
+    for (const k of fresh) delete state.attempts[k];
+    state.handled.push(...fresh);
+    if (!retry && !unknown) onCommitted?.(state, fresh);
+    else onGaveUp?.(state, fresh);
+    return retry;
+  });
+  if (unknown) return { outcome: 'unknown', code, fresh };
+  if (!retry) return { outcome: 'delivered', code, fresh };
+  return { outcome: gaveUp ? 'gave_up' : 'retry', code, fresh };
+}
 
 export function larkTime(value) {
   if (typeof value !== 'string') return null;
@@ -285,15 +295,8 @@ export async function pollOnce(deps) {
   report.watches = snapshot.watches.length;
   if (snapshot.watches.length === 0) return report;
 
-  const authFailure = async (error) => {
+  const recordError = (error) => {
     report.errors.push(error.type + ': ' + error.message);
-    if (!isAuthError(error) || deps.authFailed === undefined) return;
-    const notify = updateState(env, (state) => {
-      if (state.authNotified !== 0 && now() - state.authNotified < 3_600_000) return false;
-      state.authNotified = now();
-      return true;
-    });
-    if (notify) await deps.authFailed([...new Set(snapshot.watches.map((w) => w.owner))], error);
   };
 
   // 1. 回填未记录 position / thread 的监听消息
@@ -304,7 +307,7 @@ export async function pollOnce(deps) {
       const batch = ids.slice(i, i + 50);
       const parsed = parseLarkJson(await run(['im', '+messages-mget', '--as', as, '--message-ids', batch.join(','), '--format', 'json']));
       if (!parsed.ok) {
-        await authFailure(parsed.error);
+        recordError(parsed.error);
         continue;
       }
       const found = Array.isArray(parsed.data.messages) ? parsed.data.messages : [];
@@ -327,7 +330,7 @@ export async function pollOnce(deps) {
   for (const [key, w] of modes) {
     const parsed = parseLarkJson(await run(['im', 'chats', 'get', '--as', w.as, '--params', JSON.stringify({ chat_id: w.chat }), '--format', 'json']));
     if (!parsed.ok && isAuthError(parsed.error)) {
-      await authFailure(parsed.error);
+      recordError(parsed.error);
       continue;
     }
     const p2p = parsed.ok && parsed.data.chat_mode === 'p2p';
@@ -340,41 +343,36 @@ export async function pollOnce(deps) {
 
   const deliverOne = async (message, watch, inThread) => {
     const id = String(message.message_id);
-    const go = updateState(env, (state) => {
-      if (state.handled.includes(id) || state.inflight.includes(id)) return false;
-      state.inflight.push(id);
-      return true;
-    });
-    if (!go) return 'done';
-    const code = await deps.deliver(watch.owner, larkNote(message, watch, inThread, larkProfile(env)));
-    const retry = code === null || code === 1;
-    const gaveUp = updateState(env, (state) => {
-      state.inflight = state.inflight.filter((x) => x !== id);
-      if (retry) {
-        const attempts = (state.attempts[id] ?? 0) + 1;
-        state.attempts[id] = attempts;
-        if (attempts < MAX_ATTEMPTS) return false;
+    const res = await deliverWithRetry(env, id, {
+      deliver: () => deps.deliver(watch.owner, larkNote(message, watch, inThread, larkProfile(env))),
+      onCommitted(state) {
+        const w = state.watches.find((x) => x.id === watch.id);
+        if (w && w.once === true) {
+          state.watches = state.watches.filter((x) => x.id !== w.id);
+        } else if (w) {
+          w.replies = [...(w.replies ?? []), id].slice(-REPLIES_KEEP);
+          w.expires = Math.max(w.expires, Math.min(now() + LARK_DEFAULT_TTL_MS, w.created + MAX_LIFETIME_MS));
+        }
+      },
+      onGaveUp(state) {
+        const w = state.watches.find((x) => x.id === watch.id);
+        if (w) {
+          w.replies = [...(w.replies ?? []), id].slice(-REPLIES_KEEP);
+          w.expires = Math.max(w.expires, Math.min(now() + LARK_DEFAULT_TTL_MS, w.created + MAX_LIFETIME_MS));
+        }
       }
-      delete state.attempts[id];
-      state.handled.push(id);
-      const w = state.watches.find((x) => x.id === watch.id);
-      if (w && w.once === true && !retry) {
-        state.watches = state.watches.filter((x) => x.id !== w.id);
-      } else if (w) {
-        w.replies = [...(w.replies ?? []), id].slice(-REPLIES_KEEP);
-        w.expires = Math.max(w.expires, Math.min(now() + LARK_DEFAULT_TTL_MS, w.created + MAX_LIFETIME_MS));
-      }
-      return retry;
     });
-    if (!retry) {
+    if (res.outcome === 'skipped') return 'done';
+    if (res.outcome === 'delivered') {
       report.delivered++;
-      deps.log('woke ' + watch.owner + ' for ' + id + ' (dm exit ' + String(code) + ')');
+      deps.log('woke ' + watch.owner + ' for ' + id + ' (dm exit ' + String(res.code) + ')');
       await deps.react?.(id, watch.as).catch(() => {});
       return 'done';
     }
     report.failed++;
-    deps.log((gaveUp ? 'gave up on ' : 'will retry ') + id + ' -> ' + watch.owner + ' (dm exit ' + String(code) + ')');
-    return gaveUp ? 'done' : 'retry';
+    const label = res.outcome === 'unknown' ? 'unknown outcome on ' : res.outcome === 'gave_up' ? 'gave up on ' : 'will retry ';
+    deps.log(label + id + ' -> ' + watch.owner + ' (dm exit ' + String(res.code) + ')');
+    return res.outcome === 'retry' ? 'retry' : 'done';
   };
 
   const skip = (m, watchIds, as) =>
@@ -400,7 +398,7 @@ export async function pollOnce(deps) {
     const listedAt = now();
     const parsed = parseLarkJson(await run(['im', '+chat-messages-list', '--chat-id', chat, '--start', start, ...listArgs(as)]));
     if (!parsed.ok) {
-      await authFailure(parsed.error);
+      recordError(parsed.error);
       continue;
     }
     const listed = Array.isArray(parsed.data.messages) ? parsed.data.messages : [];
@@ -438,7 +436,7 @@ export async function pollOnce(deps) {
     const root = watches.reduce((a, b) => (a.created <= b.created ? a : b));
     const parsed = parseLarkJson(await run(['im', '+threads-messages-list', '--thread', thread, ...listArgs(root.as)]));
     if (!parsed.ok) {
-      await authFailure(parsed.error);
+      recordError(parsed.error);
       continue;
     }
     const cursor = readState(env).threads[thread] ?? -1;
@@ -498,14 +496,24 @@ export function removeWatch(id, env) {
   });
 }
 
+function isExecutableFile(path) {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function findBinary(name, explicitEnv, env = process.env) {
   const explicit = env[explicitEnv];
-  if (typeof explicit === 'string' && explicit !== '') return existsSync(explicit) ? explicit : null;
+  if (typeof explicit === 'string' && explicit !== '') return isExecutableFile(explicit) ? explicit : null;
   const dirs = [...(env.PATH ?? '').split(delimiter), join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
   for (const dir of dirs) {
     if (!dir) continue;
     const candidate = join(dir, name);
-    if (existsSync(candidate)) return candidate;
+    if (isExecutableFile(candidate)) return candidate;
   }
   return null;
 }
@@ -540,7 +548,11 @@ export function larkCliRunner(bin, env = process.env, timeoutMs = 60_000, option
         resolve({ code, stdout, stderr });
       };
       const timer = setTimeout(() => {
-        child.kill('SIGTERM');
+        try { child.kill('SIGTERM'); } catch {}
+        const killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+        }, 2000);
+        killTimer.unref?.();
         finish(null);
       }, timeoutMs);
       child.stdout.on('data', (chunk) => {

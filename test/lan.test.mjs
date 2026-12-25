@@ -354,7 +354,6 @@ test('LAN CLI opts in on an ephemeral loopback port and releases it on down', as
     const down = JSON.parse((await cli('down', '--json')).stdout); start=false;
     assert.deepEqual(down, {running:false, stopped:true, pid:state.pid});
     assert.equal(JSON.parse((await cli('status','--json')).stdout).running,false);
-    const {createServer}=await import('node:net');
     const probe=createServer();
     await new Promise((ok,fail)=>probe.once('error',fail).listen(state.port,'127.0.0.1',ok));
     await new Promise(ok=>probe.close(ok));

@@ -1,20 +1,18 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
-import { appendFileSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
+import { join } from "node:path";
 import { acquireLock } from "../../lib/fs-store.mjs";
-import { LanProtocolError } from "./lan-crypto.mjs";
+import { HOST_SESSION_ENV_KEYS } from "../../lib/identity.mjs";
+import { processIdentity } from "../../lib/process-owner.mjs";
+import { singleLine } from "../../lib/terminal-output.mjs";
+import { fromB64, LanProtocolError, PAIR_TOKEN_BYTES } from "./lan-crypto.mjs";
 import { startDiscoveryResponder } from "./lan-discovery.mjs";
-import { clearDaemonState, daemonLogPath, findPeerByFingerprint, liveDaemonState, loadLanConfig, loadOrCreateIdentity, consumePeerUse, notePeerAddress, offerTerms, PAIR_REQUEST_WAIT_MS, redeemPairOffer, sanitizePeerLabel, settlePairRequest, submitPairRequest, trustPeer, writeDaemonState } from "./lan-store.mjs";
-import { fromB64 } from "./lan-crypto.mjs";
-import { PAIR_TOKEN_BYTES } from "./lan-crypto.mjs";
+import { clearDaemonState, consumePeerUse, daemonLogPath, findPeerByFingerprint, lanDir, liveDaemonState, loadLanConfig, loadOrCreateIdentity, notePeerAddress, offerTerms, PAIR_REQUEST_WAIT_MS, redeemPairOffer, sanitizePeerLabel, settlePairRequest, submitPairRequest, trustPeer, writeDaemonState } from "./lan-store.mjs";
 import { acceptSecure, formatHostPort } from "./lan-wire.mjs";
 import { handleLanDm, lanWhoEntries } from "./bridge.mjs";
-import { processIdentity } from '../../lib/process-owner.mjs';
-import { HOST_SESSION_ENV_KEYS } from '../../lib/identity.mjs';
-import { readFileSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
-import { lanDir } from "./lan-store.mjs";
 export const LAN_DAEMON_COMMAND = "_room-lan-daemon";
+const MAX_REMOTE_ROSTER = 200;
 const MAX_CONNECTIONS = 64;
 const MAX_PREAUTH_PER_IP = 8;
 const MAX_PREAUTH_TOTAL = 32;
@@ -103,7 +101,7 @@ export async function handleLanPairRequest(req, client, config, identity, env = 
         }, env);
     const deadline = Date.now() + (options.waitMs ?? PAIR_REQUEST_WAIT_MS);
     for(;;){
-        const giveUp = Date.now() >= deadline;
+        const giveUp = Boolean(options.isClosed?.()) || Date.now() >= deadline;
         const result = settlePairRequest(submitted.offerId, submitted.requestId, approve, giveUp, env);
         if (result.state === "approved") return {
             ok: true,
@@ -180,7 +178,7 @@ function daemonLogger(env) {
             if (statSync(path).size > LOG_ROTATE_BYTES) renameSync(path, `${path}.1`);
         } catch  {}
         try {
-            const safe = line.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?").slice(0, 500).toLowerCase();
+            const safe = singleLine(line).slice(0, 500).toLowerCase();
             appendFileSync(path, `${new Date().toISOString()} ${safe}\n`, {
                 mode: 0o600
             });
@@ -243,7 +241,7 @@ export async function startLanServer(input) {
                         sas: conn.sas
                     };
                     reply = op === 'pair' ? handleLanPair(req, client, config, identity, env)
-                        : await handleLanPairRequest(req, client, config, identity, env);
+                        : await handleLanPairRequest(req, client, config, identity, env, { isClosed: () => socket.destroyed });
                 }
                 log(`${op} from ${ip} fp=${conn.clientFingerprint.slice(0, 16)}: ${reply.ok ? "paired" : String(reply.error)}`);
             } else if (peer === null || findPeerByFingerprint(conn.clientFingerprint, env) === null) {
@@ -260,16 +258,16 @@ export async function startLanServer(input) {
                 log(`rate-limited ${op} from ${peer.label}`);
             } else {
                 if (conn.clientPort !== null) notePeerAddress(peer.fingerprint, formatHostPort(ip, conn.clientPort), env);
-                if (op === "ping") reply = {
-                    ok: true,
-                    name: config.name
-                };
-                else if (op === "who") reply = {
-                    ok: true,
-                    name: config.name,
-                    entries: await lanWhoEntries(env)
-                };
-                else if (op === "dm" || op === "dm-quiet") {
+                if (op === "who") {
+                    const all = lanWhoEntries(env);
+                    const truncated = all.length > MAX_REMOTE_ROSTER;
+                    reply = {
+                        ok: true,
+                        name: config.name,
+                        entries: truncated ? all.slice(0, MAX_REMOTE_ROSTER) : all,
+                        ...(truncated ? { truncated: true } : {})
+                    };
+                } else if (op === "dm" || op === "dm-quiet") {
                     reply = await handleLanDm(req, peer, input.lang, env, replay =>
                         replay ? findPeerByFingerprint(peer.fingerprint, env) !== null :
                         quota.admit(peer.fingerprint, Buffer.byteLength(req.body, "utf8"), () => consumePeerUse(peer.fingerprint, env, true)));
@@ -337,6 +335,7 @@ export async function runLanDaemon(version, lang, env = process.env) {
         fingerprint: identity.fingerprint,
         bind: config.bind
     }, env, log) : null;
+    const startedAt = new Date().toISOString();
     writeDaemonState({
         pid: process.pid,
         process_identity: processIdentity(process.pid),
@@ -346,10 +345,14 @@ export async function runLanDaemon(version, lang, env = process.env) {
         fingerprint: identity.fingerprint,
         discover: responder !== null,
         version,
-        started_at: new Date().toISOString()
+        started_at: startedAt
     }, env);
     log(`listening on ${config.bind}:${server.port} as ${config.name} fp=${identity.fingerprint.slice(0, 16)} discovery=${responder !== null ? "on" : "off"}`);
+    let shuttingDown = false;
     const shutdown = async (signal)=>{
+        if (shuttingDown) return;
+        shuttingDown = true;
+        clearInterval(stopTimer);
         log(`${signal}: shutting down`);
         responder?.close();
         await Promise.race([
@@ -360,19 +363,17 @@ export async function runLanDaemon(version, lang, env = process.env) {
         process.exit(0);
     };
     const stopFile = join(lanDir(env), "stop-" + process.pid);
-    const started = liveDaemonState(env)?.started_at;
     const stopTimer = setInterval(()=>{
         try {
-            if (readFileSync(stopFile, "utf8") === started) {
+            if (readFileSync(stopFile, "utf8") === startedAt) {
                 unlinkSync(stopFile);
-                clearInterval(stopTimer);
                 void shutdown("local request");
             }
         } catch (e) {
             if (e.code !== "ENOENT") log("failed to read stop request");
         }
     }, 150);
-    process.on("SIGTERM", ()=>void shutdown("sigterm"));
-    process.on("SIGINT", ()=>void shutdown("sigint"));
+    process.once("SIGTERM", ()=>void shutdown("sigterm"));
+    process.once("SIGINT", ()=>void shutdown("sigint"));
     await new Promise(()=>{});
 }

@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
-import { accessSync, constants, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { basename, delimiter, isAbsolute, join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWriteJson } from '../../lib/fs-store.mjs';
-import { assertAllowedExecutable } from '../../lib/identity.mjs';
+import { acquireLock, atomicWriteJson } from '../../lib/fs-store.mjs';
+import { resolveHostBinary } from '../../lib/identity.mjs';
 import { singleLine } from '../../lib/terminal-output.mjs';
 
 const run = promisify(execFile);
@@ -62,35 +62,28 @@ function existingDirectory(dir) {
 }
 
 function safeExecutable(candidate) {
-  if (typeof candidate !== 'string' || !isAbsolute(candidate) || basename(candidate).toLowerCase() !== 'agy') {
-    return null;
-  }
-  try {
-    accessSync(candidate, constants.X_OK);
-    const resolved = realpathSync(candidate);
-    assertAllowedExecutable(resolved);
-    return resolved;
-  } catch {
-    return null;
-  }
+  return candidate ? resolveHostBinary('agy', { override: candidate, returnRealpath: true }) : null;
 }
 
 export function resolveAgyBinary(preferred, env = process.env) {
-  const candidates = [];
-  if (env?.ROOM_AGY_BIN) {
-    candidates.push(env.ROOM_AGY_BIN);
-  } else {
-    if (preferred) candidates.push(preferred);
-    if (env?.ANTIGRAVITY_AGENTAPI_EXE) candidates.push(env.ANTIGRAVITY_AGENTAPI_EXE);
-    for (const dir of (env?.PATH || '').split(delimiter).filter(isAbsolute)) {
-      candidates.push(join(dir, 'agy'));
-    }
+  return resolveHostBinary('agy', {
+    override: env?.ROOM_AGY_BIN || undefined,
+    extraPaths: [preferred, env?.ANTIGRAVITY_AGENTAPI_EXE],
+    env,
+    returnRealpath: true
+  });
+}
+
+function updateEndpoints(home, env, mutate) {
+  const unlock = acquireLock(agyEndpointsPath(home) + '.lock', env);
+  try {
+    const endpoints = readEndpoints(home);
+    const changed = mutate(endpoints);
+    if (changed) writeEndpoints(home, endpoints);
+    return changed;
+  } finally {
+    unlock();
   }
-  for (const candidate of candidates) {
-    const valid = safeExecutable(candidate);
-    if (valid) return valid;
-  }
-  return null;
 }
 
 export function registerAntigravityEndpoint(session, home, env = process.env, cwd = process.cwd()) {
@@ -106,37 +99,38 @@ export function registerAntigravityEndpoint(session, home, env = process.env, cw
   const key = 'antigravity:' + id;
   const exe = safeExecutable(env?.ANTIGRAVITY_AGENTAPI_EXE);
   const validCwd = existingDirectory(cwd);
-  const endpoints = readEndpoints(home);
-  const prev = endpoints[key];
-  const next = {
-    lsAddress: ls.raw,
-    csrfToken,
-    exe: exe || prev?.exe || null,
-    cwd: validCwd || prev?.cwd || null,
-    updatedAt: Date.now()
-  };
-  if (
-    prev &&
-    prev.lsAddress === next.lsAddress &&
-    prev.csrfToken === next.csrfToken &&
-    prev.exe === next.exe &&
-    prev.cwd === next.cwd
-  ) {
+  updateEndpoints(home, env, (endpoints) => {
+    const prev = endpoints[key];
+    const next = {
+      lsAddress: ls.raw,
+      csrfToken,
+      exe: exe || prev?.exe || null,
+      cwd: validCwd || prev?.cwd || null,
+      updatedAt: Date.now()
+    };
+    if (
+      prev &&
+      prev.lsAddress === next.lsAddress &&
+      prev.csrfToken === next.csrfToken &&
+      prev.exe === next.exe &&
+      prev.cwd === next.cwd
+    ) {
+      return false;
+    }
+    endpoints[key] = next;
     return true;
-  }
-  endpoints[key] = next;
-  writeEndpoints(home, endpoints);
+  });
   return true;
 }
 
-export function removeAntigravityEndpoint(session, home) {
+export function removeAntigravityEndpoint(session, home, env = process.env) {
   if (typeof session !== 'string' || !session.startsWith('antigravity:')) return false;
   const key = 'antigravity:' + session.slice('antigravity:'.length).toLowerCase();
-  const endpoints = readEndpoints(home);
-  if (!Object.hasOwn(endpoints, key)) return false;
-  delete endpoints[key];
-  writeEndpoints(home, endpoints);
-  return true;
+  return updateEndpoints(home, env, (endpoints) => {
+    if (!Object.hasOwn(endpoints, key)) return false;
+    delete endpoints[key];
+    return true;
+  });
 }
 
 function probeLoopback(lsAddress, timeoutMs = PROBE_TIMEOUT_MS) {
@@ -158,41 +152,51 @@ function probeLoopback(lsAddress, timeoutMs = PROBE_TIMEOUT_MS) {
   });
 }
 
-export async function discoverAntigravitySessions({ home } = {}) {
+export async function discoverAntigravitySessions({ home, env = process.env } = {}) {
   if (!home) return [];
-  const endpoints = readEndpoints(home);
-  const entries = Object.entries(endpoints);
+  const snapshot = readEndpoints(home);
+  const entries = Object.entries(snapshot);
   if (!entries.length) return [];
 
-  const alive = [];
-  let pruned = false;
-  for (const [key, entry] of entries) {
-    if (!key.startsWith('antigravity:')) continue;
-    const id = key.slice('antigravity:'.length).toLowerCase();
-    if (!UUID_RE.test(id) || !entry || typeof entry !== 'object') {
-      delete endpoints[key];
-      pruned = true;
-      continue;
-    }
-    const ok = await probeLoopback(entry.lsAddress);
-    if (!ok) {
-      delete endpoints[key];
-      pruned = true;
-      continue;
-    }
-    alive.push({
-      host: 'antigravity',
-      id,
-      status: 'available',
-      cwd: existingDirectory(entry.cwd)
-    });
-  }
-  if (pruned) {
+  const stale = new Map();
+  const probed = await Promise.all(
+    entries.map(async ([key, entry]) => {
+      if (!key.startsWith('antigravity:')) return null;
+      const id = key.slice('antigravity:'.length).toLowerCase();
+      if (!UUID_RE.test(id) || !entry || typeof entry !== 'object') {
+        stale.set(key, null);
+        return null;
+      }
+      const ok = await probeLoopback(entry.lsAddress);
+      if (!ok) {
+        stale.set(key, entry.lsAddress);
+        return null;
+      }
+      return {
+        host: 'antigravity',
+        id,
+        status: 'available',
+        cwd: existingDirectory(entry.cwd)
+      };
+    })
+  );
+  if (stale.size) {
     try {
-      writeEndpoints(home, endpoints);
+      updateEndpoints(home, env, (current) => {
+        let changed = false;
+        for (const [key, deadAddr] of stale) {
+          if (!Object.hasOwn(current, key)) continue;
+          // Only prune if a live window did not re-register a newer address during probing.
+          if (deadAddr === null || current[key]?.lsAddress === deadAddr) {
+            delete current[key];
+            changed = true;
+          }
+        }
+        return changed;
+      });
     } catch {}
   }
-  return alive;
+  return probed.filter(Boolean);
 }
 
 function parseAgentApiJson(stdout) {
@@ -207,7 +211,7 @@ function parseAgentApiJson(stdout) {
 }
 
 function isConnectionRefusedError(text) {
-  return /connection refused|ECONNREFUSED|Unavailable|error while dialing|connect: operation not permitted/i.test(String(text ?? ''));
+  return /connection refused|ECONNREFUSED|error while dialing|connect: operation not permitted/i.test(String(text ?? ''));
 }
 
 export async function deliverAntigravity(message, options = {}) {

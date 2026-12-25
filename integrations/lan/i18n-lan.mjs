@@ -81,7 +81,6 @@ Trust: ${i.terms}. This invitation expires in ${i.minutes} min.
             rejected: "the other side refused (the check codes did not match?)",
             timeout: "nobody confirmed in time — ask them to confirm, then run the same command again",
             cancelled: "the other side cancelled the invitation",
-            "old-peer": "the other side runs an older room — ask them to upgrade (`room upgrade`), or use `room lan pair --code` there",
             "not-found": "no machine with that key answered — check the --addr in the text, and that `room lan up` runs there",
             self: "that pairing text came from this machine"
         })[code] ?? null,
@@ -195,7 +194,6 @@ const zh = {
             rejected: "对方拒绝了（核对码对不上？）",
             timeout: "对方没有及时确认——让对方确认后，再跑一次同一条命令",
             cancelled: "对方取消了邀请",
-            "old-peer": "对方的 room 版本太旧——请对方升级（`room upgrade`），或在对方那边用 `room lan pair --code`",
             "not-found": "没有找到这个公钥的机器——检查文字里的 --addr，以及对方是否在跑 `room lan up`",
             self: "这段配对文字就是本机发出的"
         })[code] ?? null,

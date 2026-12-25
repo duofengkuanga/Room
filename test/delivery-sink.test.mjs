@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DELIVERY_EXIT,
-  bufferedSink,
+  aggregateDeliveryOutcome,
   classifyDeliveryExit,
-  collectingSink
+  wakeState
 } from '../lib/delivery-sink.mjs';
 import { MAX_ENVELOPE_BYTES, envelope, neutralizeWakeBody } from '../lib/delivery.mjs';
 
@@ -21,28 +21,16 @@ test('classifyDeliveryExit maps delivery outcomes to strict 4-level exit codes',
   assert.equal(classifyDeliveryExit('unexpected_state'), DELIVERY_EXIT.UNKNOWN_OUTCOME);
 });
 
-test('collectingSink aggregates worst outcome and bufferedSink preserves insertion order', () => {
-  const sink = collectingSink();
-  const buffered = bufferedSink(sink);
-  buffered.record(2, { to: 'c:3', delivery: 'skipped' });
-  buffered.record(0, { to: 'a:1', delivery: 'queued' });
-  buffered.record(1, { to: 'b:2', delivery: 'unknown' });
-  buffered.flush();
+test('aggregateDeliveryOutcome prioritizes worst delivery outcome and handles quiet sends', () => {
+  assert.equal(aggregateDeliveryOutcome(['skipped', 'queued', 'unknown']), 'unknown');
+  assert.equal(wakeState(aggregateDeliveryOutcome(['skipped', 'queued', 'unknown'])), 'unknown');
+  assert.equal(classifyDeliveryExit(aggregateDeliveryOutcome(['skipped', 'queued', 'unknown'])), DELIVERY_EXIT.UNKNOWN_OUTCOME);
 
-  assert.deepEqual(sink.entries().map(e => e.to), ['a:1', 'b:2', 'c:3']);
-  assert.equal(sink.outcome(), 'unknown');
-  assert.equal(sink.wake(), 'unknown');
-  assert.equal(sink.exitCode(), DELIVERY_EXIT.UNKNOWN_OUTCOME);
+  assert.equal(aggregateDeliveryOutcome(['skipped', 'queued'], true), 'skipped');
+  assert.equal(classifyDeliveryExit(aggregateDeliveryOutcome(['skipped', 'queued'], true)), DELIVERY_EXIT.OK);
 
-  const quietSink = collectingSink({ quiet: true });
-  quietSink.record({ to: 'a:1', delivery: 'skipped' });
-  quietSink.record({ to: 'b:2', delivery: 'queued' });
-  assert.equal(quietSink.outcome(), 'skipped');
-  assert.equal(quietSink.exitCode(), DELIVERY_EXIT.OK);
-
-  quietSink.record({ to: 'c:3', delivery: 'unavailable' });
-  assert.equal(quietSink.outcome(), 'unavailable');
-  assert.equal(quietSink.exitCode(), DELIVERY_EXIT.WAKE_FAILED);
+  assert.equal(aggregateDeliveryOutcome(['skipped', 'queued', 'unavailable'], true), 'unavailable');
+  assert.equal(classifyDeliveryExit(aggregateDeliveryOutcome(['skipped', 'queued', 'unavailable'], true)), DELIVERY_EXIT.WAKE_FAILED);
 });
 
 test('neutralizeWakeBody escapes protocol XML tags without mangling normal HTML or code', () => {

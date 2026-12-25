@@ -1,21 +1,19 @@
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { basename } from 'node:path';
 import { outputMode } from '../../lib/terminal-output.mjs';
 import { Room } from '../../lib/room.mjs';
-import { wakeState } from '../../lib/channels.mjs';
 import { committedReceipt, REMOTE_RECEIPT_PREFIX, remoteResult } from '../../lib/delivery-sink.mjs';
-import { assertAllowedHost, assertAllowedRuntime } from '../../lib/identity.mjs';
+import { assertAllowedHost, assertAllowedRuntime, isStandaloneRuntime } from '../../lib/identity.mjs';
 import { version } from '../../lib/maintenance.mjs';
 import { cmdLan, lanWhoJson } from './lan-cli.mjs';
-import { connectPeer, remoteWho } from './lan-client.mjs';
-import { findPeer, loadOrCreateIdentity, peerActive } from './lan-store.mjs';
+import { connectPeer, LAN_REQUEST_TIMEOUT_MS, remoteWho } from './lan-client.mjs';
+import { findPeer, FINGERPRINT_RE, loadOrCreateIdentity, peerActive } from './lan-store.mjs';
 import { localEndpoint } from './bridge.mjs';
 import { lanMessages } from './i18n-lan.mjs';
 import { LAN_DAEMON_COMMAND, runLanDaemon } from './lan-daemon.mjs';
 
 const runner = fileURLToPath(new URL('./runner.mjs', import.meta.url));
-export { lanWhoJson, lanWhoJson as remoteRoster };
+export { lanWhoJson as remoteRoster };
 
 export async function lanCommand(argv) {
   assertAllowedRuntime();
@@ -30,8 +28,7 @@ export async function lanCommand(argv) {
     console.log(values.json ? JSON.stringify({usage}) : usage);
     return;
   }
-  const standalone = Boolean(process.versions.bun && process.env.ROOM_STANDALONE === '1' &&
-    basename(process.execPath).toLowerCase() !== 'bun');
+  const standalone = isStandaloneRuntime();
   const mode = outputMode(values);
   const human = mode === 'human';
   try {
@@ -46,9 +43,6 @@ function split(target) {
   if (at < 1 || at === target.length - 1) throw new Error('Expected host:session@paired-peer.');
   return { to: target.slice(0, at), peer: target.slice(at + 1).toLowerCase() };
 }
-
-const receiptPrefix = REMOTE_RECEIPT_PREFIX;
-export { remoteResult };
 
 function conflict(prior) {
   const existing = prior.recipient.startsWith('lan:') ? remoteResult(prior) : { ...prior, stored:true };
@@ -70,7 +64,7 @@ export async function remoteDm(room, target, body, { id, noWake = false, batchIt
   const peer = findPeer(query, env);
   localEndpoint(room.session);
   if (prior && !matches(prior, body, noWake, batchItems)) return conflict(prior);
-  const fingerprint = peer?.fingerprint ?? (/^[a-z2-7]{52}$/.test(query) ? query : null);
+  const fingerprint = peer?.fingerprint ?? (FINGERPRINT_RE.test(query) ? query : null);
   if (prior && split(prior.recipient.slice(4)).peer !== fingerprint) return conflict(prior);
   if (!prior && (!peer || !peerActive(peer))) throw new Error('An active paired peer is required.');
   if (typeof body !== 'string' || !body.trim() || Buffer.byteLength(body) > 100000) throw new Error('Invalid LAN message text.');
@@ -128,7 +122,7 @@ export async function deliverRemote(message, { noWake = false, home } = {}) {
   try {
     conn.channel.send({ op: noWake ? 'dm-quiet' : 'dm', id: message.id, from: message.sender,
       to, body: message.body, reply_to: message.reply_to });
-    const result = await conn.channel.receive(45000);
+    const result = await conn.channel.receive(LAN_REQUEST_TIMEOUT_MS);
     if (result?.ok === false && (result.stored === undefined || result.stored === false)) {
       return { delivery: 'unavailable', detail: 'Remote request refused.' };
     }
@@ -137,7 +131,7 @@ export async function deliverRemote(message, { noWake = false, home } = {}) {
       return { delivery: 'unknown', detail: 'Remote commit unknown; do not resend.' };
     }
     return { delivery: result.delivery === 'stored' ? 'submitted' : result.delivery,
-      detail: receiptPrefix + JSON.stringify({delivery:result.delivery, channel:result.channel, seq:result.seq}) };
+      detail: REMOTE_RECEIPT_PREFIX + JSON.stringify({delivery:result.delivery, channel:result.channel, seq:result.seq}) };
   } catch { return { delivery: 'unknown', detail: 'Remote commit unknown; do not resend.' }; }
   finally { conn.channel.destroy(); }
 }

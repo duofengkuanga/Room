@@ -12,13 +12,13 @@ import { stripHostSessionEnv } from '../lib/identity.mjs';
 const cli = fileURLToPath(new URL('../bin/room.mjs', import.meta.url));
 const tty = '--import=data:text/javascript,' + encodeURIComponent("Object.defineProperty(process.stdout, 'isTTY', {value:true})");
 
-test('host CLI reports can be read in a terminal while hooks and explicit JSON retain machine results', t => {
+test('host CLI reports can be read in a terminal while explicit JSON retains machine results', t => {
   const dir = mkdtempSync(join(tmpdir(), 'room-host-output-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const env = stripHostSessionEnv(process.env, {HOME:dir, ROOM_HOME:dir, ROOM_LANG:'zh', ROOM_SESSION:'sample:peer',
     ROOM_CMUX_BIN:join(dir, 'absent'), CMUX_SURFACE_ID:'12345678-aaaa-4bbb-8ddd-123456789abc'});
-  const run = (args, {terminal = false, input} = {}) => execFileSync(process.execPath,
-    [...(terminal ? [tty] : []), cli, ...args], {cwd:dir, env, input, encoding:'utf8'}).trim();
+  const run = (args, {terminal = false} = {}) => execFileSync(process.execPath,
+    [...(terminal ? [tty] : []), cli, ...args], {cwd:dir, env, encoding:'utf8'}).trim();
 
   const agy = ['agy', 'status'];
   assert.deepEqual(JSON.parse(run(agy)), {target:'agy:receiver', running:false});

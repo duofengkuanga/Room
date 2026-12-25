@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
-import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
+import { lstatSync, mkdirSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { transaction } from '../../lib/sqlite.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,7 +12,7 @@ import { outputMode, singleLine } from '../../lib/terminal-output.mjs';
 import { Room } from '../../lib/room.mjs';
 import { envelope } from '../../lib/delivery.mjs';
 import { atomicWriteFile } from '../../lib/fs-store.mjs';
-import { assertAllowedExecutable, assertAllowedRuntime, stripHostSessionEnv } from '../../lib/identity.mjs';
+import { assertAllowedRuntime, resolveHostBinary, stripHostSessionEnv } from '../../lib/identity.mjs';
 import { processOwnsLease, processIdentity } from '../../lib/process-owner.mjs';
 
 const self = fileURLToPath(import.meta.url);
@@ -21,16 +21,9 @@ const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const MAX_REPLY_ATTEMPTS = 5;
 
 function executable() {
-  const paths = process.env.ROOM_AGY_BIN ? [process.env.ROOM_AGY_BIN] :
-    (process.env.PATH || '').split(delimiter).filter(isAbsolute).map(dir => join(dir, 'agy'));
-  for (const path of paths) {
-    if (!isAbsolute(path) || basename(path).toLowerCase() !== 'agy') continue;
-    try { accessSync(path, constants.X_OK); } catch { continue; }
-    const resolved = realpathSync(path);
-    assertAllowedExecutable(resolved);
-    return resolved;
-  }
-  throw new Error('A local agy executable is required to start the receiver.');
+  const resolved = resolveHostBinary('agy', { override: process.env.ROOM_AGY_BIN || undefined, returnRealpath: true });
+  if (!resolved) throw new Error('A local agy executable is required to start the receiver.');
+  return resolved;
 }
 
 function database(directory) {

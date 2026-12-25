@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { currentSession, assertAllowedHost, assertAllowedRuntime } from '../lib/identity.mjs';
 import { formatActivity, formatHistory, formatIdentity, formatIdleNotice, formatPeers, formatRoster } from '../lib/session-output.mjs';
@@ -54,6 +54,7 @@ function exact(args, n) {
   if (args.length !== n) throw new Error(usage);
 }
 function requireRoomRuntime() {
+  if (process.versions.bun) return;
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major < 22 || (major === 22 && minor < 19)) throw new Error('Room requires Node.js 22.19 or later.');
 }
@@ -176,7 +177,7 @@ async function main() {
   if (command === 'doctor') {
     exact(args, 0);
     const home = process.env.ROOM_HOME || join(homedir(), '.room');
-    const prePerm = v.fix ? checkPermissionsAt(home, true) : null;
+    const prePerm = v.fix && isAbsolute(home) ? checkPermissionsAt(home, true) : null;
     const { Room } = await import('../lib/room.mjs');
     let report;
     let room;
@@ -194,8 +195,8 @@ async function main() {
     return console.log(formatDoctor(report));
   }
   const { Room } = await import('../lib/room.mjs');
-  const { batchBody, wakeState } = await import('../lib/channels.mjs');
-  const { classifyDeliveryExit } = await import('../lib/delivery-sink.mjs');
+  const { batchBody } = await import('../lib/channels.mjs');
+  const { classifyDeliveryExit, wakeState } = await import('../lib/delivery-sink.mjs');
   const messages = human && ['send', 'dm', 'reply', 'take', 'read', 'inbox', 'watch', 'wait', 'stats'].includes(command)
     ? await import('../lib/message-output.mjs') : null;
   const session = source(v.as);
@@ -322,7 +323,7 @@ async function main() {
     let [target, ...parts] = args;
     if (target.startsWith('surface:')) {
       const { resolveCmuxTarget } = await import('../integrations/hosts/cmux.mjs');
-      target = await resolveCmuxTarget(target);
+      target = resolveCmuxTarget(target);
       if (!target) throw new Error('Unregistered cmux surface.');
     }
     const batch = v.batch ? batchBody(v.batch) : null;

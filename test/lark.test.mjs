@@ -14,7 +14,6 @@ import {
   MAX_ATTEMPTS,
   isExternalChatError,
   larkHookContext,
-  larkNote,
   pollOnce,
   readState,
   registerWatch,
@@ -688,4 +687,45 @@ test('serve auto-reacts with OnIt emoji on delivered messages and respects ROOM_
   await run(process.execPath, [cli, 'lark', 'serve', '--once'], { env: cliEnv2 });
   const calls2 = readFileSync(callsLog2, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(calls2.filter((c) => c.slice(0, 3).join(' ') === 'im reactions create').length, 0);
+});
+
+test('pollOnce treats deliver timeout as unknown without retrying or stamping ack reaction', async t => {
+  const env = makeTempEnv(t);
+  const now = 1_700_000_000_000;
+  registerWatch({ id: 'om_root', chat: 'oc_1', as: 'user', owner: 'sample:worker', position: 1, ttlMs: LARK_DEFAULT_TTL_MS }, env, now);
+  updateState(env, (s) => {
+    s.watches[0].p2p = true;
+  });
+  let deliveries = 0;
+  let reacts = 0;
+  const runFake = async () => ({
+    code: 0,
+    stderr: '',
+    stdout: JSON.stringify({
+      ok: true,
+      data: {
+        has_more: false,
+        messages: [{ message_id: 'om_timeout_1', message_position: 2, sender: { id: 'ou_other', name: 'Alice' }, content: 'hi' }]
+      }
+    })
+  });
+  const report1 = await pollOnce({
+    env,
+    run: runFake,
+    deliver: async () => {
+      deliveries++;
+      return 'timeout';
+    },
+    react: async () => {
+      reacts++;
+    },
+    now: () => now + 1000,
+    log: () => {},
+    selfIds: { user: 'ou_me' }
+  });
+  assert.equal(deliveries, 1);
+  assert.equal(report1.delivered, 0);
+  assert.equal(report1.failed, 1);
+  assert.equal(reacts, 0);
+  assert.ok(readState(env).handled.includes('om_timeout_1'));
 });

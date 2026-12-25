@@ -1,5 +1,6 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
 import { address as roomAddress } from "../../lib/identity.mjs";
+import { singleLine } from "../../lib/terminal-output.mjs";
 import { base32, decodePairingCode, LanProtocolError } from "./lan-crypto.mjs";
 import { scanLan } from "./lan-discovery.mjs";
 import { liveDaemonState, loadLanConfig, notePeerAddress, PAIR_REQUEST_WAIT_MS, trustPeer } from "./lan-store.mjs";
@@ -164,13 +165,13 @@ export async function pairByRequest(target, identity, options, env = process.env
         name: loadLanConfig(env).name
     }, PAIR_REQUEST_WAIT_MS + 15_000);
     if (reply.ok !== true) {
-        const code = reply.error === "unpaired" ? "old-peer" : typeof reply.error === "string" && /^[a-z-]{1,32}$/.test(reply.error) ? reply.error : "failed";
+        const code = typeof reply.error === "string" && /^[a-z-]{1,32}$/.test(reply.error) ? reply.error : "failed";
         throw new LanClientError(code, `pairing refused: ${code}`);
     }
     return savePairedPeer(hit, reply, options.label, env);
 }
-export function cleanText(value, max) {
-    return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, max);
+function cleanText(value, max) {
+    return singleLine(value).slice(0, max);
 }
 export async function remoteWho(peer, identity, env = process.env) {
     const conn = await connectPeer(peer, identity, env, {

@@ -1,11 +1,12 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
 import { spawn } from "node:child_process";
-import { readFileSync } from 'node:fs';
+import { readFileSync, unlinkSync } from 'node:fs';
 import { join } from "node:path";
 import { atomicWriteFile } from "../../lib/fs-store.mjs";
+import { stripHostSessionEnv } from "../../lib/identity.mjs";
 import { lanMessages } from "./i18n-lan.mjs";
 import { encodePairingCode, fingerprintDigest, formatSas, shortFingerprint } from "./lan-crypto.mjs";
-import { LAN_DAEMON_COMMAND, LAN_DAEMON_ENV_STRIP } from "./lan-daemon.mjs";
+import { LAN_DAEMON_COMMAND } from "./lan-daemon.mjs";
 import { autostartPlan, autostartState, disableAutostart, enableAutostart } from "./lan-autostart.mjs";
 import { localIpv4Addresses, scanLan } from "./lan-discovery.mjs";
 import { formatHostPort } from './lan-wire.mjs';
@@ -137,10 +138,7 @@ async function lanUp(ctx) {
     if (ctx.flags.has("discover")) config.discover = true;
     saveLanConfig(config);
     const id = identity(ctx);
-    const env = {
-        ...process.env
-    };
-    for (const key of LAN_DAEMON_ENV_STRIP)delete env[key];
+    const env = stripHostSessionEnv(process.env);
     if (ctx.standalone) delete env.BUN_BE_BUN;
     const [cmd, ...args] = ctx.selfCommand;
     const child = spawn(cmd, [
@@ -174,14 +172,19 @@ async function lanDown(ctx) {
     if (state === null) {
         return report(ctx, {running:false, stopped:false}, L.downNotRunning);
     }
-    atomicWriteFile(join(lanDir(), "stop-" + state.pid), state.started_at, {
+    const stopFile = join(lanDir(), "stop-" + state.pid);
+    atomicWriteFile(stopFile, state.started_at, {
         mode: 0o600
     });
-    const deadline = Date.now() + 3000;
-    while(Date.now() < deadline && liveDaemonState() !== null){
-        await new Promise((resolve)=>setTimeout(resolve, 100));
+    try {
+        const deadline = Date.now() + 3000;
+        while(Date.now() < deadline && liveDaemonState() !== null){
+            await new Promise((resolve)=>setTimeout(resolve, 100));
+        }
+        if (liveDaemonState() !== null) ctx.fail("Room LAN daemon did not stop.");
+    } finally {
+        try { unlinkSync(stopFile); } catch {}
     }
-    if (liveDaemonState() !== null) ctx.fail("Room LAN daemon did not stop.");
     report(ctx, {running:false, stopped:true, pid:state.pid}, L.downDone(state.pid));
 }
 function lanStatus(ctx) {
@@ -236,7 +239,9 @@ function lanStatus(ctx) {
     if (inactive > 0) line(L.statusInactivePeers(inactive));
     if (offers.length > 0) line(L.statusOffers(offers.length));
     const plan = autostartPlan(process.platform, ctx.selfCommand);
-    line(L.statusAutostart(autostartState(plan)));
+    let autostart = 'off';
+    try { autostart = autostartState(plan); } catch {}
+    line(L.statusAutostart(autostart));
 }
 function lanPeers(ctx) {
     const L = lanMessages(ctx.lang);
@@ -402,9 +407,12 @@ function askYesNo(question, stream) {
         if (done) return;
         done = true;
         process.stdin.off("data", onData);
+        process.stdin.off("end", onEnd);
+        process.stdin.off("close", onEnd);
         process.stdin.pause();
         settle(value);
     };
+    const onEnd = ()=>finish(false);
     const onData = (chunk)=>{
         buffer += chunk.toString();
         const nl = buffer.indexOf("\n");
@@ -413,6 +421,8 @@ function askYesNo(question, stream) {
     stream.write(question);
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", onData);
+    process.stdin.once("end", onEnd);
+    process.stdin.once("close", onEnd);
     process.stdin.resume();
     return {
         answer,

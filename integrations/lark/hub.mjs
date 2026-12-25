@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, isAbsolute, join } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import {
@@ -14,7 +14,7 @@ import {
   resolveIntervention,
   setAwayMode
 } from '../../lib/gate.mjs';
-import { assertAllowedExecutable, stripHostSessionEnv } from '../../lib/identity.mjs';
+import { resolveHostBinary, stripHostSessionEnv } from '../../lib/identity.mjs';
 import { Room } from '../../lib/room.mjs';
 import { singleLine } from '../../lib/terminal-output.mjs';
 import {
@@ -329,6 +329,24 @@ export function fingerprintItems(items) {
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
 }
 
+async function patchCardMessage(run, messageId, card) {
+  return parseLarkJson(
+    await run([
+      'im',
+      'messages',
+      'patch',
+      '--as',
+      'bot',
+      '--params',
+      JSON.stringify({ message_id: messageId }),
+      '--data',
+      JSON.stringify({ content: JSON.stringify(card) }),
+      '--format',
+      'json'
+    ])
+  );
+}
+
 export async function syncApprovalCard(deps, options = {}) {
   const { env, run, now = () => Date.now(), log = () => {} } = deps;
   const h = hubState(readState(env));
@@ -340,21 +358,7 @@ export async function syncApprovalCard(deps, options = {}) {
   if (items.length === 0) {
     if (!h.cardMessageId) return { action: 'idle' };
     const cleared = buildApprovalCard([], { profile, lastSummary: options.lastSummary });
-    const patchRes = parseLarkJson(
-      await run([
-        'im',
-        'messages',
-        'patch',
-        '--as',
-        'bot',
-        '--params',
-        JSON.stringify({ message_id: h.cardMessageId }),
-        '--data',
-        JSON.stringify({ content: JSON.stringify(cleared) }),
-        '--format',
-        'json'
-      ])
-    );
+    const patchRes = await patchCardMessage(run, h.cardMessageId, cleared);
     if (!patchRes.ok) {
       log('hub: patch cleared card failed: ' + (patchRes.error?.message || patchRes.error?.type));
     }
@@ -368,21 +372,7 @@ export async function syncApprovalCard(deps, options = {}) {
 
   if (canPatch) {
     if (h.cardFingerprint === fp && !options.force) return { action: 'unchanged' };
-    const patchRes = parseLarkJson(
-      await run([
-        'im',
-        'messages',
-        'patch',
-        '--as',
-        'bot',
-        '--params',
-        JSON.stringify({ message_id: h.cardMessageId }),
-        '--data',
-        JSON.stringify({ content: JSON.stringify(card) }),
-        '--format',
-        'json'
-      ])
-    );
+    const patchRes = await patchCardMessage(run, h.cardMessageId, card);
     if (patchRes.ok) {
       configureHub({ cardFingerprint: fp }, env);
       return { action: 'patched', messageId: h.cardMessageId, count: items.length };
@@ -391,19 +381,7 @@ export async function syncApprovalCard(deps, options = {}) {
   } else if (h.cardMessageId) {
     // Roll over active card older than 13 days before Feishu's 14-day patch limit
     const migrated = buildApprovalCard([], { profile, migrated: true });
-    await run([
-      'im',
-      'messages',
-      'patch',
-      '--as',
-      'bot',
-      '--params',
-      JSON.stringify({ message_id: h.cardMessageId }),
-      '--data',
-      JSON.stringify({ content: JSON.stringify(migrated) }),
-      '--format',
-      'json'
-    ]).catch(() => {});
+    await patchCardMessage(run, h.cardMessageId, migrated).catch(() => {});
   }
 
   const sendRes = parseLarkJson(
@@ -591,24 +569,7 @@ export function resolveHubTarget(target, env = process.env) {
 }
 
 export function findAgyBinary(env = process.env) {
-  const paths = env?.ROOM_AGY_BIN
-    ? [env.ROOM_AGY_BIN]
-    : (env?.PATH || '')
-        .split(delimiter)
-        .filter(isAbsolute)
-        .map((dir) => join(dir, 'agy'));
-  for (const candidate of paths) {
-    if (!isAbsolute(candidate) || basename(candidate).toLowerCase() !== 'agy') continue;
-    try {
-      accessSync(candidate, constants.X_OK);
-    } catch {
-      continue;
-    }
-    const resolved = realpathSync(candidate);
-    assertAllowedExecutable(resolved);
-    return resolved;
-  }
-  return null;
+  return resolveHostBinary('agy', { override: env?.ROOM_AGY_BIN || undefined, env, returnRealpath: true });
 }
 
 function formatDeniedActions(denied) {
@@ -826,7 +787,7 @@ export async function syncHubReplies(deps) {
     const rows = db
       .prepare("SELECT id, sender, reply_to, body FROM messages WHERE recipient = ? AND reply_to IS NOT NULL AND delivery = 'stored' ORDER BY rowid ASC")
       .all(`bridge:${LARK_SENDER}`);
-    const claimStmt = db.prepare("UPDATE messages SET delivery = 'submitted', detail = 'Forwarded to Lark Bot hub.' WHERE id = ? AND delivery = 'stored'");
+    const claimStmt = db.prepare("UPDATE messages SET delivery = 'unknown', detail = 'Forwarding to Lark Bot hub.' WHERE id = ? AND delivery = 'stored'");
     for (const row of rows) {
       if (!byId.has(row.reply_to)) continue;
       if (claimStmt.run(row.id).changes === 1) {
@@ -841,19 +802,46 @@ export async function syncHubReplies(deps) {
   }
 
   let forwarded = 0;
+  const completedDemands = new Set();
+  const submittedIds = [];
   for (const reply of claimed) {
     const body = String(reply.body ?? '').trim();
-    if (!body) continue;
+    if (!body) {
+      submittedIds.push(reply.id);
+      completedDemands.add(reply.reply_to);
+      continue;
+    }
     const sent = await sendBotLongText(run, h.ownerOpenId, body).catch((error) => ({
       ok: false,
       error: { message: error?.message || String(error) }
     }));
     if (sent.ok) {
       forwarded++;
+      submittedIds.push(reply.id);
+      completedDemands.add(reply.reply_to);
       log(`hub: forwarded Room reply ${reply.id} (for ${reply.reply_to}) to Lark`);
     } else {
       log(`hub: failed forwarding Room reply ${reply.id}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
     }
+  }
+  if (submittedIds.length) {
+    try {
+      const doneRoom = new Room(`bridge:${LARK_SENDER}`, env?.ROOM_HOME);
+      try {
+        const stmt = doneRoom.catalog.db.prepare(
+          "UPDATE messages SET delivery = 'submitted', detail = 'Forwarded to Lark Bot hub.' WHERE id = ? AND delivery = 'unknown'"
+        );
+        for (const id of submittedIds) stmt.run(id);
+      } finally {
+        doneRoom.close();
+      }
+    } catch {}
+  }
+  if (completedDemands.size) {
+    updateState(env, (state) => {
+      const cur = hubState(state);
+      cur.pendingDemands = cur.pendingDemands.filter((d) => !completedDemands.has(d.id));
+    });
   }
   return { forwarded };
 }
@@ -898,9 +886,7 @@ export async function handleBotMessage(event, deps) {
       custom.item.kind === 'approval'
         ? /^(?:允许|同意|通过|ok|yes|allow|y)(?:$|[\s,，:：。.!！])/i.test(custom.text)
           ? 'allow'
-          : /^(?:拒绝|不同意|取消|no|deny|n)(?:$|[\s,，:：。.!！])/i.test(custom.text)
-            ? 'deny'
-            : 'deny'
+          : 'deny'
         : 'answer';
     const resolved = resolveIntervention(
       custom.item.id,
@@ -1001,6 +987,18 @@ export async function handleBotMessage(event, deps) {
     await sendBotText(run, h.ownerOpenId, `已派发给 ${singleLine(route.target)}${suffix}`).catch(() => {});
     log(`hub: dispatched demand ${event.message_id} -> ${route.target} (exit ${delivery.code}, wake ${String(delivery.wake ?? 'unknown')})`);
     return { handled: 'demand', target: route.target, code: delivery.code, wake: delivery.wake, id: delivery.id };
+  }
+  if (delivery.code === 3) {
+    if (delivery.id) {
+      recordPendingDemand(delivery.id, route.target, env, deps.now ? deps.now() : Date.now());
+    }
+    await sendBotText(
+      run,
+      h.ownerOpenId,
+      `发往 ${singleLine(route.target)} 的消息已保存但投递结果未知（退出码 3），请先用 room who / room inbox 核查，勿重复发送。`
+    ).catch(() => {});
+    log(`hub: demand ${event.message_id} -> ${route.target} stored with unknown wake (exit 3)`);
+    return { handled: 'demand-unknown', target: route.target, code: 3, wake: 'unknown', id: delivery.id };
   }
   await sendBotText(run, h.ownerOpenId, `派发给 ${singleLine(route.target)} 失败（退出码 ${String(delivery.code)}），请检查 room who。`).catch(() => {});
   log(`hub: failed demand ${event.message_id} -> ${route.target} (exit ${String(delivery.code)})`);
@@ -1113,16 +1111,24 @@ export function startHubController(deps) {
   spawnConsumer('im.message.receive_v1', (ev) => handleBotMessage(ev, handlerDeps));
   spawnConsumer('card.action.trigger', (ev) => handleCardAction(ev, handlerDeps));
 
+  let syncInFlight = false;
   const periodicSync = async () => {
-    await syncApprovalCard(handlerDeps);
-    await syncHubReplies(handlerDeps);
+    try {
+      await syncApprovalCard(handlerDeps);
+      await syncHubReplies(handlerDeps);
+    } finally {
+      syncInFlight = false;
+    }
+  };
+  const scheduleSync = () => {
+    if (stopped || syncInFlight) return;
+    syncInFlight = true;
+    enqueue(periodicSync);
   };
 
   // Initial sync + periodic check for new room_interventions & Room replies
-  enqueue(periodicSync);
-  const syncTimer = setInterval(() => {
-    if (!stopped) enqueue(periodicSync);
-  }, SYNC_INTERVAL_MS);
+  scheduleSync();
+  const syncTimer = setInterval(scheduleSync, SYNC_INTERVAL_MS);
 
   return {
     stop() {

@@ -11,6 +11,7 @@ import { HOST_SESSION_ENV_KEYS, stripHostSessionEnv } from '../lib/identity.mjs'
 import { registerDeliveryAdapter, unregisterDeliveryAdapter } from '../lib/host-registry.mjs';
 import { doctor } from '../lib/maintenance.mjs';
 import { Room } from '../lib/room.mjs';
+import { transaction } from '../lib/sqlite.mjs';
 import { inspectAgyWorkerLease } from '../integrations/hosts/agy.mjs';
 import { LAN_DAEMON_ENV_STRIP } from '../integrations/lan/lan-daemon.mjs';
 
@@ -287,7 +288,7 @@ test('CLI room doctor --fix recovers loose ROOM_HOME, sqlite, and lan permission
   assert.equal(statSync(lanId).mode & 0o777, 0o600);
 });
 
-test('inspectAgyWorkerLease cleans stale lease only when generation matches and fans out channels via bufferedSink', async t => {
+test('inspectAgyWorkerLease cleans stale lease only when generation matches and preserves multi-recipient channel fan-out order', async t => {
   const home = mkdtempSync(join(tmpdir(), 'room-lease-fanout-'));
   t.after(() => {
     unregisterDeliveryAdapter('fanout-a');
@@ -336,4 +337,26 @@ test('inspectAgyWorkerLease cleans stale lease only when generation matches and 
     a.close();
     b.close();
   }
+});
+
+test('transaction reports rolledBack=true even when SQLite already auto-rolled back before ROLLBACK', () => {
+  let rollbackObserved = null;
+  const fakeDb = {
+    exec(sql) {
+      if (sql === 'COMMIT') throw new Error('database or disk is full');
+      if (sql === 'ROLLBACK') throw new Error('cannot rollback - no transaction is active');
+    }
+  };
+  assert.throws(
+    () =>
+      transaction(
+        fakeDb,
+        () => 'ok',
+        () => (rolledBack) => {
+          rollbackObserved = rolledBack;
+        }
+      ),
+    /database or disk is full/
+  );
+  assert.equal(rollbackObserved, true);
 });

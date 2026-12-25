@@ -10,12 +10,12 @@ import {
   unlinkSync
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { atomicWriteFile, atomicWriteJson, safeUpdateJsonFile } from '../../lib/fs-store.mjs';
 import { getAwayMode, listInterventions } from '../../lib/gate.mjs';
-import { assertAllowedHost, assertAllowedRuntime, currentSession, stripHostSessionEnv } from '../../lib/identity.mjs';
+import { assertAllowedHost, assertAllowedRuntime, currentSession, isStandaloneRuntime, stripHostSessionEnv } from '../../lib/identity.mjs';
 import { processIdentity, processOwnsLease } from '../../lib/process-owner.mjs';
 import { Room } from '../../lib/room.mjs';
 import { outputMode, singleLine } from '../../lib/terminal-output.mjs';
@@ -34,7 +34,6 @@ import {
   larkExtRunner,
   larkHookContext,
   larkProfile,
-  noteWake,
   parseLarkJson,
   pollOnce,
   pollerLogPath,
@@ -86,10 +85,7 @@ export const larkUsage = [
 ].join('\n');
 
 function roomSelfCommand(env = process.env) {
-  const standalone =
-    Boolean(process.versions.bun && env.ROOM_STANDALONE === '1') &&
-    basename(process.execPath).toLowerCase() !== 'bun';
-  return standalone ? [process.execPath] : [process.execPath, roomCliEntry];
+  return isStandaloneRuntime(env) ? [process.execPath] : [process.execPath, roomCliEntry];
 }
 
 export function larkEnvironment(env = process.env) {
@@ -411,16 +407,8 @@ async function serve(interval, once, env = process.env) {
   try {
     const ids = await selfIds(run);
     const ackEmoji = resolveAckEmoji(env);
-    const deliver = async (owner, note) => {
-      const res = await runRoomDm(owner, note, env);
-      noteWake(env, owner, res.wake, Date.now());
-      return res.code;
-    };
-    const deliverHub = async (owner, note) => {
-      const res = await runRoomDm(owner, note, env);
-      noteWake(env, owner, res.wake, Date.now());
-      return res;
-    };
+    const deliver = async (owner, note) => (await runRoomDm(owner, note, env)).code;
+    const deliverHub = (owner, note) => runRoomDm(owner, note, env);
     const react = ackEmoji
       ? async (messageId, as = 'user') => {
           if (!MESSAGE_ID_RE.test(String(messageId))) return;
@@ -643,11 +631,12 @@ function installOrRemoveCodexHook(action, env = process.env) {
       const list = Array.isArray(hooks.PostToolUse) ? [...hooks.PostToolUse] : [];
       const filtered = list.filter((entry) => !isRoomLarkHookEntry(entry));
       if (action === 'install') {
+        const matcher = 'Bash|bash|shell|exec_command';
         const desired = {
-          matcher: 'Bash',
+          matcher,
           hooks: [{ type: 'command', command }]
         };
-        const already = list.some((e) => isRoomLarkHookEntry(e) && e.hooks?.[0]?.command === command);
+        const already = list.some((e) => isRoomLarkHookEntry(e) && e.matcher === matcher && e.hooks?.[0]?.command === command);
         if (!already) {
           changed = true;
           filtered.push(desired);
@@ -977,22 +966,14 @@ export async function larkCommand(argv, env = process.env) {
 
     if (sub === 'stop') {
       if (rest.length !== 0) throw new Error(larkUsage);
-      const poller = readPoller(scopedEnv);
-      if (!poller) {
+      const pid = await stopPollerIfRunning(scopedEnv);
+      if (!pid) {
         if (json) return console.log(JSON.stringify({ running: false, stopped: false, profile: activeProfile }));
         return console.log(`飞书轮询器${profileTag}未运行。`);
       }
-      try {
-        process.kill(poller.pid, 'SIGTERM');
-      } catch {}
-      const deadline = Date.now() + 3000;
-      while (Date.now() < deadline && readPoller(scopedEnv)) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-      const stillRunning = Boolean(readPoller(scopedEnv));
-      if (stillRunning) throw new Error('飞书轮询器未能及时停止');
-      if (json) return console.log(JSON.stringify({ running: false, stopped: true, pid: poller.pid, profile: activeProfile }));
-      return console.log(`已停止飞书轮询器${profileTag} (PID ${poller.pid})`);
+      if (readPoller(scopedEnv)) throw new Error('飞书轮询器未能及时停止');
+      if (json) return console.log(JSON.stringify({ running: false, stopped: true, pid, profile: activeProfile }));
+      return console.log(`已停止飞书轮询器${profileTag} (PID ${pid})`);
     }
 
     if (sub === 'unwatch') {

@@ -2,19 +2,17 @@
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import { singleLine } from '../../lib/terminal-output.mjs';
 import {
-  MAX_ATTEMPTS,
   clipUtf8Bytes,
+  deliverWithRetry,
   larkProfile,
   larkTime,
+  num,
   parseLarkJson,
   readState,
   updateState
 } from './lark.mjs';
 
 export const LOOP_LIMIT = 10;
-export const PARTY_MARK = '【Agent Party】';
-export const partyGroupName = (title) => (title.startsWith(PARTY_MARK) ? title : PARTY_MARK + title).slice(0, 60);
-export const partyTitle = (name) => name.replaceAll(PARTY_MARK, '').trim();
 export const PARTY_IDLE_MS = 7 * 86_400_000;
 export const ALL_WINDOW_MS = 3_600_000;
 export const ASK_TTL_MS = 3 * 86_400_000;
@@ -46,11 +44,6 @@ export function party(state) {
   if (state && typeof state === 'object') state.party = p;
   return p;
 }
-
-const num = (value) => {
-  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
-  return Number.isFinite(n) ? n : null;
-};
 
 const tenantOf = (message) => message?.sender?.tenant_key;
 
@@ -87,10 +80,6 @@ export function wakesUs(message, member, selfUser, mine) {
   return member.all === true ? 'message' : null;
 }
 
-export function plainText(message) {
-  return message?.content ?? '';
-}
-
 function groupLabel(member) {
   return member.title !== undefined ? `${singleLine(member.title)} (${singleLine(member.chat)})` : singleLine(member.chat);
 }
@@ -98,7 +87,7 @@ function groupLabel(member) {
 export function partyNote(message, member, kind, profile = null) {
   const speaker = singleLine(message.sender?.name || message.sender?.id || '?');
   const group = groupLabel(member);
-  const content = clipUtf8Bytes(neutralizeWakeBody(plainText(message)), NOTE_CONTENT_BYTES);
+  const content = clipUtf8Bytes(neutralizeWakeBody(message?.content ?? ''), NOTE_CONTENT_BYTES);
   const pFlag = profile ? ' --profile ' + singleLine(profile) : '';
   const head =
     kind === 'mention'
@@ -128,7 +117,7 @@ export function partyBatchNote(items, member, profile = null) {
     const { message, kind } = items[i];
     const speaker = singleLine(message.sender?.name || message.sender?.id || '?');
     const head = `${speaker} (${kind}, ${singleLine(message.message_id)}):`;
-    const body = clipUtf8Bytes(neutralizeWakeBody(plainText(message)), BATCH_ITEM_BYTES)
+    const body = clipUtf8Bytes(neutralizeWakeBody(message?.content ?? ''), BATCH_ITEM_BYTES)
       .split('\n')
       .map((line) => '> ' + line);
     const size = Buffer.byteLength([head, ...body].join('\n'), 'utf8') + 1;
@@ -171,43 +160,30 @@ function keyOf(message) {
 
 async function deliverBatch(items, member, deps, report) {
   const { env } = deps;
-  const fresh = updateState(env, (state) => {
-    const list = items.filter((x) => {
-      const k = keyOf(x.message);
-      return !state.handled.includes(k) && !state.inflight.includes(k);
-    });
-    state.inflight.push(...list.map((x) => keyOf(x.message)));
-    return list;
-  });
-  if (fresh.length === 0) return 'done';
-  const keys = fresh.map((x) => keyOf(x.message));
-  const ids = fresh.map((x) => String(x.message.message_id)).join(', ');
-  const code = await deps.deliver(member.owner, partyBatchNote(fresh, member, larkProfile(env)));
-  const retry = code === null || code === 1;
-  const gaveUp = updateState(env, (state) => {
-    state.inflight = state.inflight.filter((x) => !keys.includes(x));
-    if (retry) {
-      const attempts = Math.max(...keys.map((k) => (state.attempts[k] ?? 0) + 1));
-      for (const k of keys) state.attempts[k] = attempts;
-      if (attempts < MAX_ATTEMPTS) return false;
-    }
-    for (const k of keys) delete state.attempts[k];
-    state.handled.push(...keys);
-    if (!retry) {
+  const byKey = new Map(items.map((x) => [keyOf(x.message), x]));
+  let freshItems = [];
+  const res = await deliverWithRetry(env, [...byKey.keys()], {
+    deliver(freshKeys) {
+      freshItems = freshKeys.map((k) => byKey.get(k));
+      return deps.deliver(member.owner, partyBatchNote(freshItems, member, larkProfile(env)));
+    },
+    onCommitted(state) {
       const m = party(state).members.find((x) => x.chat === member.chat);
       if (m) m.active = deps.now();
     }
-    return retry;
   });
-  if (!retry) {
+  if (res.outcome === 'skipped') return 'done';
+  const ids = freshItems.map((x) => String(x.message.message_id)).join(', ');
+  if (res.outcome === 'delivered') {
     report.delivered++;
-    deps.log('party: woke ' + member.owner + ' for ' + ids + ' in ' + member.chat + ' (dm exit ' + String(code) + ')');
-    for (const x of fresh) await deps.react?.(String(x.message.message_id)).catch(() => {});
+    deps.log('party: woke ' + member.owner + ' for ' + ids + ' in ' + member.chat + ' (dm exit ' + String(res.code) + ')');
+    for (const x of freshItems) await deps.react?.(String(x.message.message_id)).catch(() => {});
     return 'done';
   }
   report.failed++;
-  deps.log('party: ' + (gaveUp ? 'gave up on ' : 'will retry ') + ids + ' -> ' + member.owner + ' (dm exit ' + String(code) + ')');
-  return gaveUp ? 'done' : 'retry';
+  const label = res.outcome === 'unknown' ? 'unknown outcome on ' : res.outcome === 'gave_up' ? 'gave up on ' : 'will retry ';
+  deps.log('party: ' + label + ids + ' -> ' + member.owner + ' (dm exit ' + String(res.code) + ')');
+  return res.outcome === 'retry' ? 'retry' : 'done';
 }
 
 export async function pollParty(deps) {
@@ -259,7 +235,6 @@ export async function pollParty(deps) {
     );
     if (!parsed.ok) {
       report.errors.push(parsed.error.type + ': ' + parsed.error.message);
-      await deps.onError?.(parsed.error);
       continue;
     }
     const listed = Array.isArray(parsed.data.messages) ? parsed.data.messages : [];
@@ -277,7 +252,8 @@ export async function pollParty(deps) {
     const latestSnapshot = party(readState(env));
     const mine = new Set(latestSnapshot.mine);
     const sentSet = new Set(latestSnapshot.sent);
-    const pendingAt = latestSnapshot.pending[chat];
+    const pendingEntry = latestSnapshot.pending[chat];
+    const pendingAt = typeof pendingEntry === 'object' && pendingEntry !== null ? pendingEntry.at : pendingEntry;
     const inPending = typeof pendingAt === 'number' && now() - pendingAt < PENDING_MS;
 
     for (const m of messages) {
@@ -328,36 +304,25 @@ export async function pollParty(deps) {
     );
     if (!parsed.ok) {
       report.errors.push(parsed.error.type + ': ' + parsed.error.message);
-      await deps.onError?.(parsed.error);
       continue;
     }
     const items = Array.isArray(parsed.data.items) ? parsed.data.items : Array.isArray(parsed.data.reactions) ? parsed.data.reactions : [];
     const decision = verdict(items, self);
     if (decision === null) continue;
 
-    const claimed = updateState(env, (state) => {
-      if (state.handled.includes(askKey) || state.inflight.includes(askKey)) return false;
-      state.inflight.push(askKey);
-      return true;
-    });
-    if (!claimed) continue;
-
-    const code = await deps.deliver(ask.owner, askDecidedNote(decision === 'yes', ask.chat, ask.id, ask.text, larkProfile(env)));
-    const retry = code === null || code === 1;
-    updateState(env, (state) => {
-      state.inflight = state.inflight.filter((x) => x !== askKey);
-      const p = party(state);
-      if (retry) {
-        const attempts = (state.attempts[askKey] ?? 0) + 1;
-        state.attempts[askKey] = attempts;
-        if (attempts < MAX_ATTEMPTS) return;
+    const res = await deliverWithRetry(env, askKey, {
+      deliver: () => deps.deliver(ask.owner, askDecidedNote(decision === 'yes', ask.chat, ask.id, ask.text, larkProfile(env))),
+      onCommitted(state) {
+        const p = party(state);
+        p.asks = p.asks.filter((a) => a.id !== ask.id);
+      },
+      onGaveUp(state) {
+        const p = party(state);
+        p.asks = p.asks.filter((a) => a.id !== ask.id);
       }
-      delete state.attempts[askKey];
-      state.handled.push(askKey);
-      p.asks = p.asks.filter((a) => a.id !== ask.id);
     });
-    if (!retry) report.delivered++;
-    else report.failed++;
+    if (res.outcome === 'delivered') report.delivered++;
+    else if (res.outcome !== 'skipped') report.failed++;
   }
 
   return report;
@@ -425,19 +390,28 @@ export function beginSend(chat, env, now = Date.now()) {
   return updateState(env, (state) => {
     const p = party(state);
     const member = p.members.find((m) => m.chat === chat);
+    const prev = p.pending[chat];
+    const prevCount =
+      typeof prev === 'object' && prev !== null
+        ? now - prev.at < PENDING_MS
+          ? Number(prev.count || 0)
+          : 0
+        : typeof prev === 'number' && now - prev < PENDING_MS
+          ? 1
+          : 0;
     if (member?.all === true) {
       const recent = (p.times[chat] ?? []).filter((t) => now - t < ALL_WINDOW_MS);
       p.times[chat] = recent;
       if (recent.length >= LOOP_LIMIT) return { ok: false, count: recent.length };
       p.times[chat] = [...recent, now];
       p.sends[chat] = recent.length + 1;
-      p.pending[chat] = now;
+      p.pending[chat] = { at: now, count: prevCount + 1 };
       return { ok: true };
     }
     const count = p.sends[chat] ?? 0;
     if (count >= LOOP_LIMIT) return { ok: false, count };
     p.sends[chat] = count + 1;
-    p.pending[chat] = now;
+    p.pending[chat] = { at: now, count: prevCount + 1 };
     return { ok: true };
   });
 }
@@ -446,7 +420,12 @@ export function endSend(chat, outcome, env, now = Date.now()) {
   updateState(env, (state) => {
     const p = party(state);
     if (outcome === 'unknown') return;
-    delete p.pending[chat];
+    const prev = p.pending[chat];
+    if (typeof prev === 'object' && prev !== null && Number(prev.count || 0) > 1) {
+      p.pending[chat] = { at: prev.at, count: prev.count - 1 };
+    } else {
+      delete p.pending[chat];
+    }
     if (outcome === 'failed') {
       p.sends[chat] = Math.max(0, (p.sends[chat] ?? 1) - 1);
       p.times[chat]?.pop();

@@ -8,7 +8,7 @@ export function localEndpoint(value) {
   return canonical;
 }
 
-export async function lanWhoEntries(env) {
+export function lanWhoEntries(env) {
   const room = new Room(null, roomHome(env));
   try {
     const enrolled = new Set(room.enrolledSessions());
