@@ -1,6 +1,6 @@
 // Adapted from Open Cross-session src/lark.ts, Copyright (c) 2026 leeguooooo, MIT. See ../lan/LICENSE.upstream.
 import { spawn } from 'node:child_process';
-import { accessSync, constants, lstatSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
@@ -494,6 +494,105 @@ export function removeWatch(id, env) {
     state.watches = state.watches.filter((w) => w.id !== id);
     return state.watches.length !== before;
   });
+}
+
+function larkStateScopes(env = process.env) {
+  const base = join(roomHome(env), 'lark');
+  const scopes = [{ profile: null, dir: base }];
+  const profilesDir = join(base, 'profiles');
+  try {
+    const stat = lstatSync(profilesDir);
+    if (!stat.isSymbolicLink() && stat.isDirectory() && stat.uid === process.getuid()) {
+      for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.isSymbolicLink() || !PROFILE_RE.test(entry.name)) continue;
+        scopes.push({ profile: entry.name, dir: join(profilesDir, entry.name) });
+      }
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  return scopes;
+}
+
+export function removeSessionBindings(identifiers, env = process.env) {
+  const list = Array.isArray(identifiers) ? identifiers : [identifiers];
+  const targets = new Set(list.filter((v) => typeof v === 'string' && v.trim() !== '').map((v) => v.trim().toLowerCase()));
+  const summary = { watches: 0, partyMembers: 0, partyAsks: 0, hubTargets: 0 };
+  if (!targets.size) return summary;
+  const matches = (value) => typeof value === 'string' && targets.has(value.trim().toLowerCase());
+
+  for (const { profile, dir } of larkStateScopes(env)) {
+    const file = join(dir, 'state.json');
+    if (!existsSync(file)) continue;
+    const scopedEnv = { ...env, ROOM_LARK_PROFILE: profile ?? '' };
+    const unlock = acquireLock(join(dir, 'state.lock'), scopedEnv);
+    try {
+      const state = readState(scopedEnv);
+      let changed = false;
+
+      const nextWatches = state.watches.filter((w) => !matches(w?.owner));
+      if (nextWatches.length !== state.watches.length) {
+        summary.watches += state.watches.length - nextWatches.length;
+        state.watches = nextWatches;
+        const liveThreads = new Set(state.watches.map((w) => w.thread).filter((t) => typeof t === 'string' && t !== ''));
+        for (const t of Object.keys(state.threads)) if (!liveThreads.has(t)) delete state.threads[t];
+        const liveChats = new Set(state.watches.map((w) => w.as + ':' + w.chat));
+        for (const k of Object.keys(state.chats)) if (!liveChats.has(k)) delete state.chats[k];
+        for (const k of Object.keys(state.polled)) if (!liveChats.has(k)) delete state.polled[k];
+        changed = true;
+      }
+
+      if (state.party && typeof state.party === 'object') {
+        const p = state.party;
+        if (Array.isArray(p.members)) {
+          const droppedChats = new Set();
+          const nextMembers = [];
+          for (const m of p.members) {
+            if (matches(m?.owner)) {
+              summary.partyMembers++;
+              if (typeof m?.chat === 'string') droppedChats.add(m.chat);
+            } else {
+              nextMembers.push(m);
+            }
+          }
+          if (nextMembers.length !== p.members.length) {
+            p.members = nextMembers;
+            const remainingChats = new Set(nextMembers.map((m) => m?.chat));
+            for (const chat of droppedChats) {
+              if (remainingChats.has(chat)) continue;
+              if (p.cursors && typeof p.cursors === 'object') delete p.cursors[chat];
+              if (p.polled && typeof p.polled === 'object') delete p.polled[chat];
+              if (p.sends && typeof p.sends === 'object') delete p.sends[chat];
+              if (p.pending && typeof p.pending === 'object') delete p.pending[chat];
+              if (p.times && typeof p.times === 'object') delete p.times[chat];
+            }
+            changed = true;
+          }
+        }
+        if (Array.isArray(p.asks)) {
+          const nextAsks = p.asks.filter((a) => !matches(a?.owner));
+          if (nextAsks.length !== p.asks.length) {
+            summary.partyAsks += p.asks.length - nextAsks.length;
+            p.asks = nextAsks;
+            changed = true;
+          }
+        }
+      }
+
+      if (state.hub && typeof state.hub === 'object' && matches(state.hub.target)) {
+        state.hub.target = null;
+        summary.hubTargets++;
+        changed = true;
+      }
+
+      if (changed) {
+        atomicWriteJson(file, state, { mode: 0o600, pretty: false });
+      }
+    } finally {
+      unlock();
+    }
+  }
+  return summary;
 }
 
 function isExecutableFile(path) {

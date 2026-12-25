@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { currentSession, assertAllowedHost, assertAllowedRuntime } from '../lib/identity.mjs';
-import { formatActivity, formatHistory, formatIdentity, formatIdleNotice, formatPeers, formatRoster } from '../lib/session-output.mjs';
+import { formatActivity, formatHistory, formatIdentity, formatIdleNotice, formatLeave, formatPeers, formatRoster } from '../lib/session-output.mjs';
 import { commandHelp, usage } from '../lib/cli-help.mjs';
 import { outputMode, singleLine } from '../lib/terminal-output.mjs';
 import { formatSkillInstall, formatUpgrade } from '../lib/maintenance-output.mjs';
@@ -199,12 +199,16 @@ async function main() {
   const { classifyDeliveryExit, wakeState } = await import('../lib/delivery-sink.mjs');
   const messages = human && ['send', 'dm', 'reply', 'take', 'read', 'inbox', 'watch', 'wait', 'stats'].includes(command)
     ? await import('../lib/message-output.mjs') : null;
+  const isLeave = command === 'leave' || command === 'unregister';
   const session = source(v.as);
-  const room = new Room(session);
+  const room = new Room(isLeave ? null : session);
   try {
     const catalog = room.catalog;
-    if (v.as && room.session !== 'human:' + v.as && catalog.resolve(v.as) !== room.session) {
-      throw new Error('--as cannot replace a native session identity.');
+    if (v.as) {
+      const own = isLeave ? (session ? catalog.resolve(session) : null) : room.session;
+      if (own && own !== 'human:' + v.as && catalog.resolve(v.as) !== own) {
+        throw new Error('--as cannot replace a native session identity.');
+      }
     }
     switch (command) {
       case 'peers':
@@ -231,6 +235,17 @@ async function main() {
         exact(args, 0);
         if (human) return console.log(formatIdentity(catalog.self(), '会话已登记'));
         return out({ address: room.session });
+      case 'leave':
+      case 'unregister': {
+        if (args.length > 1) throw new Error(usage);
+        if (!args.length && !session) {
+          throw new Error('Specify a session address or alias, or run inside a session.');
+        }
+        const result = args.length
+          ? await catalog.leave(args[0])
+          : await catalog.leave(session, { explicit: false });
+        return human ? console.log(formatLeave(result)) : out(result);
+      }
       case 'rename': {
         exact(args, v.clear ? 0 : 1);
         const peer = catalog.rename(args[0], v);
@@ -413,7 +428,7 @@ main().catch(async (error) => {
     } else {
       const help = commandHelp(invoked);
       const reason = error.message === usage ? (help ? '命令参数不完整或不匹配' : '未识别的命令 ' + singleLine(invoked)) : singleLine(error.message);
-      const next = /^(Ambiguous |Unknown recipient|No other active session matches)/i.test(error.message)
+      const next = /^(Ambiguous |Unknown (?:recipient|session)|No other active session matches)/i.test(error.message)
         ? '查看候选  room who --verbose' : '用法  room help' + (help ? ' ' + invoked : '');
       console.error('Room 命令失败\n原因  ' + reason + '\n' + next);
     }
