@@ -20,10 +20,13 @@ import {
   buildCodexInterventionSpec,
   cancelIntervention,
   createIntervention,
+  drainAgyInjects,
+  enqueueAgyInject,
   formatAgyHookDecision,
   formatCodexHookDecision,
   getAwayMode,
   getIntervention,
+  handleAgyInvocationHook,
   handleCodexStopHook,
   installAgyGateHook,
   installCodexGateHook,
@@ -334,6 +337,8 @@ test('agy PreToolUse hook ignores normal tools, intercepts ask_question & Bypass
   const hooksAfter = JSON.parse(readFileSync(installed.target, 'utf8'));
   assert.ok(hooksAfter.custom);
   assert.equal(hooksAfter['room-gate'].PreToolUse[0].matcher, 'run_command|ask_question|read_file|write_file|edit_file');
+  assert.equal(hooksAfter['room-gate'].PreInvocation.length, 1);
+  assert.equal(hooksAfter['room-gate'].PostInvocation.length, 1);
 
   const uninstalled = installAgyGateHook('uninstall', {}, env);
   assert.equal(uninstalled.changed, true);
@@ -771,7 +776,7 @@ test('hub reports accurate wake state and auto-forwards Room replies back to Fei
   assert.equal(sentTexts.length, 2);
 });
 
-test('hub agy queue runs per-conversation turns serially without blocking concurrent card approvals', async (t) => {
+test('hub agy injects busy messages mid-turn via invocation hooks, drains unconsumed injects, and never blocks concurrent card approvals', async (t) => {
   const env = makeTempEnv(t);
   const convId = '11111111-2222-4333-8444-555555555555';
   const prevAgyConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
@@ -799,7 +804,7 @@ test('hub agy queue runs per-conversation turns serially without blocking concur
     return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: {} }) };
   };
 
-  // Mimic startHubController's detached per-conversation queue
+  // Mimic startHubController's detached per-conversation slot
   const queues = new Map();
   const agyQueueDepth = (id) => queues.get(id)?.pending ?? 0;
   const scheduleAgyJob = (id, fn) => {
@@ -845,21 +850,24 @@ test('hub agy queue runs per-conversation turns serially without blocking concur
     log: () => {}
   };
 
+  // Case A: busy message is injected via PreInvocation / PostInvocation hooks and consumed once
   const r1 = await handleBotMessage(
     { message_id: 'om_q_1', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '第一条任务' },
     deps
   );
   await firstStarted;
 
-  // While first turn is still running, second message queues cleanly AND card approval resolves without blocking
   const r2 = await handleBotMessage(
-    { message_id: 'om_q_2', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '第二条任务' },
+    { message_id: 'om_q_2', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '插话：先改按钮文案' },
     deps
   );
   assert.equal(r1.queuedAhead, 0);
-  assert.equal(r2.queuedAhead, 1);
-  assert.ok(sentTexts.some((t) => /前方 1 项/.test(t)));
+  assert.equal(r2.handled, 'demand-agy-injected');
+  assert.equal(r2.injected, true);
+  assert.ok(sentTexts.some((t) => /已插入 serialtest 当前任务/.test(t)));
+  assert.ok(!sentTexts.some((t) => /前方 1 项/.test(t)));
 
+  // Concurrent card approval still resolves without blocking
   const gate = createIntervention({ kind: 'approval', host: 'agy', title: '运行中触发的审批' }, env);
   const act = await handleCardAction(
     { event_id: 'ev_mid', operator_id: 'ou_owner', action_value: JSON.stringify({ gateId: gate.id, decision: 'allow' }) },
@@ -868,11 +876,32 @@ test('hub agy queue runs per-conversation turns serially without blocking concur
   assert.equal(act.handled, true);
   assert.equal(getIntervention(gate.id, env).decision, 'allow');
 
+  // PreInvocation hook atomically drains injected message as userMessage (once only)
+  const preOut = handleAgyInvocationHook({ hookEventName: 'PreInvocation', conversationId: convId }, env);
+  assert.equal(preOut.injectSteps?.length, 1);
+  assert.match(preOut.injectSteps[0].userMessage, /插话：先改按钮文案/);
+  assert.equal(preOut.terminationBehavior, undefined);
+  assert.deepEqual(handleAgyInvocationHook({ hookEventName: 'PreInvocation', conversationId: convId }, env), {});
+
+  // PostInvocation hook forces continuation when an inject arrives during final model response
+  enqueueAgyInject(convId, { messageId: 'om_q_post', body: '尾声补充需求' }, env);
+  const postOut = handleAgyInvocationHook({ hookEventName: 'PostInvocation', conversationId: convId }, env);
+  assert.equal(postOut.terminationBehavior, 'force_continue');
+  assert.match(postOut.injectSteps[0].userMessage, /尾声补充需求/);
+
+  // Case B: an unconsumed inject arriving right before turn exit is seamlessly drained in a follow-up turn
+  const r3 = await handleBotMessage(
+    { message_id: 'om_q_3', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '第二条未消费插话' },
+    deps
+  );
+  assert.equal(r3.handled, 'demand-agy-injected');
+
   finishFirst();
-  await Promise.all([r1.job, r2.job]);
+  await r1.job;
   assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2']);
   assert.ok(sentTexts.includes('第一条完成'));
   assert.ok(sentTexts.includes('第二条完成'));
+  assert.deepEqual(drainAgyInjects(convId, env), []);
 });
 
 test('codex gate hooks: PermissionRequest, apply_patch, question, Away toggle, remote sessions, and hooks.json install', async (t) => {

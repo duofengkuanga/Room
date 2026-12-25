@@ -17,6 +17,8 @@ import { parseArgs } from 'node:util';
 import { ensureCodexRoomWritable, inspectCodexSandboxConfig } from '../../lib/codex-rollout.mjs';
 import { atomicWriteFile, atomicWriteJson, safeUpdateJsonFile } from '../../lib/fs-store.mjs';
 import {
+  drainAgyInjects,
+  formatAgyInjectStepText,
   getAwayMode,
   installAgyGateHook,
   installCodexGateHook,
@@ -705,35 +707,42 @@ function handleAgyLarkHook(input, env = process.env, now = Date.now()) {
   }
 
   if (event === 'PreInvocation') {
-    if (!existsSync(storePath)) return {};
-    let popped = null;
-    safeUpdateJsonFile(
-      storePath,
-      (current) => {
-        const next = {};
-        const cutoff = now - AGY_REMINDER_TTL_MS;
-        for (const [k, v] of Object.entries(current)) {
-          if (!v || typeof v !== 'object' || typeof v.text !== 'string' || Number(v.at) < cutoff) continue;
-          if (k === convId) {
-            popped = v.text;
-            continue;
+    const injectSteps = [];
+    if (existsSync(storePath)) {
+      let popped = null;
+      safeUpdateJsonFile(
+        storePath,
+        (current) => {
+          const next = {};
+          const cutoff = now - AGY_REMINDER_TTL_MS;
+          for (const [k, v] of Object.entries(current)) {
+            if (!v || typeof v !== 'object' || typeof v.text !== 'string' || Number(v.at) < cutoff) continue;
+            if (k === convId) {
+              popped = v.text;
+              continue;
+            }
+            next[k] = v;
           }
-          next[k] = v;
-        }
-        return next;
-      },
-      { mode: 0o600, pretty: false, backup: false }
-    );
-    if (!popped) return {};
-    return {
-      injectSteps: [
-        {
+          return next;
+        },
+        { mode: 0o600, pretty: false, backup: false }
+      );
+      if (popped) {
+        injectSteps.push({
           systemMessage: {
             systemMessage: popped
           }
-        }
-      ]
-    };
+        });
+      }
+    }
+    const injectedItems = drainAgyInjects(convId, env, now);
+    if (injectedItems.length) {
+      injectSteps.push({
+        userMessage: formatAgyInjectStepText(injectedItems)
+      });
+    }
+    if (!injectSteps.length) return {};
+    return { injectSteps };
   }
 
   return {};

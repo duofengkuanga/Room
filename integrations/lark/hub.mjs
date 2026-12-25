@@ -7,6 +7,8 @@ import { createInterface } from 'node:readline';
 import { extractCodexRolloutReply, findCodexRolloutPath } from '../../lib/codex-rollout.mjs';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import {
+  drainAgyInjects,
+  enqueueAgyInject,
   getAwayMode,
   getGateMode,
   isAgyGateHookInstalled,
@@ -2881,35 +2883,67 @@ export async function handleBotMessage(event, deps) {
     const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
     if (agyBin) {
       if (delivery?.id) markHandledByOfflineFallback(delivery.id, env, 'agy');
-      const prompt = formatAgyDemandPrompt(route.body, event);
+      const depthFn = deps.turnQueueDepth || deps.agyQueueDepth;
+      const busyDepth = typeof depthFn === 'function' ? depthFn(conversationId) : 0;
+      if (busyDepth > 0) {
+        const sanitizedBody = clipUtf8Bytes(neutralizeWakeBody(route.body), DEMAND_BYTES);
+        enqueueAgyInject(conversationId, { messageId: event.message_id, body: sanitizedBody }, env, deps.now ? deps.now() : Date.now());
+        log(`hub: injected message ${event.message_id} into active agy turn for ${route.target} (${conversationId})`);
+        await sendBotText(run, h.ownerOpenId, `已插入 ${singleLine(route.target)} 当前任务，处理中。`).catch(() => {});
+        return {
+          handled: 'demand-agy-injected',
+          target: route.target,
+          conversationId,
+          unrestricted: unrestrictedTarget,
+          injected: true
+        };
+      }
+      const initialPrompt = formatAgyDemandPrompt(route.body, event);
       const cwd = resolved.cwd || existingDir(h.defaultCwd) || homedir();
       const runTurn = async () => {
-        log(`hub: ${unrestrictedTarget ? 'unrestricted' : 'offline'} agy turn for ${route.target} (${conversationId}) on ${event.message_id}`);
-        const res = deps.runAgy
-          ? await deps.runAgy({ conversationId, prompt, cwd, target: route.target, event, unrestricted: unrestrictedTarget })
-          : await runAgyConversation({ bin: agyBin, conversationId, prompt, cwd, env, signal: deps.signal, unrestricted: unrestrictedTarget });
-        if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
-          const sent = await sendSmartBotReply(
-            run,
-            h.ownerOpenId,
-            res.response,
-            { target: route.target, address: resolved.address, env },
-            log
-          ).catch((error) => ({
-            ok: false,
-            error: { message: error?.message || String(error) }
-          }));
-          if (sent.ok) {
-            log(`hub: replied to Lark from agy turn ${route.target} (${conversationId})`);
+        let currentPrompt = initialPrompt;
+        let currentMsgId = event.message_id;
+        let lastRes = null;
+        while (true) {
+          log(`hub: ${unrestrictedTarget ? 'unrestricted' : 'offline'} agy turn for ${route.target} (${conversationId}) on ${currentMsgId}`);
+          const res = deps.runAgy
+            ? await deps.runAgy({ conversationId, prompt: currentPrompt, cwd, target: route.target, event, unrestricted: unrestrictedTarget })
+            : await runAgyConversation({ bin: agyBin, conversationId, prompt: currentPrompt, cwd, env, signal: deps.signal, unrestricted: unrestrictedTarget });
+          lastRes = res;
+          if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
+            const sent = await sendSmartBotReply(
+              run,
+              h.ownerOpenId,
+              res.response,
+              { target: route.target, address: resolved.address, env },
+              log
+            ).catch((error) => ({
+              ok: false,
+              error: { message: error?.message || String(error) }
+            }));
+            if (sent.ok) {
+              log(`hub: replied to Lark from agy turn ${route.target} (${conversationId})`);
+            } else {
+              log(`hub: failed sending agy reply for ${route.target}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+            }
           } else {
-            log(`hub: failed sending agy reply for ${route.target}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+            const errMsg = singleLine(res?.error || '未知错误');
+            log(`hub: agy turn failed for ${route.target} (${conversationId}): ${errMsg}`);
+            await sendBotText(run, h.ownerOpenId, `处理失败（${singleLine(route.target)}）：${errMsg}`).catch(() => {});
           }
-        } else {
-          const errMsg = singleLine(res?.error || '未知错误');
-          log(`hub: agy turn failed for ${route.target} (${conversationId}): ${errMsg}`);
-          await sendBotText(run, h.ownerOpenId, `处理失败（${singleLine(route.target)}）：${errMsg}`).catch(() => {});
+          if (deps.signal?.aborted) break;
+          const unconsumed = drainAgyInjects(conversationId, env, deps.now ? deps.now() : Date.now());
+          if (!unconsumed.length) break;
+          log(`hub: ${unconsumed.length} unconsumed agy inject(s) for ${conversationId}, continuing immediately`);
+          const mergedBody =
+            unconsumed.length === 1
+              ? unconsumed[0].body
+              : unconsumed.map((item, idx) => `${idx + 1}. ${item.body}`).join('\n\n');
+          const nextMsgId = unconsumed.at(-1)?.messageId || currentMsgId;
+          currentPrompt = formatAgyDemandPrompt(mergedBody, { message_id: nextMsgId });
+          currentMsgId = nextMsgId;
         }
-        return res;
+        return lastRes;
       };
       return scheduleFallbackJob(
         conversationId,
