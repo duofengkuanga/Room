@@ -26,8 +26,6 @@ test('host CLI reports can be read in a terminal while hooks and explicit JSON r
   assert.equal(run([...agy, '--human']), run(agy, {terminal:true}));
   assert.equal(run(['--human', ...agy]), run(agy, {terminal:true}));
   assert.deepEqual(JSON.parse(run([...agy, '--json'], {terminal:true})), JSON.parse(run(agy)));
-  const input = JSON.stringify({conversationId:'22345678-aaaa-4bbb-8ddd-123456789abc'});
-  assert.deepEqual(JSON.parse(run(['agy', 'hook', 'session-start', '--human'], {terminal:true, input})), {});
   const session = new Room(null, dir);
   try {
     session.catalog.db.prepare('INSERT INTO agy_worker(slot,generation,pid,cwd,status) VALUES(1,?,?,?,?)')

@@ -62,7 +62,7 @@ room doctor                   # 在终端检查所选宿主的安装状态
 | --- | --- |
 | Codex 桌面 | 在输入框键入 `/room`，从菜单选中 `room` 技能，再写任务并发送。 |
 | Codex 终端（CLI） | 键入 `$room`，按 Tab 选中技能，再写任务。 |
-| Antigravity CLI | 输入 `/skills reload`，然后用 `/room`。技能目录为 `~/.gemini/config/skills/room/`。无界面接收端和交互窗口的收件钩子需另行启用。 |
+| Antigravity CLI | 输入 `/skills reload`，然后用 `/room`。技能目录为 `~/.gemini/config/skills/room/`。在窗口内跑过一次 `room join` / `rename` / `who` 后即自动登记本机 `agentapi` 实时唤醒端点。 |
 | Pi | 已打开的会话先执行 `/reload`。输入 `/room` 查看自己的地址、同行和用法。 |
 | OpenCode V2 | 加载 Room 插件后，输入 `/room` 查看会话信息，或输入 `/room 帮我找同行审查当前 diff`。 |
 

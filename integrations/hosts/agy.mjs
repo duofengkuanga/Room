@@ -309,31 +309,21 @@ export async function agyCommand(args, display = false) {
     cwd: { type:'string' }, timeout:{ type:'string' }, model:{ type:'string' }, json:{type:'boolean'},
     human:{type:'boolean'}, help:{type:'boolean', short:'h'}, verbose:{type:'boolean'},
   };
-  // A failed hook invocation must never put Room's CLI error envelope on its protocol stream.
-  let hook = args.find(arg => !['--human', '--json', '--verbose'].includes(arg)) === 'hook';
   let mode;
   try {
     const { values, positionals } = parseArgs({args, allowPositionals:true, options});
     const [command, ...extra] = positionals;
-    hook = command === 'hook';
     mode = outputMode(values);
     if (values.help || command === 'help') {
       if (display) console.log(values.json ? JSON.stringify({usage:agyUsage}) : agyUsage);
       return;
-    }
-    if (command === 'hook') {
-      if (extra.length !== 1 || values.cwd || values.timeout || values.model) throw new Error('room agy hook <event>');
-      const { agyHook } = await import('./agy-hooks.mjs');
-      const result = await agyHook(extra[0]);
-      if (display) console.log(JSON.stringify(result));
-      return result;
     }
     if (extra.length) throw new Error(agyUsage);
     const onReady = display && !process.send && mode !== 'plain' ? frame => showAgy(command, frame, mode, values.cwd) : undefined;
     const result = await agyAction(command, values, onReady);
     if (display && result) showAgy(command, result, mode, values.cwd);
     return result;
-  } catch (error) { error.roomOutputMode = hook ? 'plain' : mode; throw error; }
+  } catch (error) { error.roomOutputMode = mode; throw error; }
 }
 
 async function agyAction(command, values, onReady) {

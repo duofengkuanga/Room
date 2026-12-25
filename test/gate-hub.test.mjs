@@ -345,12 +345,16 @@ test('unified room lark hub on starts single daemon running both HTTP polling an
   daemonPid = null;
 });
 
-test('hub auto-executes interactive antigravity sessions via agy -p and replies back to Feishu', async (t) => {
+test('hub delivers live antigravity windows via room dm first and falls back to agy -p when offline', async (t) => {
   const env = makeTempEnv(t);
   const convId = '4467f7ea-0fe5-467b-879b-26bbd814a3a8';
   const agySession = new Room(`antigravity:${convId}`, env.ROOM_HOME);
   agySession.catalog.rename('roomtest');
-  agySession.close();
+  const bridge = new Room('bridge:lark', env.ROOM_HOME);
+  t.after(() => {
+    agySession.close();
+    bridge.close();
+  });
 
   const fakeAgyDir = join(env.HOME, 'fake-bin');
   mkdirSync(fakeAgyDir, { recursive: true });
@@ -385,15 +389,47 @@ test('hub auto-executes interactive antigravity sessions via agy -p and replies 
     return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_bot_${sentTexts.length}` } }) };
   };
 
-  const deps = {
+  // Case 1: Live interactive window accepts wake -> does NOT spawn headless agy -p, forwards room reply instead
+  const liveDeps = {
     env: testEnv,
     run: fakeRun,
-    deliver: async () => {
-      throw new Error('antigravity session should not fall back to passive room dm');
+    deliver: async (target, note) => {
+      const sent = await bridge.dm(target, note, undefined, { noWake: true });
+      return { code: 0, wake: 'accepted', id: sent.id };
     },
     log: () => {}
   };
+  const liveRes = await handleBotMessage(
+    {
+      message_id: 'om_user_live',
+      chat_id: 'oc_p2p',
+      chat_type: 'p2p',
+      sender_type: 'user',
+      sender_id: 'ou_owner',
+      content: '实时检查下分支'
+    },
+    liveDeps
+  );
+  assert.equal(liveRes.handled, 'demand');
+  assert.equal(liveRes.wake, 'accepted');
+  assert.match(sentTexts[0], /已唤醒处理中，完成后自动回复/);
+  assert.equal(existsSync(invocationsPath), false);
 
+  await agySession.reply(liveRes.id, '当前在 main，无未推送提交。');
+  const forwarded = await syncHubReplies(liveDeps);
+  assert.equal(forwarded.forwarded, 1);
+  assert.equal(sentTexts.at(-1), '当前在 main，无未推送提交。');
+
+  // Case 2: Window is offline (parked) -> falls back to headless agy -p and skips parked inbox row
+  const offlineDeps = {
+    env: testEnv,
+    run: fakeRun,
+    deliver: async (target, note) => {
+      const sent = await bridge.dm(target, note);
+      return { code: 0, wake: 'parked', id: sent.id };
+    },
+    log: () => {}
+  };
   const okRes = await handleBotMessage(
     {
       message_id: 'om_user_1',
@@ -403,13 +439,14 @@ test('hub auto-executes interactive antigravity sessions via agy -p and replies 
       sender_id: 'ou_owner',
       content: '看下代码全推了没'
     },
-    deps
+    offlineDeps
   );
-  assert.equal(okRes.handled, 'demand-agy');
+  assert.equal(okRes.handled, 'demand-agy-fallback');
   assert.equal(okRes.conversationId, convId);
-  assert.equal(sentTexts.length, 2);
-  assert.match(sentTexts[0], /已转交 roomtest 处理中/);
-  assert.equal(sentTexts[1], '已核对，代码全部推送到 origin/main。');
+  assert.match(sentTexts.at(-2), /窗口离线，已转后台自动处理/);
+  assert.equal(sentTexts.at(-1), '已核对，代码全部推送到 origin/main。');
+  // Parked inbox message was marked skipped so reopening the window won't replay it
+  assert.equal(agySession.hasPending(), false);
 
   const calls = readFileSync(invocationsPath, 'utf8')
     .trim()
@@ -429,9 +466,9 @@ test('hub auto-executes interactive antigravity sessions via agy -p and replies 
       sender_id: 'ou_owner',
       content: '触发报错'
     },
-    deps
+    offlineDeps
   );
-  assert.equal(failRes.handled, 'demand-agy');
+  assert.equal(failRes.handled, 'demand-agy-fallback');
   assert.match(sentTexts.at(-1), /处理失败（roomtest）：.*model backend failed/);
 
   // Long text splitting and JSON parsing helpers
@@ -549,7 +586,7 @@ test('hub agy queue runs per-conversation turns serially without blocking concur
   const deps = {
     env,
     run: fakeRun,
-    deliver: async () => ({ code: 0, wake: 'accepted', id: null }),
+    deliver: async () => ({ code: 0, wake: 'parked', id: null }),
     scheduleAgyJob,
     agyQueueDepth,
     runAgy: async ({ prompt }) => {

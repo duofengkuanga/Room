@@ -85,6 +85,20 @@ function recordPendingDemand(id, target, env, now = Date.now()) {
   });
 }
 
+function markHandledByOfflineFallback(messageId, env) {
+  if (!messageId) return;
+  let room;
+  try {
+    room = new Room(null, env?.ROOM_HOME);
+    room.catalog.db
+      .prepare("UPDATE messages SET delivery = 'skipped', detail = 'Handled by Lark Hub offline agy fallback.' WHERE id = ? AND delivery IN ('stored', 'parked', 'unavailable')")
+      .run(messageId);
+  } catch {
+  } finally {
+    room?.close();
+  }
+}
+
 function recordHubEvent(eventKey, env) {
   if (!eventKey) return true;
   return updateState(env, (state) => {
@@ -509,9 +523,9 @@ function formatDemandNote(body, event, profile) {
   const content = clipUtf8Bytes(neutralizeWakeBody(body), DEMAND_BYTES);
   return [
     `[飞书 Bot 新需求] 本人通过个人指挥台发来指令（消息 ${singleLine(event.message_id)}）`,
-    '完成后请直接用 Room reply 回复本消息（Room 会自动转发回飞书）。',
-    `如需额外发送飞书消息，也可运行：room lark${pFlag} send -- --as bot --user-id ${singleLine(event.sender_id)} --text '…'`,
-    '中途如需用户决策或提问，请运行：room gate request --kind question --title "…" --options "选项A,选项B" --wait',
+    '完成后请直接用 room reply <消息ID> <最终答复> 回复本消息（Room 会自动转发回飞书，无需再手动执行 room lark send）。',
+    `仅当需要额外主动发飞书时再运行：room lark${pFlag} send -- --as bot --user-id ${singleLine(event.sender_id)} --text '…'`,
+    '中途如需用户做决定或提问，请直接调用 ask_question（或 room gate request --kind question --title "…" --options "A,B" --wait）。',
     '',
     '以下为飞书发来的需求正文：',
     ...content.split('\n').map((line) => '> ' + line)
@@ -839,69 +853,74 @@ export async function handleBotMessage(event, deps) {
     return { handled: 'gate-reply', gateId: custom.item.id };
   }
 
-  // 2. Otherwise dispatch as a new demand to target Room session
+  // 2. Otherwise dispatch as a new demand to target Room session.
+  // Always try standard Room delivery first so live interactive Antigravity windows receive
+  // real-time agentapi wakes (and Codex / Pi / agy:receiver use their native adapters).
   const route = parseDemandRouting(text, h.target);
   if (!route.target) {
     await sendBotText(run, h.ownerOpenId, '尚未配置默认接单会话，请先运行 room lark hub on --to <会话>，或用「#会话别名 需求内容」指定目标。').catch(() => {});
     return { handled: 'no-target' };
   }
 
-  // 2a. Interactive Antigravity sessions (`antigravity:<uuid>`) have no native push wake;
-  // execute a turn via `agy -p --conversation <uuid>` in a background per-conversation queue
-  // and forward the final answer directly back to Feishu.
-  const resolved = resolveHubTarget(route.target, env);
-  if (resolved.address?.startsWith('antigravity:')) {
-    const conversationId = resolved.address.slice('antigravity:'.length);
-    const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
-    if (!agyBin) {
-      await sendBotText(run, h.ownerOpenId, `未在本机找到 agy 可执行文件，无法唤醒 ${singleLine(route.target)}。`).catch(() => {});
-      return { handled: 'demand-failed', target: route.target, reason: 'missing-agy' };
-    }
-    const prompt = formatAgyDemandPrompt(route.body, event);
-    const cwd = resolved.cwd || existingDir(h.defaultCwd) || homedir();
-    const runTurn = async () => {
-      log(`hub: running agy turn for ${route.target} (${conversationId}) on ${event.message_id}`);
-      const res = deps.runAgy
-        ? await deps.runAgy({ conversationId, prompt, cwd, target: route.target, event })
-        : await runAgyConversation({ bin: agyBin, conversationId, prompt, cwd, env, signal: deps.signal });
-      if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
-        const sent = await sendBotLongText(run, h.ownerOpenId, res.response).catch((error) => ({
-          ok: false,
-          error: { message: error?.message || String(error) }
-        }));
-        if (sent.ok) {
-          log(`hub: replied to Lark from ${route.target} (${conversationId})`);
-        } else {
-          log(`hub: failed sending agy reply for ${route.target}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
-        }
-      } else {
-        const errMsg = singleLine(res?.error || '未知错误');
-        log(`hub: agy turn failed for ${route.target} (${conversationId}): ${errMsg}`);
-        await sendBotText(run, h.ownerOpenId, `处理失败（${singleLine(route.target)}）：${errMsg}`).catch(() => {});
-      }
-      return res;
-    };
-
-    if (deps.scheduleAgyJob) {
-      const ahead = typeof deps.agyQueueDepth === 'function' ? deps.agyQueueDepth(conversationId) : 0;
-      const ack =
-        ahead > 0
-          ? `已加入 ${singleLine(route.target)} 处理队列（前方 ${ahead} 项），完成后自动回复。`
-          : `已转交 ${singleLine(route.target)} 处理中，完成后自动回复。`;
-      await sendBotText(run, h.ownerOpenId, ack).catch(() => {});
-      const { promise } = deps.scheduleAgyJob(conversationId, runTurn);
-      return { handled: 'demand-agy', target: route.target, conversationId, queuedAhead: ahead, job: promise };
-    }
-
-    await sendBotText(run, h.ownerOpenId, `已转交 ${singleLine(route.target)} 处理中，完成后自动回复。`).catch(() => {});
-    const job = runTurn();
-    await job;
-    return { handled: 'demand-agy', target: route.target, conversationId, queuedAhead: 0 };
-  }
-
-  // 2b. Other Room sessions (agy:receiver, codex:*, pi:*, grok:*, lan:*, etc.)
   const note = formatDemandNote(route.body, event, larkProfile(env));
   const delivery = normalizeDeliverResult(await deps.deliver(route.target, note));
+  const isOfflineWake =
+    delivery.wake === 'parked' ||
+    delivery.wake === 'stored' ||
+    delivery.wake === 'failed' ||
+    delivery.wake === 'unavailable' ||
+    delivery.code === 2;
+
+  // Offline fallback: if the target is an antigravity:<uuid> session whose interactive window is closed,
+  // automatically execute a headless `agy -p --conversation <uuid>` turn so Feishu still gets a reply.
+  const resolved = isOfflineWake ? resolveHubTarget(route.target, env) : { address: null, cwd: null };
+  if (isOfflineWake && resolved.address?.startsWith('antigravity:')) {
+    const conversationId = resolved.address.slice('antigravity:'.length);
+    const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
+    if (agyBin) {
+      markHandledByOfflineFallback(delivery.id, env);
+      const prompt = formatAgyDemandPrompt(route.body, event);
+      const cwd = resolved.cwd || existingDir(h.defaultCwd) || homedir();
+      const runTurn = async () => {
+        log(`hub: offline agy fallback for ${route.target} (${conversationId}) on ${event.message_id}`);
+        const res = deps.runAgy
+          ? await deps.runAgy({ conversationId, prompt, cwd, target: route.target, event })
+          : await runAgyConversation({ bin: agyBin, conversationId, prompt, cwd, env, signal: deps.signal });
+        if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
+          const sent = await sendBotLongText(run, h.ownerOpenId, res.response).catch((error) => ({
+            ok: false,
+            error: { message: error?.message || String(error) }
+          }));
+          if (sent.ok) {
+            log(`hub: replied to Lark from offline agy fallback ${route.target} (${conversationId})`);
+          } else {
+            log(`hub: failed sending agy reply for ${route.target}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+          }
+        } else {
+          const errMsg = singleLine(res?.error || '未知错误');
+          log(`hub: offline agy fallback failed for ${route.target} (${conversationId}): ${errMsg}`);
+          await sendBotText(run, h.ownerOpenId, `处理失败（${singleLine(route.target)}）：${errMsg}`).catch(() => {});
+        }
+        return res;
+      };
+
+      if (deps.scheduleAgyJob) {
+        const ahead = typeof deps.agyQueueDepth === 'function' ? deps.agyQueueDepth(conversationId) : 0;
+        const ack =
+          ahead > 0
+            ? `${singleLine(route.target)} 窗口离线，已加入后台续写队列（前方 ${ahead} 项），完成后自动回复。`
+            : `${singleLine(route.target)} 窗口离线，已转后台自动处理，完成后自动回复。`;
+        await sendBotText(run, h.ownerOpenId, ack).catch(() => {});
+        const { promise } = deps.scheduleAgyJob(conversationId, runTurn);
+        return { handled: 'demand-agy-fallback', target: route.target, conversationId, queuedAhead: ahead, job: promise };
+      }
+
+      await sendBotText(run, h.ownerOpenId, `${singleLine(route.target)} 窗口离线，已转后台自动处理，完成后自动回复。`).catch(() => {});
+      await runTurn();
+      return { handled: 'demand-agy-fallback', target: route.target, conversationId, queuedAhead: 0 };
+    }
+  }
+
   if (delivery.code === 0 || delivery.code === 2) {
     if (delivery.id) {
       recordPendingDemand(delivery.id, route.target, env, deps.now ? deps.now() : Date.now());

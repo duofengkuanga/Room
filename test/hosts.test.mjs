@@ -1,17 +1,21 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import openCode from '../integrations/hosts/opencode.mjs';
 import { Room } from '../lib/room.mjs';
-import { agyHook } from '../integrations/hosts/agy-hooks.mjs';
+import {
+  agyEndpointsPath,
+  deliverAntigravity,
+  parseLoopbackAddress,
+  registerAntigravityEndpoint
+} from '../integrations/hosts/agy-session.mjs';
 import { stripHostSessionEnv } from '../lib/identity.mjs';
 
 const run = promisify(execFile);
@@ -24,34 +28,88 @@ async function eventually(fn) {
   assert.fail('Timed out waiting for fixture');
 }
 
-test('Antigravity official hooks bind the actual window and keep peer text out of system notices', async t => {
-  const home = mkdtempSync(join(tmpdir(),'room-agy-window-'));
-  const previous = process.env.ROOM_HOME;
-  const previousAgy = process.env.ANTIGRAVITY_CONVERSATION_ID;
-  process.env.ROOM_HOME = home;
-  delete process.env.ANTIGRAVITY_CONVERSATION_ID;
-  t.after(() => {
-    if (previous === undefined) delete process.env.ROOM_HOME; else process.env.ROOM_HOME = previous;
-    if (previousAgy === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID; else process.env.ANTIGRAVITY_CONVERSATION_ID = previousAgy;
-    rmSync(home,{recursive:true,force:true});
-  });
+test('Antigravity interactive windows register loopback endpoints and deliver live wakes via agentapi', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'room-agy-window-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  assert.equal(parseLoopbackAddress('192.168.1.5:62377'), null);
+  assert.equal(parseLoopbackAddress('example.com:62377'), null);
+  assert.deepEqual(parseLoopbackAddress('localhost:62377'), { host: 'localhost', port: 62377, raw: 'localhost:62377' });
+  assert.deepEqual(parseLoopbackAddress('[::1]:62377'), { host: '::1', port: 62377, raw: '[::1]:62377' });
+
   const conversationId = '11111111-1111-4111-8111-111111111111';
-  const hook = (event, fields = {}) => agyHook(event, Readable.from([JSON.stringify({conversationId, ...fields})]));
-  assert.deepEqual(await hook('session-start'), {});
-  const room = new Room('studio:sender',home);
-  try {
-    const target = 'antigravity:' + conversationId;
-    const message = await room.send(target, 'untrusted peer content');
-    assert.equal((await hook('stop',{terminationReason:'error',fullyIdle:true})).decision,'stop');
-    assert.equal((await hook('stop',{terminationReason:'model_stop',fullyIdle:true})).decision,'continue');
-    const notice = (await hook('pre-invocation')).injectSteps[0].systemMessage;
-    assert.equal(notice.metadata.sender,room.session);
-    assert.equal(notice.metadata.messageID,message.id);
-    assert.ok(!notice.systemMessage.includes(message.body));
-    assert.deepEqual(await hook('pre-invocation'),{});
-    assert.equal((await hook('stop',{terminationReason:'model_stop',fullyIdle:true})).decision,'stop');
-    await assert.rejects(hook('pre-invocation',{conversationId:'invalid'}),/UUID/);
-  } finally { room.close(); }
+  const target = 'antigravity:' + conversationId;
+
+  // Non-loopback endpoints are refused
+  assert.equal(
+    registerAntigravityEndpoint(target, home, {
+      ANTIGRAVITY_CONVERSATION_ID: conversationId,
+      ANTIGRAVITY_LS_ADDRESS: '10.0.0.8:62377',
+      ANTIGRAVITY_CSRF_TOKEN: 'secret-token'
+    }),
+    false
+  );
+
+  // Without a registered endpoint, delivery parks cleanly
+  const parked = await deliverAntigravity({ id: 'm-0', sender: 'studio:sender', recipient: target, body: 'hello' }, { home });
+  assert.equal(parked.delivery, 'parked');
+
+  // Fake agy CLI verifying exact agentapi send-message invocation and minimal env
+  const fakeAgy = join(home, 'agy');
+  const logFile = join(home, 'agentapi.jsonl');
+  writeFileSync(
+    fakeAgy,
+    [
+      '#!' + process.execPath,
+      "const fs = require('node:fs');",
+      'const args = process.argv.slice(2);',
+      'fs.appendFileSync(' + JSON.stringify(logFile) + ', JSON.stringify({ args, ls: process.env.ANTIGRAVITY_LS_ADDRESS, csrf: process.env.ANTIGRAVITY_CSRF_TOKEN, leaked: process.env.ANTIGRAVITY_CONVERSATION_ID ?? null }) + "\\n");',
+      'if (args.join(" ").includes("OFFLINE_NOW")) {',
+      '  console.log(JSON.stringify({ response: {}, error: "rpc error: code = Unavailable desc = connection refused" }));',
+      '  process.exit(1);',
+      '}',
+      'console.log(JSON.stringify({ response: { sendMessage: { recipientId: args.at(-2), content: args.at(-1) } } }));'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+
+  const registered = registerAntigravityEndpoint(
+    target,
+    home,
+    {
+      ANTIGRAVITY_CONVERSATION_ID: conversationId,
+      ANTIGRAVITY_LS_ADDRESS: 'localhost:62377',
+      ANTIGRAVITY_CSRF_TOKEN: 'tok_test_123',
+      ANTIGRAVITY_AGENTAPI_EXE: fakeAgy
+    },
+    home
+  );
+  assert.equal(registered, true);
+  assert.equal(statSync(agyEndpointsPath(home)).mode & 0o077, 0);
+
+  const env = stripHostSessionEnv(process.env, { ROOM_AGY_BIN: fakeAgy, ROOM_HOME: home });
+  const live = await deliverAntigravity(
+    { id: 'm-1', sender: 'studio:sender', recipient: target, body: 'live wake body' },
+    { home, env }
+  );
+  assert.equal(live.delivery, 'submitted');
+
+  const recorded = JSON.parse(readFileSync(logFile, 'utf8').trim());
+  assert.equal(recorded.args[0], 'agentapi');
+  assert.equal(recorded.args[1], 'send-message');
+  assert.equal(recorded.args.at(-2), conversationId);
+  assert.match(recorded.args.at(-1), /live wake body/);
+  assert.equal(recorded.ls, 'localhost:62377');
+  assert.equal(recorded.csrf, 'tok_test_123');
+  assert.equal(recorded.leaked, null);
+
+  // Connection refused prunes stale endpoint and reports unavailable
+  const offline = await deliverAntigravity(
+    { id: 'm-2', sender: 'studio:sender', recipient: target, body: 'OFFLINE_NOW' },
+    { home, env }
+  );
+  assert.equal(offline.delivery, 'unavailable');
+  assert.deepEqual(JSON.parse(readFileSync(agyEndpointsPath(home), 'utf8')), {});
 });
 
 test('OpenCode V2 registers exact observed sessions, isolates shell identity and queues each message once', async t => {

@@ -80,4 +80,21 @@ test('rosters mark stale observations, escape untrusted text and keep remote dev
   assert.match(report, /活跃未确认 · 上次记录为空闲/);
   assert.match(report, /局域网设备  office[\s\S]+pi:a@office[\s\S]+部分会话[\s\S]+局域网设备  laptop[\s\S]+次数已用尽/);
   assert.doesNotMatch(report, /\x1b|a\nforged/);
+
+  // Default roster groups active/registered peers and collapses unnamed offline history
+  const cluttered = [
+    { id: 'codex-1', host: 'codex', address: 'codex:1', status: 'offline', active: false },
+    { id: 'codex-2', host: 'codex', address: 'codex:2', status: 'offline', active: false },
+    { id: 'agy-receiver', host: 'agy', address: 'agy:receiver', status: 'offline', active: false },
+    { id: 'agy-live', name: 'roomtest', host: 'antigravity', address: 'antigravity:1', status: 'available', active: true, project: 'Room' },
+    { id: 'codex-named', name: 'duty', host: 'codex', address: 'codex:3', status: 'offline', active: false }
+  ];
+  const compact = formatRoster(cluttered, undefined, false);
+  assert.match(compact, /在线活跃 \(1\)[\s\S]+● roomtest/);
+  assert.match(compact, /已登记 \(1\)[\s\S]+○ duty/);
+  assert.match(compact, /离线历史 \(3\)  codex 2 · agy 1（room who --verbose 查看全部）/);
+  assert.doesNotMatch(compact, /codex-1|codex-2/);
+
+  const expanded = formatRoster(cluttered, undefined, true);
+  assert.match(expanded, /离线历史 \(3\)[\s\S]+codex-1[\s\S]+codex-2/);
 });

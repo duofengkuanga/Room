@@ -11,7 +11,7 @@
 | 忙闲和通知 | `notify-when-idle`、`activity`、忙时合并；宿主适配器上报状态 | 可观测状态取决于具体宿主，入队和工作完成分别记录 |
 | Codex 与 Pi | Codex 支持按请求领取、活动回合 Steer 和队列兜底。Pi 使用正式扩展和 follow-up | 隔离测试覆盖并发领取、公开 App Server 连接、回合匹配、断线与队列回退。桌面版能否即时追加取决于活动回合是否可见 |
 | OpenCode、Hermes、Grok Build | OpenCode V2 插件、Hermes 已授权的聊天插件、Grok 本机 leader 队列 | SDK/协议夹具；第三方宿主实机尚待验收 |
-| Antigravity | `agy start/status/stop` 提供独立接收端、上下文和自动回信。既有交互窗口可登记并在宿主 PreInvocation/Stop 事件中领取新消息 | 已在 Apple Silicon Mac 实测 Codex 派发终端 UI 设计任务、agy 完成、回信返回原聊天。交互窗口使用公开 Hook 夹具验证，完全空闲时需等下次宿主事件 |
+| Antigravity | 交互窗口执行 Room 命令时自动登记本机 `agentapi` 端点，支持跨会话实时推送唤醒与 `room who` 活跃发现；`agy start/status/stop` 提供无界面独立接收端 | 已在 Apple Silicon Mac 实测 `agy agentapi send-message` 毫秒级直达活跃交互窗口，并覆盖隔离夹具测试；无界面接收端已实测 Codex 派发设计任务并自动回信 |
 | cmux | `cmux join/list/leave` 把 surface 绑定到实际宿主的会话地址，投递沿用该宿主通道 | 显式绑定和隔离用例；未登记的任意终端窗口不能直接唤醒 |
 | 局域网 | 发现、人工配对、双向认证、加密、有效期与单次授权、远端名册、DM/静默/回信、自启动 | 两个隔离实例的环回测试；跨机器、跨系统及登录启动项需要实机验收 |
 | 分发 | Apple Silicon 原生单文件，按版本校验安装，默认选择 Codex 和 agy；`room agents` 可改选，`doctor` 按所选宿主诊断 | 安装、改选和隔离收发均有验收入口。[发布说明](release.md) · [终端设计](terminal-ui.md) |

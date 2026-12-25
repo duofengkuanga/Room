@@ -39,10 +39,6 @@ test('help, maintenance and errors honor terminal output without changing machin
   const redirected = spawnSync(process.execPath, [stderrTTY, cli, 'help', 'bad\x1b[2J'], {cwd:home, env, encoding:'utf8'});
   assert.equal(redirected.status, 1);
   assert.doesNotMatch(redirected.stderr, /\x1b/);
-  const hookError = run('agy', 'hook', 'session-start', '--bad-flag', '--json');
-  assert.equal(hookError.status, 1);
-  assert.equal(hookError.stdout, '');
-  assert.match(hookError.stderr, /bad-flag/);
 });
 
 test('update display distinguishes a newer release, an updated checkout and a failed check', () => {
