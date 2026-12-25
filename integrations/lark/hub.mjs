@@ -1,11 +1,10 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { promisify } from 'node:util';
-import { extractCodexRolloutReply, findCodexRolloutPath } from '../../lib/codex-rollout.mjs';
+import { extractCodexRolloutRateLimits, extractCodexRolloutReply, findCodexRolloutPath } from '../../lib/codex-rollout.mjs';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import {
   getAwayMode,
@@ -16,6 +15,7 @@ import {
   resolveIntervention,
   setAwayMode
 } from '../../lib/gate.mjs';
+import { createHostSession } from '../../lib/host-registry.mjs';
 import { DESKTOP_CODEX_CLI, resolveHostBinary, stripHostSessionEnv } from '../../lib/identity.mjs';
 import { codexHistory, version as roomVersion } from '../../lib/maintenance.mjs';
 import { Room } from '../../lib/room.mjs';
@@ -31,8 +31,10 @@ import {
   updateState
 } from './lark.mjs';
 
-const execFileAsync = promisify(execFile);
 const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g;
+const STATEBAR_TIMEOUT_MS = 15_000;
+const MAX_STATEBAR_STDOUT_BYTES = 512 * 1024;
+const CLEAR_INIT_PROMPT = '新会话已由飞书 /clear 创建，仅简短回复「已就绪」。';
 
 const HANDLED_HUB_KEEP = 500;
 const PENDING_DEMAND_KEEP = 100;
@@ -689,7 +691,9 @@ export function runAgyConversation({ bin, conversationId, prompt, cwd, env = pro
   const workDir = existingDir(cwd) || homedir();
   const useGateBridge =
     typeof gateProtected === 'boolean' ? gateProtected : isAgyGateHookInstalled({ workspace: workDir }, env);
-  const args = ['-p', prompt, '--conversation', conversationId, '--output-format', 'json', '--print-timeout', `${effectiveTimeoutS}s`];
+  const args = ['-p', prompt];
+  if (conversationId) args.push('--conversation', conversationId);
+  args.push('--output-format', 'json', '--print-timeout', `${effectiveTimeoutS}s`);
   if (useGateBridge) {
     args.push('--sandbox', '--dangerously-skip-permissions');
   }
@@ -834,7 +838,9 @@ export function runCodexConversation({ bin, threadId, prompt, cwd, env = process
   delete childEnv.BUN_BE_BUN;
   const workDir = existingDir(cwd) || homedir();
   const outputPath = join(tmpdir(), `room-codex-last-${randomUUID()}.txt`);
-  const args = ['exec', 'resume', '--json', '--skip-git-repo-check', '-o', outputPath, threadId, prompt];
+  const args = threadId
+    ? ['exec', 'resume', '--json', '--skip-git-repo-check', '-o', outputPath, threadId, prompt]
+    : ['exec', '--json', '--skip-git-repo-check', '-o', outputPath, prompt];
 
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
@@ -959,11 +965,15 @@ function normalizeDeliverResult(raw) {
 }
 
 function demandWakeSuffix(code, wake) {
-  if (wake === 'accepted' || wake === 'queued' || wake === 'submitted') return '（已唤醒处理中，完成后自动回复）';
   if (wake === 'deferred') return '（目标正忙，空闲后自动处理并回复）';
   if (wake === 'parked' || wake === 'stored') return '（仅存入收件箱，目标会话无法自动唤醒）';
   if (code === 2) return '（已存入收件箱，待目标会话读取）';
   return '（已通知目标会话）';
+}
+
+function demandAckText(target, code, wake) {
+  if (wake === 'accepted' || wake === 'queued' || wake === 'submitted') return '[啊？][啊？][啊？]';
+  return `已派发给 ${singleLine(target)}${demandWakeSuffix(code, wake)}`;
 }
 
 function hasDatabaseReply(demandId, env) {
@@ -1116,60 +1126,71 @@ function formatPct(value) {
   return `${Math.round(value * 10) / 10}%`;
 }
 
-function formatQuotaWindow(label, win) {
+function extractRemainingPct(win) {
   if (!win || typeof win !== 'object') return null;
-  const used = formatPct(win.used_pct ?? win.usedPct ?? win.used_percent);
-  const rem = formatPct(win.remaining_pct ?? win.remainingPct ?? win.remaining_percent);
-  const reset = typeof win.reset_in === 'string' && win.reset_in.trim() ? win.reset_in.trim() : null;
-  const proj = typeof win.projection === 'string' && win.projection.trim() ? win.projection.trim() : null;
-  if (!used && !rem) return null;
-  const main = [used ? `已用 ${used}` : null, rem ? `剩余 ${rem}` : null].filter(Boolean).join(' · ');
-  const tail = [reset ? `重置 ${reset}` : null, proj ? `预计 ${proj}` : null].filter(Boolean).join(' · ');
-  return `  ${label}：${main}${tail ? `（${tail}）` : ''}`;
+  const rem = win.remaining_pct ?? win.remainingPct ?? win.remaining_percent;
+  if (typeof rem === 'number' && Number.isFinite(rem)) {
+    return Math.max(0, Math.min(100, rem));
+  }
+  const used = win.used_pct ?? win.usedPct ?? win.used_percent;
+  if (typeof used === 'number' && Number.isFinite(used)) {
+    return Math.max(0, Math.min(100, 100 - used));
+  }
+  return null;
 }
 
-export function formatStatebarSection(label, payload, plainFallback = '') {
+function classifyQuotaBucket(key, win) {
+  if (!win || typeof win !== 'object') return null;
+  if (key === 'five_hour' || key === 'fiveHour' || key === '5h') return 'fiveHour';
+  if (key === 'weekly' || key === 'seven_day' || key === 'sevenDay' || key === '7d') return 'sevenDay';
+  const mins = Number(win.window_minutes ?? win.windowMinutes);
+  if (Number.isFinite(mins)) {
+    if (mins >= 240 && mins <= 360) return 'fiveHour';
+    if (mins >= 9000 && mins <= 11000) return 'sevenDay';
+  }
+  return null;
+}
+
+function collectQuotaRemaining(payload) {
+  const out = { fiveHour: null, sevenDay: null };
+  if (!payload || typeof payload !== 'object') return out;
+  const entries = [
+    ['five_hour', payload.five_hour],
+    ['fiveHour', payload.fiveHour],
+    ['weekly', payload.weekly],
+    ['seven_day', payload.seven_day],
+    ['sevenDay', payload.sevenDay],
+    ['primary', payload.rate_limits?.primary],
+    ['secondary', payload.rate_limits?.secondary]
+  ];
+  for (const [key, win] of entries) {
+    const bucket = classifyQuotaBucket(key, win);
+    if (!bucket) continue;
+    const rem = extractRemainingPct(win);
+    if (rem === null) continue;
+    if (out[bucket] === null || rem < out[bucket]) out[bucket] = rem;
+  }
+  return out;
+}
+
+export function formatStatebarSection(label, payload, errorFallback = '') {
   if (payload && typeof payload === 'object') {
     if (payload.success === false) {
       const err = singleLine(payload.error || '暂无可用额度数据');
       return `${label}\n  ${err}`;
     }
-    const modelName = singleLine(payload.model?.display_name || payload.meta?.display_name || payload.meta?.model || '');
-    const tier = singleLine(payload.session?.plan_tier || payload.plan_tier || payload.plan || '');
-    const headerMeta = [modelName, tier].filter(Boolean).join(' · ');
-    const lines = [headerMeta ? `${label}（${headerMeta}）` : label];
-    const five = formatQuotaWindow('5h 额度', payload.five_hour || payload.rate_limits?.primary);
-    const week = formatQuotaWindow('周额度', payload.weekly || payload.rate_limits?.secondary);
-    if (five) lines.push(five);
-    if (week) lines.push(week);
-    const ctxUsed = formatPct(payload.context?.used_pct ?? payload.usage?.context_used_pct);
-    const cacheHit = typeof payload.context?.cache_hit === 'string' ? payload.context.cache_hit.trim() : '';
-    const project = singleLine(payload.workspace?.project || '');
-    const branch = singleLine(payload.workspace?.branch || '');
-    const extra = [
-      ctxUsed ? `上下文 ${ctxUsed}${cacheHit ? `（缓存 ${cacheHit}）` : ''}` : null,
-      project ? `项目 ${project}${branch ? ` (${branch})` : ''}` : null
-    ]
-      .filter(Boolean)
-      .join(' · ');
-    if (extra) lines.push(`  ${extra}`);
-    if (lines.length === 1) {
-      const cleaned = String(plainFallback ?? '').replace(ANSI_ESCAPE_RE, '').trim();
-      if (cleaned) {
-        for (const line of cleaned.split('\n').slice(0, 4)) {
-          if (line.trim()) lines.push('  ' + singleLine(line));
-        }
-      } else {
-        lines.push(`  状态：${singleLine(payload.source || '等待新会话数据')}`);
-      }
-    }
-    return lines.join('\n');
+    const q = collectQuotaRemaining(payload);
+    return [
+      label,
+      `  5h 剩余：${q.fiveHour !== null ? formatPct(q.fiveHour) : '暂无'}`,
+      `  7d 剩余：${q.sevenDay !== null ? formatPct(q.sevenDay) : '暂无'}`
+    ].join('\n');
   }
-  const cleaned = String(plainFallback ?? '').replace(ANSI_ESCAPE_RE, '').trim();
+  const cleaned = singleLine(String(errorFallback ?? '').replace(ANSI_ESCAPE_RE, ''));
   if (cleaned) {
-    return `${label}\n` + cleaned.split('\n').slice(0, 4).map((l) => '  ' + singleLine(l)).join('\n');
+    return `${label}\n  ${cleaned}`;
   }
-  return `${label}\n  暂无额度快照`;
+  return `${label}\n  5h 剩余：暂无\n  7d 剩余：暂无`;
 }
 
 function findStatebarBinary(name, envKey, env = process.env) {
@@ -1183,14 +1204,65 @@ function findStatebarBinary(name, envKey, env = process.env) {
   });
 }
 
-async function runStatebarCli(bin, args, env) {
-  try {
-    const childEnv = { ...stripHostSessionEnv(env), CODEX_STATEBAR_NO_UPDATE: '1', NO_COLOR: '1' };
-    const { stdout } = await execFileAsync(bin, args, { env: childEnv, timeout: 8000, maxBuffer: 512 * 1024 });
-    return { ok: true, stdout: String(stdout ?? '') };
-  } catch (error) {
-    return { ok: false, stdout: String(error?.stdout ?? ''), error: singleLine(error?.message || String(error)) };
-  }
+function runStatebarCli(bin, args, env, timeoutMs = STATEBAR_TIMEOUT_MS) {
+  const childEnv = { ...stripHostSessionEnv(env), CODEX_STATEBAR_NO_UPDATE: '1', NO_COLOR: '1' };
+  return new Promise((resolve) => {
+    let settled = false;
+    let failure = null;
+    let bytes = 0;
+    const outChunks = [];
+    let stderrText = '';
+    const child = spawn(bin, args, {
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    let killTimer = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      failure = `命令超时（>${Math.round(timeoutMs / 1000)}s）：${singleLine(bin)}`;
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+      killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      }, 1000);
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk) => {
+      bytes += chunk.byteLength;
+      if (bytes > MAX_STATEBAR_STDOUT_BYTES) {
+        failure = '命令输出超过 512KB 上限';
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      } else {
+        outChunks.push(chunk);
+      }
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderrText.length < 2048) stderrText += chunk.toString('utf8');
+    });
+    child.once('error', (error) => {
+      finish({ ok: false, stdout: '', error: singleLine(error?.message || String(error)) });
+    });
+    child.once('close', (code) => {
+      const stdout = Buffer.concat(outChunks).toString('utf8');
+      if (failure) return finish({ ok: false, stdout, error: failure });
+      if (code === 0) return finish({ ok: true, stdout, error: '' });
+      const errDetail = singleLine(stderrText.trim()).slice(0, 240);
+      finish({ ok: false, stdout, error: errDetail || `命令退出码 ${String(code)}` });
+    });
+  });
 }
 
 function parseJsonObject(raw) {
@@ -1206,6 +1278,51 @@ function parseJsonObject(raw) {
   return null;
 }
 
+function collectCodexCandidateThreadIds(env, hub) {
+  const ids = [];
+  const seen = new Set();
+  const push = (id) => {
+    const norm = typeof id === 'string' ? id.trim().toLowerCase() : '';
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    ids.push(norm);
+  };
+  const targetAddr = hub?.target ? resolveHubTarget(hub.target, env).address : null;
+  if (targetAddr?.startsWith('codex:')) {
+    push(targetAddr.slice('codex:'.length));
+  }
+  try {
+    const prevCodex = process.env.CODEX_HOME;
+    const prevHome = process.env.HOME;
+    try {
+      if (env?.HOME) process.env.HOME = env.HOME;
+      if (env?.CODEX_HOME) process.env.CODEX_HOME = env.CODEX_HOME;
+      for (const item of codexHistory(8)) {
+        push(item?.threadId);
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevCodex === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodex;
+    }
+  } catch {}
+  return ids;
+}
+
+function readCodexRolloutQuotaFallback(threadIds, env) {
+  for (const id of threadIds) {
+    const rolloutPath = findCodexRolloutPath(id, env);
+    if (!rolloutPath) continue;
+    const rl = extractCodexRolloutRateLimits(rolloutPath);
+    if (!rl) continue;
+    const synthetic = { success: true, rate_limits: rl };
+    const q = collectQuotaRemaining(synthetic);
+    if (q.fiveHour !== null || q.sevenDay !== null) return synthetic;
+  }
+  return null;
+}
+
 export async function queryStatebarSummary(scope = 'all', env = process.env, hub = null) {
   const wantAgs = scope === 'all' || scope === 'ags' || scope === 'agy';
   const wantCxs = scope === 'all' || scope === 'cxs' || scope === 'codex';
@@ -1216,54 +1333,135 @@ export async function queryStatebarSummary(scope = 'all', env = process.env, hub
     if (agsBin) {
       const res = await runStatebarCli(agsBin, ['--json-output'], env);
       const parsed = parseJsonObject(res.stdout);
-      sections.push(formatStatebarSection('Antigravity (ags)', parsed, parsed ? '' : res.stdout || res.error));
+      sections.push(formatStatebarSection('Antigravity', parsed, parsed ? '' : res.error || res.stdout));
     } else if (!wantCxs) {
-      sections.push('Antigravity (ags)\n  未检测到 ags 命令（可安装 agy-statebar 后重试）');
+      sections.push('Antigravity\n  未检测到 ags 命令');
     }
   }
 
   if (wantCxs) {
     const cxsBin = findStatebarBinary('cxs', 'ROOM_CXS_BIN', env);
+    const threadIds = collectCodexCandidateThreadIds(env, hub);
     if (cxsBin) {
-      let threadId = null;
-      const targetAddr = hub?.target ? resolveHubTarget(hub.target, env).address : null;
-      if (targetAddr?.startsWith('codex:')) {
-        threadId = targetAddr.slice('codex:'.length);
-      } else {
-        try {
-          const prevCodex = process.env.CODEX_HOME;
-          const prevHome = process.env.HOME;
-          try {
-            if (env?.HOME) process.env.HOME = env.HOME;
-            if (env?.CODEX_HOME) process.env.CODEX_HOME = env.CODEX_HOME;
-            threadId = codexHistory(1)[0]?.threadId ?? null;
-          } finally {
-            if (prevHome === undefined) delete process.env.HOME;
-            else process.env.HOME = prevHome;
-            if (prevCodex === undefined) delete process.env.CODEX_HOME;
-            else process.env.CODEX_HOME = prevCodex;
-          }
-        } catch {}
-      }
-      const baseArgs = threadId ? ['--session', threadId, '--no-auto-update'] : ['--no-auto-update'];
+      const primaryThread = threadIds[0] || null;
+      const baseArgs = primaryThread ? ['--session', primaryThread, '--no-auto-update'] : ['--no-auto-update'];
       const jsonRes = await runStatebarCli(cxsBin, [...baseArgs, '--json-output'], env);
-      const parsed = parseJsonObject(jsonRes.stdout);
-      let plain = '';
-      const hasQuota = Boolean(parsed?.five_hour || parsed?.weekly || parsed?.rate_limits?.primary || parsed?.rate_limits?.secondary);
-      if (!parsed || !hasQuota) {
-        const plainRes = await runStatebarCli(cxsBin, [...baseArgs, '--no-color'], env);
-        plain = plainRes.stdout;
+      let parsed = parseJsonObject(jsonRes.stdout);
+      const q = collectQuotaRemaining(parsed);
+      if (q.fiveHour === null && q.sevenDay === null) {
+        const rolloutQuota = readCodexRolloutQuotaFallback(threadIds, env);
+        if (rolloutQuota) parsed = rolloutQuota;
       }
-      sections.push(formatStatebarSection('Codex (cxs)', parsed, plain || jsonRes.error));
-    } else if (!wantAgs) {
-      sections.push('Codex (cxs)\n  未检测到 cxs 命令（可安装 codex-statebar 后重试）');
+      sections.push(formatStatebarSection('Codex', parsed, parsed ? '' : jsonRes.error || jsonRes.stdout));
+    } else {
+      const rolloutQuota = readCodexRolloutQuotaFallback(threadIds, env);
+      if (rolloutQuota) {
+        sections.push(formatStatebarSection('Codex', rolloutQuota));
+      } else if (!wantAgs) {
+        sections.push('Codex\n  未检测到 cxs 命令');
+      }
     }
   }
 
   if (!sections.length) {
-    return '未检测到本机 ags（Antigravity Statebar）或 cxs（Codex Statebar），安装后即可在飞书用 /statebar 查看实时额度。';
+    return '未检测到本机 ags 或 cxs，无法读取额度。';
   }
-  return ['📊 实时额度（Statebar）', '', ...sections].join('\n');
+  return sections.join('\n');
+}
+
+function registerFreshHubPeer(address, cwd, env, status = 'available') {
+  const split = address.indexOf(':');
+  const host = split > 0 ? address.slice(0, split) : '';
+  const sessionId = split > 0 ? address.slice(split + 1) : '';
+  let boundTarget = address;
+  let room;
+  try {
+    room = new Room(null, env?.ROOM_HOME);
+    room.catalog.db.prepare('INSERT OR IGNORE INTO peers(address) VALUES(?)').run(address);
+    room.catalog.db
+      .prepare(
+        `INSERT INTO room_activity(address, status, observed_at, cwd, pid)
+         VALUES(?, ?, ?, ?, NULL)
+         ON CONFLICT(address) DO UPDATE SET
+           status = excluded.status,
+           cwd = COALESCE(excluded.cwd, room_activity.cwd),
+           observed_at = excluded.observed_at`
+      )
+      .run(address, status, Date.now(), cwd || null);
+    const entry = room.catalog.list().find((p) => p.address === address);
+    if (entry?.id) {
+      boundTarget = entry.id;
+    } else if (host && sessionId) {
+      boundTarget = `${host}-${sessionId.slice(0, 8)}`;
+    }
+  } catch {
+    boundTarget = address;
+  } finally {
+    room?.close();
+  }
+  try {
+    markRemoteSession(address, env);
+  } catch {}
+  return boundTarget;
+}
+
+export async function createFreshHubSession({ host = null, hub = null, env = process.env, signal = null, deps = {} } = {}) {
+  const currentHub = hub || hubState(readState(env));
+  const currentResolved = currentHub?.target ? resolveHubTarget(currentHub.target, env) : { address: null, cwd: null };
+  const normalizedHost =
+    host === 'codex'
+      ? 'codex'
+      : host === 'agy' || host === 'antigravity'
+        ? 'antigravity'
+        : currentResolved.address?.startsWith('codex:')
+          ? 'codex'
+          : 'antigravity';
+  const cwd = currentResolved.cwd || existingDir(currentHub?.defaultCwd) || homedir();
+
+  if (normalizedHost === 'antigravity') {
+    const roomHome = env?.ROOM_HOME || join(env?.HOME || homedir(), '.room');
+    const liveRes = deps.createAgySession
+      ? await deps.createAgySession({ home: roomHome, env, preferredAddress: currentResolved.address, cwd })
+      : await createHostSession('antigravity', { home: roomHome, env, preferredAddress: currentResolved.address, cwd });
+    if (liveRes?.ok && liveRes.address) {
+      const boundTarget = registerFreshHubPeer(liveRes.address, liveRes.cwd || cwd, env, 'available');
+      configureHub({ target: boundTarget, defaultCwd: liveRes.cwd || cwd }, env);
+      return { ok: true, host: 'antigravity', address: liveRes.address, target: boundTarget, mode: 'live' };
+    }
+    if (liveRes && liveRes.reason === 'error' && !deps.runAgy) {
+      return { ok: false, host: 'antigravity', error: liveRes.error || '创建 Antigravity 会话失败' };
+    }
+
+    const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
+    if (!agyBin) {
+      return { ok: false, host: 'antigravity', error: liveRes?.error || '未找到本机 agy 可执行文件' };
+    }
+    const res = deps.runAgy
+      ? await deps.runAgy({ conversationId: null, prompt: CLEAR_INIT_PROMPT, cwd, target: null, event: null })
+      : await runAgyConversation({ bin: agyBin, conversationId: null, prompt: CLEAR_INIT_PROMPT, cwd, env, timeoutS: 120, signal });
+    if (!res?.ok || !res.conversationId) {
+      return { ok: false, host: 'antigravity', error: singleLine(res?.error || '未能获取新 Antigravity 会话 ID') };
+    }
+    const address = 'antigravity:' + String(res.conversationId).toLowerCase();
+    const boundTarget = registerFreshHubPeer(address, cwd, env, 'offline');
+    configureHub({ target: boundTarget, defaultCwd: cwd }, env);
+    return { ok: true, host: 'antigravity', address, target: boundTarget, mode: 'offline' };
+  }
+
+  const codexBin = deps.runCodex ? 'injected' : findCodexBinary(env);
+  if (!codexBin) {
+    return { ok: false, host: 'codex', error: '未找到本机 codex 可执行文件' };
+  }
+  const res = deps.runCodex
+    ? await deps.runCodex({ threadId: null, prompt: CLEAR_INIT_PROMPT, cwd, target: null, event: null })
+    : await runCodexConversation({ bin: codexBin, threadId: null, prompt: CLEAR_INIT_PROMPT, cwd, env, timeoutS: 120, signal });
+  if (!res?.ok || !res.threadId) {
+    return { ok: false, host: 'codex', error: singleLine(res?.error || '未能获取新 Codex 会话 ID') };
+  }
+  const address = 'codex:' + String(res.threadId).toLowerCase();
+  const boundTarget = registerFreshHubPeer(address, cwd, env, 'offline');
+  configureHub({ target: boundTarget, defaultCwd: cwd }, env);
+  return { ok: true, host: 'codex', address, target: boundTarget, mode: 'exec' };
 }
 
 async function formatHubWhoText(h, env) {
@@ -1346,8 +1544,9 @@ export async function handleBotMessage(event, deps) {
       'Room 飞书个人指挥台指令：',
       '• /who — 查看本机在线和已登记会话',
       '• /to <会话别名|短ID|地址> — 切换默认接单会话',
+      '• /clear [agy|codex] — 新开一个会话并切换为默认接单',
       '• /status — 查看守护进程、版本、离机状态与待办统计',
-      '• /statebar [ags|cxs] — 查看 agy 与 Codex 实时额度',
+      '• /statebar [ags|cxs] — 查看 5h 与 7d 剩余额度',
       '• /away [on|off|status] — 切换离机审批模式',
       '• #<会话> <需求> — 临时派单给指定会话（不改默认接单）'
     ].join('\n');
@@ -1400,6 +1599,23 @@ export async function handleBotMessage(event, deps) {
     ];
     await sendBotText(run, h.ownerOpenId, lines.join('\n')).catch(() => {});
     return { handled: 'status', away, pendingCount, pendingDemands: h.pendingDemands.length };
+  }
+
+  const clearCmd = /^\/clear(?:\s+(agy|antigravity|codex))?$/i.exec(text);
+  if (clearCmd) {
+    const hostArg = clearCmd[1] ? clearCmd[1].toLowerCase() : null;
+    const res = deps.createFreshSession
+      ? await deps.createFreshSession({ host: hostArg, hub: h, env, signal: deps.signal })
+      : await createFreshHubSession({ host: hostArg, hub: h, env, signal: deps.signal, deps });
+    if (!res?.ok) {
+      await sendBotText(run, h.ownerOpenId, `新开会话失败：${singleLine(res?.error || '未知错误')}`).catch(() => {});
+      return { handled: 'clear-failed', error: res?.error || 'unknown' };
+    }
+    const hostLabel = res.host === 'codex' ? 'Codex' : 'Antigravity';
+    const suffix = res.target && res.target !== res.address ? ` (${res.address})` : '';
+    await sendBotText(run, h.ownerOpenId, `已新开 ${hostLabel} 会话并切换为默认接单：${singleLine(res.target || res.address)}${suffix}`).catch(() => {});
+    log(`hub: /clear created ${res.address} (${res.mode || 'ok'}) and switched target -> ${res.target}`);
+    return { handled: 'clear', host: res.host, address: res.address, target: res.target, mode: res.mode };
   }
 
   const statebarCmd = /^\/statebar(?:\s+(ags|agy|cxs|codex|all))?$/i.exec(text);
@@ -1562,8 +1778,7 @@ export async function handleBotMessage(event, deps) {
     if (delivery.id) {
       recordPendingDemand(delivery.id, route.target, env, deps.now ? deps.now() : Date.now(), resolvedTarget.address);
     }
-    const suffix = demandWakeSuffix(delivery.code, delivery.wake);
-    await sendBotText(run, h.ownerOpenId, `已派发给 ${singleLine(route.target)}${suffix}`).catch(() => {});
+    await sendBotText(run, h.ownerOpenId, demandAckText(route.target, delivery.code, delivery.wake)).catch(() => {});
     log(`hub: dispatched demand ${event.message_id} -> ${route.target} (exit ${delivery.code}, wake ${String(delivery.wake ?? 'unknown')})`);
     return { handled: 'demand', target: route.target, code: delivery.code, wake: delivery.wake, id: delivery.id };
   }

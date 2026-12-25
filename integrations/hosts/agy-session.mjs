@@ -287,3 +287,99 @@ export async function deliverAntigravity(message, options = {}) {
     return { delivery: 'unknown', detail: 'Antigravity agentapi outcome unknown; do not resend.' };
   }
 }
+
+async function postConversationService(endpoint, method, body, timeoutMs = 5000) {
+  const url = `http://${endpoint.lsAddress}/product.v1.ConversationService/${method}`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'x-antigravity-csrf-token': endpoint.csrfToken
+    },
+    body: JSON.stringify(body || {}),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}: ${singleLine(text).slice(0, 160)}`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error('Antigravity ConversationService 返回了无效 JSON');
+  }
+}
+
+export async function createAntigravityConversation({ home, env = process.env, preferredAddress = null, cwd = null } = {}) {
+  if (!home) return { ok: false, reason: 'offline', error: 'Room home unavailable.' };
+  const snapshot = readEndpoints(home);
+  const candidates = [];
+  const preferredKey =
+    typeof preferredAddress === 'string' && preferredAddress.startsWith('antigravity:')
+      ? preferredAddress.toLowerCase()
+      : null;
+  for (const [key, entry] of Object.entries(snapshot)) {
+    if (!key.startsWith('antigravity:') || !entry || typeof entry !== 'object') continue;
+    if (!parseLoopbackAddress(entry.lsAddress) || !entry.csrfToken) continue;
+    candidates.push({ key, entry, preferred: key === preferredKey });
+  }
+  candidates.sort((a, b) => Number(b.preferred) - Number(a.preferred) || (b.entry.updatedAt || 0) - (a.entry.updatedAt || 0));
+
+  let chosen = null;
+  for (const item of candidates) {
+    if (await probeLoopback(item.entry.lsAddress)) {
+      chosen = item;
+      break;
+    }
+  }
+  if (!chosen) {
+    return { ok: false, reason: 'offline', error: '未检测到在线的 Antigravity 服务窗口' };
+  }
+
+  const createBody = {};
+  if (preferredKey && chosen.key === preferredKey) {
+    const oldId = preferredKey.slice('antigravity:'.length);
+    if (UUID_RE.test(oldId)) {
+      try {
+        const meta = await postConversationService(chosen.entry, 'GetConversation', { conversationId: oldId }, 2500);
+        const projectId = meta?.metadata?.projectId;
+        const environmentId = meta?.metadata?.environmentId;
+        if (typeof projectId === 'string' && projectId) {
+          createBody.projectId = projectId;
+          if (typeof environmentId === 'string' && environmentId) {
+            createBody.environmentId = environmentId;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  let created;
+  try {
+    created = await postConversationService(chosen.entry, 'CreateConversation', createBody, 5000);
+  } catch (error) {
+    return { ok: false, reason: 'error', error: singleLine(error?.message || String(error)) };
+  }
+  const rawId = String(created?.conversation?.id || created?.id || '').trim().toLowerCase();
+  if (!UUID_RE.test(rawId)) {
+    return { ok: false, reason: 'error', error: 'Antigravity 未返回有效的新会话 ID' };
+  }
+
+  const address = 'antigravity:' + rawId;
+  const resolvedCwd = existingDirectory(cwd) || existingDirectory(chosen.entry.cwd) || null;
+  try {
+    updateEndpoints(home, env, (endpoints) => {
+      endpoints[address] = {
+        lsAddress: chosen.entry.lsAddress,
+        csrfToken: chosen.entry.csrfToken,
+        exe: chosen.entry.exe || null,
+        cwd: resolvedCwd,
+        updatedAt: Date.now()
+      };
+      return true;
+    });
+  } catch {}
+
+  return { ok: true, conversationId: rawId, address, cwd: resolvedCwd, mode: 'live' };
+}

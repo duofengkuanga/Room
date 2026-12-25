@@ -44,6 +44,7 @@ import { Room } from '../lib/room.mjs';
 import {
   buildApprovalCard,
   configureHub,
+  createFreshHubSession,
   formatStatebarSection,
   handleBotMessage,
   handleCardAction,
@@ -58,6 +59,9 @@ import {
   syncApprovalCard,
   syncHubReplies
 } from '../integrations/lark/hub.mjs';
+import { createServer } from 'node:http';
+import { extractCodexRolloutRateLimits } from '../lib/codex-rollout.mjs';
+import { agyEndpointsPath } from '../integrations/hosts/agy-session.mjs';
 import { readState } from '../integrations/lark/lark.mjs';
 
 const run = promisify(execFile);
@@ -548,7 +552,7 @@ test('hub delivers live antigravity windows via room dm first and falls back to 
   );
   assert.equal(liveRes.handled, 'demand');
   assert.equal(liveRes.wake, 'accepted');
-  assert.match(sentTexts[0], /已唤醒处理中，完成后自动回复/);
+  assert.equal(sentTexts[0], '[啊？][啊？][啊？]');
   assert.equal(existsSync(invocationsPath), false);
 
   await agySession.reply(liveRes.id, '当前在 main，无未推送提交。');
@@ -1367,7 +1371,7 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_${botReplies.length}` } }) };
   };
 
-  // Fake ags & cxs binaries for /statebar
+  // Fake ags & cxs binaries for /statebar — explicitly drain stdin to EOF to lock down the stdin-hang regression
   const sbDir = join(env.HOME, 'sb-bin');
   mkdirSync(sbDir, { recursive: true });
   const fakeAgs = join(sbDir, 'ags');
@@ -1376,7 +1380,10 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     fakeAgs,
     [
       '#!' + process.execPath,
-      'console.log(JSON.stringify({ success: true, model: { display_name: "Gemini Neon (High)" }, session: { plan_tier: "Google AI Pro" }, five_hour: { used_pct: 52.5, remaining_pct: 47.5, reset_in: "1h10m", projection: "→70%" }, weekly: { used_pct: 30, remaining_pct: 70, reset_in: "3d" }, context: { used_pct: 44.2, cache_hit: "98%" }, workspace: { project: "Room", branch: "main" } }));'
+      'process.stdin.resume();',
+      'process.stdin.on("end", () => {',
+      '  console.log(JSON.stringify({ success: true, model: { display_name: "Gemini Neon (High)" }, session: { plan_tier: "Google AI Pro" }, five_hour: { used_pct: 52.5, remaining_pct: 47.5, reset_in: "1h10m", projection: "→70%" }, weekly: { used_pct: 30, remaining_pct: 70, reset_in: "3d" }, context: { used_pct: 44.2, cache_hit: "98%" }, workspace: { project: "Room", branch: "main" } }));',
+      '});'
     ].join('\n'),
     { mode: 0o700 }
   );
@@ -1384,12 +1391,44 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     fakeCxs,
     [
       '#!' + process.execPath,
-      'if (process.argv.includes("--json-output")) console.log(JSON.stringify({ success: true, source: "waiting", meta: { display_name: "gpt-6-luna" } }));',
-      'else console.log("7d ··· 12% │ gpt-6-luna ■ 5%\\n⎇ main · Room");'
+      'process.stdin.resume();',
+      'process.stdin.on("end", () => {',
+      '  console.log(JSON.stringify({ success: true, source: "waiting", meta: { display_name: "gpt-6-luna" } }));',
+      '});'
     ].join('\n'),
     { mode: 0o700 }
   );
-  const sbEnv = { ...env, ROOM_AGS_BIN: fakeAgs, ROOM_CXS_BIN: fakeCxs };
+
+  // Seed a Codex rollout with 5h (300m) & 7d (10080m) rate_limits so cxs waiting falls back to rollout
+  const codexThread = '01a2ac74-20b9-74d3-bbc0-28dca1de0479';
+  const sbCodexHome = join(env.HOME, '.codex');
+  const codexSessDir = join(sbCodexHome, 'sessions', '2026', '12', '25');
+  mkdirSync(codexSessDir, { recursive: true });
+  writeFileSync(
+    join(sbCodexHome, 'history.jsonl'),
+    JSON.stringify({ session_id: codexThread, ts: 1798189622, text: 'hi' }) + '\n'
+  );
+  const rolloutFile = join(codexSessDir, `rollout-2026-12-25T17-07-01-${codexThread}.jsonl`);
+  writeFileSync(
+    rolloutFile,
+    [
+      JSON.stringify({ type: 'session_meta', payload: { id: codexThread, cwd: env.HOME } }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          rate_limits: {
+            limit_id: 'codex',
+            primary: { used_percent: 12.5, window_minutes: 300, resets_at: 1798275593 },
+            secondary: { used_percent: 4.0, window_minutes: 10080, resets_at: 1798275653 }
+          }
+        }
+      })
+    ].join('\n') + '\n'
+  );
+  assert.equal(extractCodexRolloutRateLimits(rolloutFile)?.secondary?.used_percent, 4.0);
+
+  const sbEnv = { ...env, CODEX_HOME: sbCodexHome, ROOM_AGS_BIN: fakeAgs, ROOM_CXS_BIN: fakeCxs };
   const deps = { env: sbEnv, run: fakeRun, deliver: async () => ({ code: 0, wake: 'accepted', id: 'm1' }), log: () => {} };
 
   const mkMsg = (id, content) => ({
@@ -1403,6 +1442,7 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
 
   assert.equal((await handleBotMessage(mkMsg('om_cmd_help', '/help'), deps)).handled, 'help');
   assert.match(botReplies.at(-1), /\/statebar/);
+  assert.match(botReplies.at(-1), /\/clear/);
 
   assert.equal((await handleBotMessage(mkMsg('om_cmd_who', '/who'), deps)).handled, 'who');
   assert.match(botReplies.at(-1), /alpha ★默认/);
@@ -1417,13 +1457,109 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.match(botReplies.at(-1), /默认接单：sample:worker/);
 
   assert.equal((await handleBotMessage(mkMsg('om_cmd_sb', '/statebar'), deps)).handled, 'statebar');
-  assert.match(botReplies.at(-1), /5h 额度：已用 52\.5% · 剩余 47\.5%/);
-  assert.match(botReplies.at(-1), /Antigravity \(ags\)/);
-  assert.match(botReplies.at(-1), /Codex \(cxs\)/);
-  assert.match(botReplies.at(-1), /gpt-6-luna/);
+  const sbReply = botReplies.at(-1);
+  assert.equal(
+    sbReply,
+    ['Antigravity', '  5h 剩余：47.5%', '  7d 剩余：70%', 'Codex', '  5h 剩余：87.5%', '  7d 剩余：96%'].join('\n')
+  );
+  assert.doesNotMatch(sbReply, /Gemini Neon|Google AI Pro|gpt-6-luna|上下文|项目|重置|预计|已用/);
 
   const agsOnly = await queryStatebarSummary('ags', sbEnv, hubState(readState(sbEnv)));
-  assert.match(agsOnly, /Gemini Neon/);
-  assert.doesNotMatch(agsOnly, /Codex \(cxs\)/);
+  assert.equal(agsOnly, ['Antigravity', '  5h 剩余：47.5%', '  7d 剩余：70%'].join('\n'));
   assert.match(formatStatebarSection('Demo', { success: false, error: 'no data' }), /no data/);
+
+  // 5. Hub Bot /clear: live Antigravity ConversationService, offline agy fallback, and Codex exec
+  const oldAgyId = '27df7bdc-9397-4339-96a5-3b004942998d';
+  const newAgyId = '99999999-1111-4222-8333-444444444444';
+  const lsCalls = [];
+  const lsServer = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      lsCalls.push({ url: req.url, csrf: req.headers['x-antigravity-csrf-token'], body: JSON.parse(raw || '{}') });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url?.endsWith('/GetConversation')) {
+        res.end(JSON.stringify({ id: oldAgyId, metadata: { projectId: 'proj-room', environmentId: 'env-main' } }));
+      } else if (req.url?.endsWith('/CreateConversation')) {
+        res.end(JSON.stringify({ conversation: { id: newAgyId } }));
+      } else {
+        res.writeHead(404);
+        res.end('{}');
+      }
+    });
+  });
+  await new Promise((resolve) => lsServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => lsServer.close());
+  const lsPort = lsServer.address().port;
+
+  const oldRoom = new Room(null, sbEnv.ROOM_HOME);
+  oldRoom.catalog.db.prepare('INSERT OR IGNORE INTO peers(address) VALUES(?)').run('antigravity:' + oldAgyId);
+  oldRoom.catalog.db
+    .prepare("INSERT OR REPLACE INTO room_activity(address, status, observed_at, cwd, pid) VALUES(?, 'available', ?, ?, NULL)")
+    .run('antigravity:' + oldAgyId, Date.now(), sbEnv.HOME);
+  oldRoom.close();
+  writeFileSync(
+    agyEndpointsPath(sbEnv.ROOM_HOME),
+    JSON.stringify({
+      ['antigravity:' + oldAgyId]: {
+        lsAddress: `127.0.0.1:${lsPort}`,
+        csrfToken: 'tok-test-123',
+        exe: null,
+        cwd: sbEnv.HOME,
+        updatedAt: Date.now()
+      }
+    }),
+    { mode: 0o600 }
+  );
+  configureHub({ target: 'antigravity-27df7bdc', defaultCwd: sbEnv.HOME }, sbEnv);
+
+  const clearLiveRes = await handleBotMessage(mkMsg('om_cmd_clear_live', '/clear'), deps);
+  assert.equal(clearLiveRes.handled, 'clear');
+  assert.equal(clearLiveRes.host, 'antigravity');
+  assert.equal(clearLiveRes.mode, 'live');
+  assert.equal(clearLiveRes.address, 'antigravity:' + newAgyId);
+  assert.equal(clearLiveRes.target, 'antigravity-99999999');
+  assert.equal(hubState(readState(sbEnv)).target, 'antigravity-99999999');
+  assert.equal(resolveHubTarget('antigravity-99999999', sbEnv).address, 'antigravity:' + newAgyId);
+  const createReq = lsCalls.find((c) => c.url?.endsWith('/CreateConversation'));
+  assert.equal(createReq?.csrf, 'tok-test-123');
+  assert.deepEqual(createReq?.body, { projectId: 'proj-room', environmentId: 'env-main' });
+  const savedEndpoints = JSON.parse(readFileSync(agyEndpointsPath(sbEnv.ROOM_HOME), 'utf8'));
+  assert.equal(savedEndpoints['antigravity:' + newAgyId]?.lsAddress, `127.0.0.1:${lsPort}`);
+  assert.match(botReplies.at(-1), /已新开 Antigravity 会话并切换为默认接单：antigravity-99999999/);
+
+  // Offline /clear agy fallback when no live LS endpoint exists
+  rmSync(agyEndpointsPath(sbEnv.ROOM_HOME), { force: true });
+  const offlineAgyId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  let agyClearArg = null;
+  const offlineClear = await createFreshHubSession({
+    host: 'agy',
+    env: sbEnv,
+    deps: {
+      runAgy: async (opts) => {
+        agyClearArg = opts;
+        return { ok: true, response: '已就绪', conversationId: offlineAgyId };
+      }
+    }
+  });
+  assert.equal(offlineClear.ok, true);
+  assert.equal(offlineClear.mode, 'offline');
+  assert.equal(agyClearArg?.conversationId, null);
+  assert.equal(hubState(readState(sbEnv)).target, 'antigravity-aaaaaaaa');
+
+  // /clear codex creates new Codex thread and rebinds default target
+  const newCodexId = '11111111-2222-4333-8444-555555555555';
+  let codexClearArg = null;
+  const codexClear = await handleBotMessage(mkMsg('om_cmd_clear_codex', '/clear codex'), {
+    ...deps,
+    runCodex: async (opts) => {
+      codexClearArg = opts;
+      return { ok: true, response: '已就绪', threadId: newCodexId };
+    }
+  });
+  assert.equal(codexClear.handled, 'clear');
+  assert.equal(codexClear.host, 'codex');
+  assert.equal(codexClearArg?.threadId, null);
+  assert.equal(hubState(readState(sbEnv)).target, 'codex-11111111');
+  assert.match(botReplies.at(-1), /已新开 Codex 会话并切换为默认接单：codex-11111111/);
 });

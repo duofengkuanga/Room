@@ -88,8 +88,9 @@ room gate request --kind question --title "选择实现方案" --options "方案
 - **飞书个人 Bot 内置遥控命令**：在个人 Bot 1:1 单聊中可直接发送：
   - `/who` — 查看本机在线活跃与已登记会话；
   - `/to <会话别名|短ID|地址>` — 手机端切换默认接单会话；
+  - `/clear [agy|codex]` — 新开一个会话并自动切换为默认接单会话；
   - `/status` — 查看守护进程版本、离机状态、监听与待办统计；
-  - `/statebar [ags|cxs]` — 查看本机 Antigravity (`ags`) 与 Codex (`cxs`) 的实时额度（5h / 周额度 / 上下文）；
+  - `/statebar [ags|cxs]` — 查看本机 Antigravity (`ags`) 与 Codex (`cxs`) 的 5h 与 7d 剩余额度；
   - `/away [on|off|status]` — 切换离机审批模式；
   - `/help` — 查看内置命令说明。
 - **离机模式（Away）与探活兜底**：默认 `Away = off`，人在电脑前时审批和提问留在终端零打扰；出门前运行 `room gate away on` 或在飞书 Bot 1:1 发 `/away on` 即可切到飞书接管。由飞书 Bot 1:1 远程派发的会话会自动标记为远程任务，即使 `Away = off` 也会把提问/审批送回飞书；对纯本地无 shell 拼接的 `room reply / who / inbox` 命令自动免二次审批。若飞书守护进程未运行或等待超时，钩子自动安全退回终端确认，绝不卡死或粗暴拒绝。
