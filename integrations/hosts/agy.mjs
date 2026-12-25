@@ -122,8 +122,17 @@ function parseAnswer(stdout) {
     let result;
     try { result = JSON.parse(candidate); } catch { continue; }
     if (!result || typeof result.status !== 'string') continue;
-    if (result.status !== 'SUCCESS' || typeof result.response !== 'string' || !result.response.trim()) break;
-    return { text: result.response, conversation: uuid.test(result.conversation_id) ? result.conversation_id : null };
+    if (result.status === 'SUCCESS' && typeof result.response === 'string' && result.response.trim()) {
+      return { text: result.response, conversation: uuid.test(result.conversation_id) ? result.conversation_id : null };
+    }
+    if (result.status === 'SUCCESS' && Array.isArray(result.denied_actions) && result.denied_actions.length) {
+      const actions = result.denied_actions
+        .map((a) => a?.display_name || a?.action)
+        .filter(Boolean)
+        .join(', ');
+      throw new Error(`agy blocked by headless permission prompt (${actions || 'unknown tool'}).`);
+    }
+    break;
   }
   throw new Error('agy returned no final result.');
 }

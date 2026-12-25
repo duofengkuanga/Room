@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import {
   getAwayMode,
+  isAgyGateHookInstalled,
   listInterventions,
   markRemoteSession,
   normalizeGateId,
@@ -551,7 +552,7 @@ function formatAgyDemandPrompt(body, event) {
   return [
     `[飞书 Bot 新需求] 本人通过飞书个人指挥台发来指令（消息 ${singleLine(event.message_id)}）。`,
     '请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 以免重复发送。',
-    '中途如需用户做决定或补充信息，请直接调用 ask_question。',
+    '当前为后台无界面执行模式：优先基于当前工作区内容作答，避免读取非必要的受保护配置目录；若需提权命令、读写受保护/项目外文件或向用户提问，请正常发起调用（已接入飞书审批卡等待确认），若被拒绝请直接依据已有信息完成答复，勿重复尝试。',
     '',
     '用户发来的内容：',
     content
@@ -610,8 +611,24 @@ export function findAgyBinary(env = process.env) {
   return null;
 }
 
-export function parseAgyPrintResponse(stdout) {
+function formatDeniedActions(denied) {
+  if (!Array.isArray(denied) || !denied.length) return '';
+  const labels = [];
+  for (const item of denied) {
+    if (!item || typeof item !== 'object') continue;
+    const action = typeof item.action === 'string' ? item.action.trim() : '';
+    const display = typeof item.display_name === 'string' ? item.display_name.trim() : '';
+    const label = display && action && display.toLowerCase() !== action.toLowerCase()
+      ? `${display} (${action})`
+      : display || action;
+    if (label && !labels.includes(label)) labels.push(label);
+  }
+  return labels.join('、');
+}
+
+export function parseAgyPrintResponse(stdout, stderr = '') {
   const output = String(stdout ?? '').trim();
+  const errOut = String(stderr ?? '').trim();
   let lastError = null;
   for (const candidate of [output, ...output.split('\n').reverse()]) {
     let result;
@@ -627,15 +644,28 @@ export function parseAgyPrintResponse(stdout) {
         conversationId: UUID_RE.test(result.conversation_id || '') ? result.conversation_id : null
       };
     }
-    if (typeof result.error === 'string' && result.error.trim()) lastError = result.error.trim();
-    else if (typeof result.message === 'string' && result.message.trim()) lastError = result.message.trim();
-    else lastError = `agy 返回状态 ${result.status}`;
+    if (typeof result.error === 'string' && result.error.trim()) {
+      lastError = result.error.trim();
+    } else if (typeof result.message === 'string' && result.message.trim()) {
+      lastError = result.message.trim();
+    } else if (result.status === 'SUCCESS') {
+      const denied = formatDeniedActions(result.denied_actions);
+      if (denied) {
+        lastError = `后台执行触发了工具权限拦截（${denied}），未产出回复。请运行 room gate install agy 接入飞书审批，或在桌面打开会话窗口处理。`;
+      } else if (/auto-denied|permission/i.test(errOut)) {
+        lastError = '后台执行触发了工具权限拦截，未产出回复。请运行 room gate install agy 接入飞书审批，或在桌面打开会话窗口处理。';
+      } else {
+        lastError = 'agy 本轮已结束但未输出最终回复（可能被权限拦截或中途取消）';
+      }
+    } else {
+      lastError = `agy 返回状态 ${result.status}`;
+    }
     break;
   }
   throw new Error(lastError || 'agy 未返回有效结果');
 }
 
-export function runAgyConversation({ bin, conversationId, prompt, cwd, env = process.env, timeoutS, signal }) {
+export function runAgyConversation({ bin, conversationId, prompt, cwd, env = process.env, timeoutS, signal, gateProtected }) {
   const effectiveTimeoutS =
     Number.isFinite(timeoutS) && timeoutS > 0
       ? Math.floor(timeoutS)
@@ -645,7 +675,12 @@ export function runAgyConversation({ bin, conversationId, prompt, cwd, env = pro
   const childEnv = stripHostSessionEnv(env);
   delete childEnv.BUN_BE_BUN;
   const workDir = existingDir(cwd) || homedir();
+  const useGateBridge =
+    typeof gateProtected === 'boolean' ? gateProtected : isAgyGateHookInstalled({ workspace: workDir }, env);
   const args = ['-p', prompt, '--conversation', conversationId, '--output-format', 'json', '--print-timeout', `${effectiveTimeoutS}s`];
+  if (useGateBridge) {
+    args.push('--sandbox', '--dangerously-skip-permissions');
+  }
 
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
@@ -703,7 +738,7 @@ export function runAgyConversation({ bin, conversationId, prompt, cwd, env = pro
       const out = Buffer.concat(chunks).toString('utf8');
       if (failure) return finish({ ok: false, error: failure });
       try {
-        const parsed = parseAgyPrintResponse(out);
+        const parsed = parseAgyPrintResponse(out, stderrText);
         if (code === 0) return finish({ ok: true, response: parsed.text, conversationId: parsed.conversationId || conversationId });
       } catch (error) {
         if (code === 0) return finish({ ok: false, error: error.message });

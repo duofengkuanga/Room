@@ -17,6 +17,7 @@ import {
   getIntervention,
   installAgyGateHook,
   installCodexGateHook,
+  isAgyGateHookInstalled,
   isRemoteSession,
   listInterventions,
   markRemoteSession,
@@ -99,12 +100,74 @@ test('gate lifecycle: permanent pending, idempotent resolve, cancel, and wait wa
 test('agy PreToolUse hook ignores normal tools, intercepts ask_question & BypassSandbox, and installs hooks.json cleanly', async (t) => {
   const env = makeTempEnv(t);
 
-  // Normal sandboxed run_command and read_file are ignored
+  // Normal sandboxed run_command and safe read/write/edit inside workspace or /tmp are ignored
   assert.equal(
-    buildAgyInterventionSpec({ toolCall: { name: 'run_command', args: { CommandLine: 'ls -la', BypassSandbox: false } } }),
+    buildAgyInterventionSpec({ toolCall: { name: 'run_command', args: { CommandLine: 'ls -la', BypassSandbox: false } } }, env),
     null
   );
-  assert.equal(buildAgyInterventionSpec({ toolCall: { name: 'read_file', args: { Path: '/tmp/a' } } }), null);
+  assert.equal(buildAgyInterventionSpec({ toolCall: { name: 'read_file', args: { Path: '/tmp/a' } } }, env), null);
+  assert.equal(
+    buildAgyInterventionSpec(
+      {
+        cwd: '/Users/me/work/fe-mall',
+        workspacePaths: ['/Users/me/work/fe-mall'],
+        toolCall: { name: 'read_file', args: { Path: join(env.HOME, '.gemini', 'config', 'skills', 'demo', 'SKILL.md') } }
+      },
+      env
+    ),
+    null
+  );
+  assert.equal(
+    buildAgyInterventionSpec(
+      {
+        cwd: '/Users/me/work/fe-mall',
+        workspacePaths: ['/Users/me/work/fe-mall'],
+        toolCall: { name: 'edit_file', args: { Path: '/Users/me/work/fe-mall/src/index.js' } }
+      },
+      env
+    ),
+    null
+  );
+
+  // Protected read_file and out-of-workspace write_file / edit_file -> Feishu approval
+  const protectedReadSpec = buildAgyInterventionSpec(
+    {
+      conversationId: 'conv-1',
+      cwd: '/Users/me/work/fe-mall',
+      workspacePaths: ['/Users/me/work/fe-mall'],
+      lastUserInput: '检查对接状态',
+      toolCall: { name: 'read_file', args: { Path: join(env.HOME, '.gemini', 'config', 'hooks.json') } }
+    },
+    env
+  );
+  assert.equal(protectedReadSpec.kind, 'approval');
+  assert.equal(protectedReadSpec.toolName, 'read_file');
+  assert.match(protectedReadSpec.title, /读取受保护文件：hooks\.json/);
+
+  const outsideWriteSpec = buildAgyInterventionSpec(
+    {
+      conversationId: 'conv-1',
+      cwd: '/Users/me/work/fe-mall',
+      workspacePaths: ['/Users/me/work/fe-mall'],
+      toolCall: { name: 'write_file', args: { Path: '/Users/me/other/notes.md' } }
+    },
+    env
+  );
+  assert.equal(outsideWriteSpec.kind, 'approval');
+  assert.equal(outsideWriteSpec.toolName, 'write_file');
+  assert.match(outsideWriteSpec.title, /写入工作区外文件：notes\.md/);
+
+  const envEditSpec = buildAgyInterventionSpec(
+    {
+      conversationId: 'conv-1',
+      cwd: '/Users/me/work/fe-mall',
+      workspacePaths: ['/Users/me/work/fe-mall'],
+      toolCall: { name: 'edit_file', args: { Path: '/Users/me/work/fe-mall/.env' } }
+    },
+    env
+  );
+  assert.equal(envEditSpec.kind, 'approval');
+  assert.match(envEditSpec.title, /修改受保护文件：\.env/);
 
   // BypassSandbox: true -> approval (captures lastUserInput as context, timeout falls back to ask)
   const approvalSpec = buildAgyInterventionSpec({
@@ -200,16 +263,19 @@ test('agy PreToolUse hook ignores normal tools, intercepts ask_question & Bypass
   mkdirSync(cfgDir, { recursive: true });
   writeFileSync(join(cfgDir, 'hooks.json'), JSON.stringify({ custom: { Stop: [] } }, null, 2));
 
+  assert.equal(isAgyGateHookInstalled({}, env), false);
   const installed = installAgyGateHook('install', {}, env);
   assert.equal(installed.changed, true);
+  assert.equal(isAgyGateHookInstalled({}, env), true);
   assert.equal(existsSync(join(env.HOME, '.claude')), false);
   assert.ok(readdirSync(cfgDir).some((f) => f.startsWith('hooks.json.bak.')));
   const hooksAfter = JSON.parse(readFileSync(installed.target, 'utf8'));
   assert.ok(hooksAfter.custom);
-  assert.equal(hooksAfter['room-gate'].PreToolUse[0].matcher, 'run_command|ask_question');
+  assert.equal(hooksAfter['room-gate'].PreToolUse[0].matcher, 'run_command|ask_question|read_file|write_file|edit_file');
 
   const uninstalled = installAgyGateHook('uninstall', {}, env);
   assert.equal(uninstalled.changed, true);
+  assert.equal(isAgyGateHookInstalled({}, env), false);
   const hooksRemoved = JSON.parse(readFileSync(installed.target, 'utf8'));
   assert.equal(hooksRemoved['room-gate'], undefined);
   assert.ok(hooksRemoved.custom);
@@ -520,6 +586,58 @@ test('hub delivers live antigravity windows via room dm first and falls back to 
   const parts = splitBotText('a'.repeat(4000) + '\n' + 'b'.repeat(4000), 3500);
   assert.ok(parts.length >= 3);
   assert.equal(parseAgyPrintResponse('noise\n{"status":"SUCCESS","response":"ok","conversation_id":"' + convId + '"}').text, 'ok');
+  assert.throws(
+    () =>
+      parseAgyPrintResponse(
+        JSON.stringify({
+          conversation_id: convId,
+          status: 'SUCCESS',
+          response: '',
+          denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }]
+        })
+      ),
+    /工具权限拦截（ReadFile \(read_file\)）.*room gate install agy/
+  );
+  assert.throws(
+    () => parseAgyPrintResponse(JSON.stringify({ conversation_id: convId, status: 'SUCCESS', response: '' })),
+    /未输出最终回复/
+  );
+
+  // When room-gate hook is NOT installed, headless agy -p does NOT pass --dangerously-skip-permissions.
+  // When room-gate hook IS installed, headless agy -p passes --sandbox --dangerously-skip-permissions so Feishu gate is the sole authority.
+  const argsLogPath = join(env.HOME, 'agy-args.jsonl');
+  const probeBinDir = join(env.HOME, 'probe-bin');
+  mkdirSync(probeBinDir, { recursive: true });
+  const argsProbeAgy = join(probeBinDir, 'agy');
+  writeFileSync(
+    argsProbeAgy,
+    [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs");',
+      'fs.appendFileSync(process.env.AGY_ARGS_LOG, JSON.stringify(process.argv.slice(2)) + "\\n");',
+      'const conv = process.argv[process.argv.indexOf("--conversation") + 1];',
+      'console.log(JSON.stringify({ conversation_id: conv, status: "SUCCESS", response: "ok" }));'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  const probeEnv = { ...testEnv, ROOM_AGY_BIN: argsProbeAgy, AGY_ARGS_LOG: argsLogPath };
+  await handleBotMessage(
+    { message_id: 'om_user_nogate', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '无 hook 检查' },
+    { ...offlineDeps, env: probeEnv }
+  );
+  installAgyGateHook('install', {}, probeEnv);
+  await handleBotMessage(
+    { message_id: 'om_user_withgate', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '有 hook 检查' },
+    { ...offlineDeps, env: probeEnv }
+  );
+  const argRuns = readFileSync(argsLogPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.equal(argRuns.length, 2);
+  assert.equal(argRuns[0].includes('--dangerously-skip-permissions'), false);
+  assert.equal(argRuns[1].includes('--sandbox'), true);
+  assert.equal(argRuns[1].includes('--dangerously-skip-permissions'), true);
 });
 
 test('hub reports accurate wake state and auto-forwards Room replies back to Feishu once', async (t) => {

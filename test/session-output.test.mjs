@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { formatRoster } from '../lib/session-output.mjs';
+import { DatabaseSync } from '../lib/sqlite.mjs';
 
 const cli = fileURLToPath(new URL('../bin/room.mjs', import.meta.url));
 const thread = 'ab12cd34-aaaa-4abc-8ccc-123456789abc';
@@ -16,7 +17,8 @@ function fixture(t) {
   const env = {
     ...process.env, HOME:home, ROOM_HOME:join(home,'.room'), CODEX_HOME:join(home,'.codex'),
     GROK_HOME:join(home,'.grok'), GROK_LEADER_SOCKET:'', CODEX_THREAD_ID:'', GROK_SESSION_ID:'',
-    PI_SESSION_ID:'', HERMES_SESSION_ID:'', ANTIGRAVITY_CONVERSATION_ID:'', ROOM_VIA:'',
+    PI_SESSION_ID:'', HERMES_SESSION_ID:'', ANTIGRAVITY_CONVERSATION_ID:'',
+    ANTIGRAVITY_LS_ADDRESS:'', ANTIGRAVITY_CSRF_TOKEN:'', ANTIGRAVITY_AGENTAPI_EXE:'', ROOM_VIA:'',
   };
   const run = (session, ...args) => execFileSync(process.execPath, [cli, ...args], {
     cwd:home, encoding:'utf8', env:{...env, ROOM_SESSION:session, CODEX_THREAD_ID:session.startsWith('codex:') ? thread : ''},
@@ -81,20 +83,71 @@ test('rosters mark stale observations, escape untrusted text and keep remote dev
   assert.match(report, /局域网设备  office[\s\S]+pi:a@office[\s\S]+部分会话[\s\S]+局域网设备  laptop[\s\S]+次数已用尽/);
   assert.doesNotMatch(report, /\x1b|a\nforged/);
 
-  // Default roster groups active/registered peers and collapses unnamed offline history
+  // Default roster groups active/registered peers, hides internal bridges, and shows titles + projects
   const cluttered = [
     { id: 'codex-1', host: 'codex', address: 'codex:1', status: 'offline', active: false },
     { id: 'codex-2', host: 'codex', address: 'codex:2', status: 'offline', active: false },
     { id: 'agy-receiver', host: 'agy', address: 'agy:receiver', status: 'offline', active: false },
-    { id: 'agy-live', name: 'roomtest', host: 'antigravity', address: 'antigravity:1', status: 'available', active: true, project: 'Room' },
-    { id: 'codex-named', name: 'duty', host: 'codex', address: 'codex:3', status: 'offline', active: false }
+    { id: 'agy-live', name: 'roomtest', host: 'antigravity', address: 'antigravity:1', status: 'available', active: true, project: 'Room', title: '排查 agy 对接错误' },
+    { id: 'codex-named', name: 'duty', host: 'codex', address: 'codex:3', status: 'offline', active: false, project: 'Billing', title: '每日巡检' },
+    { id: 'bridge-lark', host: 'bridge', session: 'lark', address: 'bridge:lark', status: 'registered', active: false }
   ];
   const compact = formatRoster(cluttered, undefined, false);
-  assert.match(compact, /在线活跃 \(1\)[\s\S]+● roomtest/);
-  assert.match(compact, /已登记 \(1\)[\s\S]+○ duty/);
+  assert.match(compact, /本机名册  5 个会话 · 1 个活跃/);
+  assert.match(compact, /在线活跃 \(1\)[\s\S]+● roomtest\n    标题  排查 agy 对接错误[\s\S]+项目  Room/);
+  assert.match(compact, /已登记 \(1\)[\s\S]+○ duty\n    标题  每日巡检[\s\S]+项目  Billing/);
   assert.match(compact, /离线历史 \(3\)  codex 2 · agy 1（room who --verbose 查看全部）/);
-  assert.doesNotMatch(compact, /codex-1|codex-2/);
+  assert.doesNotMatch(compact, /codex-1|codex-2|bridge-lark/);
 
   const expanded = formatRoster(cluttered, undefined, true);
   assert.match(expanded, /离线历史 \(3\)[\s\S]+codex-1[\s\S]+codex-2/);
+  assert.match(expanded, /内部桥接 \(1\)[\s\S]+bridge-lark  飞书消息桥接（内部发件通道，非对话会话）/);
+});
+
+test('room sessions enriches antigravity and codex sessions with titles and registered project names', t => {
+  const { env, run } = fixture(t);
+  const agyId = '4467f7ea-0fe5-467b-879b-26bbd814a3a8';
+  const projectDir = join(env.HOME, 'DemoProject');
+  mkdirSync(projectDir, { recursive: true });
+
+  // Seed Antigravity conversation_summaries.db
+  const agyDataDir = join(env.HOME, '.gemini', 'antigravity-cli');
+  mkdirSync(agyDataDir, { recursive: true });
+  const agyDb = new DatabaseSync(join(agyDataDir, 'conversation_summaries.db'));
+  agyDb.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT '',
+      preview TEXT NOT NULL DEFAULT '',
+      workspace_uris TEXT NOT NULL DEFAULT '[]'
+    );
+  `);
+  agyDb
+    .prepare('INSERT INTO conversation_summaries(conversation_id, title, preview, workspace_uris) VALUES(?, ?, ?, ?)')
+    .run(agyId, '排查飞书对接问题', 'fallback preview', JSON.stringify(['file://' + projectDir]));
+  agyDb.close();
+
+  // Seed Codex session_index.jsonl
+  mkdirSync(env.CODEX_HOME, { recursive: true });
+  writeFileSync(
+    join(env.CODEX_HOME, 'session_index.jsonl'),
+    [
+      JSON.stringify({ id: thread, thread_name: '旧标题' }),
+      JSON.stringify({ id: thread, thread_name: '修复审批卡刷新' })
+    ].join('\n') + '\n'
+  );
+
+  // Register sessions (including internal bridge:lark)
+  run(`antigravity:${agyId}`, 'join');
+  run(`codex:${thread}`, 'join');
+  run('bridge:lark', 'join');
+
+  const out = run('', 'sessions', '--human');
+  assert.match(out, /本机名册  2 个会话 · 0 个活跃/);
+  assert.match(out, /antigravity-4467f7ea\n    标题  排查飞书对接问题\n    antigravity · 已登记 · 活跃未确认\n    项目  DemoProject/);
+  assert.match(out, /codex-ab12cd34\n    标题  修复审批卡刷新\n    codex · 已登记 · 活跃未确认/);
+  assert.doesNotMatch(out, /bridge-lark/);
+
+  const verbose = run('', 'sessions', '--human', '--verbose');
+  assert.match(verbose, /内部桥接 \(1\)[\s\S]+bridge-lark/);
 });
