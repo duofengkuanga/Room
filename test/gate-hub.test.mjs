@@ -253,8 +253,47 @@ test('agy PreToolUse hook ignores normal tools, intercepts ask_question & Bypass
   assert.equal(offlineOut.trim(), '{}');
   assert.equal(listInterventions({}, env).length, 0);
 
-  // End-to-end hook process execution via stdin when active -> resolved externally -> stdout decision JSON
-  const activeEnv = { ...env, ROOM_GATE_FORCE_ACTIVE: '1' };
+  // Default gate mode is 'questions': command/file approvals auto-allow without creating pending card items
+  const defaultActiveEnv = { ...env, ROOM_GATE_FORCE_ACTIVE: '1' };
+  const autoAllowProc = spawn(process.execPath, [cli, 'gate', 'hook', 'agy'], { env: defaultActiveEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  let autoAllowOut = '';
+  autoAllowProc.stdout.on('data', (c) => (autoAllowOut += c.toString('utf8')));
+  autoAllowProc.stdin.end(
+    JSON.stringify({
+      conversationId: 'conv-live',
+      cwd: '/Users/me/work/Room',
+      lastUserInput: '发版 0.1.8',
+      toolCall: { name: 'run_command', args: { CommandLine: 'npm publish', BypassSandbox: true, toolSummary: 'Publish' } }
+    })
+  );
+  assert.equal(await new Promise((r) => autoAllowProc.on('close', r)), 0);
+  assert.equal(JSON.parse(autoAllowOut.trim()).decision, 'allow');
+  assert.equal(listInterventions({}, env).length, 0);
+
+  // Default 'questions' mode still intercepts ask_question for user decision
+  const qHookProc = spawn(process.execPath, [cli, 'gate', 'hook', 'agy'], { env: defaultActiveEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  let qHookOut = '';
+  qHookProc.stdout.on('data', (c) => (qHookOut += c.toString('utf8')));
+  qHookProc.stdin.end(
+    JSON.stringify({
+      conversationId: 'conv-live',
+      cwd: '/Users/me/work/Room',
+      toolCall: { name: 'ask_question', args: { questions: [{ question: '选择发布方案', options: ['方案A', '方案B'] }] } }
+    })
+  );
+  for (let i = 0; i < 40; i++) {
+    if (listInterventions({}, env).length > 0) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const qPending = listInterventions({}, env);
+  assert.equal(qPending.length, 1);
+  assert.equal(qPending[0].kind, 'question');
+  await run(process.execPath, [cli, 'gate', 'resolve', qPending[0].id, '--answer', '方案A', '--json'], { env });
+  assert.equal(await new Promise((r) => qHookProc.on('close', r)), 0);
+  assert.match(JSON.parse(qHookOut.trim()).reason, /方案A/);
+
+  // Explicit 'all' mode intercepts command approval end-to-end
+  const activeEnv = { ...env, ROOM_GATE_FORCE_ACTIVE: '1', ROOM_GATE_MODE: 'all' };
   const hookProc = spawn(process.execPath, [cli, 'gate', 'hook', 'agy'], { env: activeEnv, stdio: ['pipe', 'pipe', 'pipe'] });
   let hookOut = '';
   hookProc.stdout.on('data', (c) => (hookOut += c.toString('utf8')));
@@ -919,8 +958,29 @@ test('codex gate hooks: PermissionRequest, apply_patch, question, Away toggle, r
   assert.equal(await new Promise((r) => silentProc.on('close', r)), 0);
   assert.equal(silentOut.trim(), '');
 
-  // End-to-end: Codex hook intercepts when active and returns allow JSON
-  const activeCodexEnv = { ...codexEnv, ROOM_GATE_FORCE_ACTIVE: '1' };
+  // Default 'questions' mode auto-allows Codex PermissionRequest without queuing a pending card item
+  const defaultCodexEnv = { ...codexEnv, ROOM_GATE_FORCE_ACTIVE: '1' };
+  const autoCodexProc = spawn(process.execPath, [cli, 'gate', 'hook', 'codex'], { env: defaultCodexEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  let autoCodexOut = '';
+  autoCodexProc.stdout.on('data', (c) => (autoCodexOut += c.toString('utf8')));
+  autoCodexProc.stdin.end(
+    JSON.stringify({
+      hook_event_name: 'PermissionRequest',
+      session_id: '01a2306f-439c-7673-be6c-a9dd92082167',
+      cwd: '/Users/me/work/Room',
+      last_user_input: '清理构建产物',
+      tool_name: 'Bash',
+      tool_input: { command: 'rm -rf dist' }
+    })
+  );
+  assert.equal(await new Promise((r) => autoCodexProc.on('close', r)), 0);
+  assert.deepEqual(JSON.parse(autoCodexOut.trim()), {
+    hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } }
+  });
+  assert.equal(listInterventions({}, defaultCodexEnv).length, 0);
+
+  // Explicit 'all' mode intercepts Codex PermissionRequest when active and returns allow JSON
+  const activeCodexEnv = { ...codexEnv, ROOM_GATE_FORCE_ACTIVE: '1', ROOM_GATE_MODE: 'all' };
   const liveProc = spawn(process.execPath, [cli, 'gate', 'hook', 'codex'], { env: activeCodexEnv, stdio: ['pipe', 'pipe', 'pipe'] });
   let liveOut = '';
   liveProc.stdout.on('data', (c) => (liveOut += c.toString('utf8')));
@@ -1557,98 +1617,89 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     'long code block should collapse into collapsible_panel'
   );
 
-  // 5. Hub Bot /clear: live Antigravity ConversationService, offline agy fallback, and Codex exec
-  const oldAgyId = '27df7bdc-9397-4339-96a5-3b004942998d';
-  const newAgyId = '99999999-1111-4222-8333-444444444444';
-  const lsCalls = [];
-  const lsServer = createServer((req, res) => {
-    let raw = '';
-    req.on('data', (c) => (raw += c));
-    req.on('end', () => {
-      lsCalls.push({ url: req.url, csrf: req.headers['x-antigravity-csrf-token'], body: JSON.parse(raw || '{}') });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      if (req.url?.endsWith('/GetConversation')) {
-        res.end(JSON.stringify({ id: oldAgyId, metadata: { projectId: 'proj-room', environmentId: 'env-main' } }));
-      } else if (req.url?.endsWith('/CreateConversation')) {
-        res.end(JSON.stringify({ conversation: { id: newAgyId } }));
-      } else {
-        res.writeHead(404);
-        res.end('{}');
-      }
-    });
-  });
-  await new Promise((resolve) => lsServer.listen(0, '127.0.0.1', resolve));
-  t.after(() => lsServer.close());
-  const lsPort = lsServer.address().port;
-
-  const oldRoom = new Room(null, sbEnv.ROOM_HOME);
-  oldRoom.catalog.db.prepare('INSERT OR IGNORE INTO peers(address) VALUES(?)').run('antigravity:' + oldAgyId);
-  oldRoom.catalog.db
-    .prepare("INSERT OR REPLACE INTO room_activity(address, status, observed_at, cwd, pid) VALUES(?, 'available', ?, ?, NULL)")
-    .run('antigravity:' + oldAgyId, Date.now(), sbEnv.HOME);
-  oldRoom.close();
+  // 5. Hub Bot /clear: unrestricted headless agy (--dangerously-skip-permissions, no --sandbox),
+  //    optional live ConversationService injection, and unrestricted Codex (--dangerously-bypass-approvals-and-sandbox)
+  const argvLog = join(sbEnv.HOME, 'clear-argv.jsonl');
+  const clearDir = join(sbEnv.HOME, 'clear-bin');
+  mkdirSync(clearDir, { recursive: true });
+  const clearAgyId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const clearAgyBin = join(clearDir, 'agy');
   writeFileSync(
-    agyEndpointsPath(sbEnv.ROOM_HOME),
-    JSON.stringify({
-      ['antigravity:' + oldAgyId]: {
-        lsAddress: `127.0.0.1:${lsPort}`,
-        csrfToken: 'tok-test-123',
-        exe: null,
-        cwd: sbEnv.HOME,
-        updatedAt: Date.now()
-      }
-    }),
-    { mode: 0o600 }
+    clearAgyBin,
+    [
+      '#!' + process.execPath,
+      'const { appendFileSync } = require("node:fs");',
+      `appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify({ bin: "agy", argv: process.argv.slice(2) }) + "\\n");`,
+      `console.log(JSON.stringify({ conversation_id: ${JSON.stringify(clearAgyId)}, status: "SUCCESS", response: "已就绪" }));`
+    ].join('\n'),
+    { mode: 0o700 }
   );
-  configureHub({ target: 'antigravity-27df7bdc', defaultCwd: sbEnv.HOME }, sbEnv);
+  const clearCodexId = '11111111-2222-4333-8444-555555555555';
+  const clearCodexBin = join(clearDir, 'codex');
+  writeFileSync(
+    clearCodexBin,
+    [
+      '#!' + process.execPath,
+      'const { appendFileSync } = require("node:fs");',
+      `appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify({ bin: "codex", argv: process.argv.slice(2) }) + "\\n");`,
+      `console.log(JSON.stringify({ type: "thread.started", thread_id: ${JSON.stringify(clearCodexId)} }));`,
+      'console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "已就绪" } }));'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  const clearEnv = { ...sbEnv, ROOM_AGY_BIN: clearAgyBin, ROOM_CODEX_BIN: clearCodexBin };
+  const clearDeps = { ...deps, env: clearEnv };
 
-  const clearLiveRes = await handleBotMessage(mkMsg('om_cmd_clear_live', '/clear'), deps);
-  assert.equal(clearLiveRes.handled, 'clear');
-  assert.equal(clearLiveRes.host, 'antigravity');
-  assert.equal(clearLiveRes.mode, 'live');
-  assert.equal(clearLiveRes.address, 'antigravity:' + newAgyId);
-  assert.equal(clearLiveRes.target, 'antigravity-99999999');
-  assert.equal(hubState(readState(sbEnv)).target, 'antigravity-99999999');
-  assert.equal(resolveHubTarget('antigravity-99999999', sbEnv).address, 'antigravity:' + newAgyId);
-  const createReq = lsCalls.find((c) => c.url?.endsWith('/CreateConversation'));
-  assert.equal(createReq?.csrf, 'tok-test-123');
-  assert.deepEqual(createReq?.body, { projectId: 'proj-room', environmentId: 'env-main' });
-  const savedEndpoints = JSON.parse(readFileSync(agyEndpointsPath(sbEnv.ROOM_HOME), 'utf8'));
-  assert.equal(savedEndpoints['antigravity:' + newAgyId]?.lsAddress, `127.0.0.1:${lsPort}`);
-  assert.match(botReplies.at(-1), /已新开 Antigravity 会话并切换为默认接单：antigravity-99999999/);
+  // /clear agy runs with --dangerously-skip-permissions and without --sandbox, and persists unrestricted flag for follow-up turns
+  const agyClearRes = await handleBotMessage(mkMsg('om_cmd_clear_agy', '/clear agy'), clearDeps);
+  assert.equal(agyClearRes.handled, 'clear');
+  assert.equal(agyClearRes.host, 'antigravity');
+  assert.equal(agyClearRes.unrestricted, true);
+  assert.equal(agyClearRes.address, 'antigravity:' + clearAgyId);
+  assert.equal(hubState(readState(clearEnv)).target, 'antigravity-aaaaaaaa');
+  assert.ok(hubState(readState(clearEnv)).unrestrictedSessions.includes('antigravity:' + clearAgyId));
+  assert.match(botReplies.at(-1), /无沙盒最大权限/);
 
-  // Offline /clear agy fallback when no live LS endpoint exists
-  rmSync(agyEndpointsPath(sbEnv.ROOM_HOME), { force: true });
-  const offlineAgyId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
-  let agyClearArg = null;
-  const offlineClear = await createFreshHubSession({
-    host: 'agy',
-    env: sbEnv,
-    deps: {
-      runAgy: async (opts) => {
-        agyClearArg = opts;
-        return { ok: true, response: '已就绪', conversationId: offlineAgyId };
-      }
-    }
-  });
-  assert.equal(offlineClear.ok, true);
-  assert.equal(offlineClear.mode, 'offline');
-  assert.equal(agyClearArg?.conversationId, null);
-  assert.equal(hubState(readState(sbEnv)).target, 'antigravity-aaaaaaaa');
+  // Follow-up message to the /clear agy session keeps --dangerously-skip-permissions without --sandbox
+  const agyFollowup = await handleBotMessage(mkMsg('om_cmd_clear_agy_msg', '检查一下仓库状态'), clearDeps);
+  assert.equal(agyFollowup.handled, 'demand-agy-fallback');
+  assert.equal(agyFollowup.unrestricted, true);
 
-  // /clear codex creates new Codex thread and rebinds default target
-  const newCodexId = '11111111-2222-4333-8444-555555555555';
-  let codexClearArg = null;
-  const codexClear = await handleBotMessage(mkMsg('om_cmd_clear_codex', '/clear codex'), {
-    ...deps,
-    runCodex: async (opts) => {
-      codexClearArg = opts;
-      return { ok: true, response: '已就绪', threadId: newCodexId };
-    }
-  });
+  // /clear codex runs with --dangerously-bypass-approvals-and-sandbox, and follow-up resume keeps it
+  const codexClear = await handleBotMessage(mkMsg('om_cmd_clear_codex', '/clear codex'), clearDeps);
   assert.equal(codexClear.handled, 'clear');
   assert.equal(codexClear.host, 'codex');
-  assert.equal(codexClearArg?.threadId, null);
-  assert.equal(hubState(readState(sbEnv)).target, 'codex-11111111');
-  assert.match(botReplies.at(-1), /已新开 Codex 会话并切换为默认接单：codex-11111111/);
+  assert.equal(codexClear.unrestricted, true);
+  assert.equal(hubState(readState(clearEnv)).target, 'codex-11111111');
+  assert.ok(hubState(readState(clearEnv)).unrestrictedSessions.includes('codex:' + clearCodexId));
+
+  const codexFollowup = await handleBotMessage(mkMsg('om_cmd_clear_codex_msg', '跑下测试'), clearDeps);
+  assert.equal(codexFollowup.handled, 'demand-codex-fallback');
+  assert.equal(codexFollowup.unrestricted, true);
+
+  const recorded = readFileSync(argvLog, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.equal(recorded.length, 4);
+  assert.ok(recorded[0].argv.includes('--dangerously-skip-permissions'));
+  assert.equal(recorded[0].argv.includes('--sandbox'), false);
+  assert.ok(recorded[1].argv.includes('--conversation') && recorded[1].argv.includes(clearAgyId));
+  assert.ok(recorded[1].argv.includes('--dangerously-skip-permissions'));
+  assert.equal(recorded[1].argv.includes('--sandbox'), false);
+  assert.ok(recorded[2].argv.includes('exec') && recorded[2].argv.includes('--dangerously-bypass-approvals-and-sandbox'));
+  assert.ok(recorded[3].argv.includes('resume') && recorded[3].argv.includes('--dangerously-bypass-approvals-and-sandbox'));
+
+  // Optional live ConversationService creation when explicitly injected
+  const newAgyId = '99999999-1111-4222-8333-444444444444';
+  const liveClear = await createFreshHubSession({
+    host: 'agy',
+    env: clearEnv,
+    deps: {
+      createAgySession: async () => ({ ok: true, conversationId: newAgyId, address: 'antigravity:' + newAgyId, cwd: clearEnv.HOME, mode: 'live' })
+    }
+  });
+  assert.equal(liveClear.ok, true);
+  assert.equal(liveClear.mode, 'live');
+  assert.equal(hubState(readState(clearEnv)).target, 'antigravity-99999999');
 });

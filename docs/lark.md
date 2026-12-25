@@ -79,6 +79,7 @@ room lark hub off
 room gate install agy
 room gate install codex
 room gate away on|off|status   # 离机开关（默认 off：人在电脑前不打扰终端；飞书也可直接发 /away on|off）
+room gate mode questions|all   # 待办卡模式（默认 questions：仅拍板/提问走飞书卡，命令与文件权限自动放行）
 room gate list
 
 # 3. 任意 Agent 也可主动向飞书待办卡发起提问并等待回复
@@ -88,7 +89,7 @@ room gate request --kind question --title "选择实现方案" --options "方案
 - **飞书个人 Bot 内置遥控命令**：在个人 Bot 1:1 单聊中可直接发送：
   - `/who` — 查看本机在线活跃与已登记会话；
   - `/to <会话别名|短ID|地址>` — 手机端切换默认接单会话；
-  - `/clear [agy|codex]` — 新开一个会话并自动切换为默认接单会话；
+  - `/clear [agy|codex]` — 新开无沙盒最大权限会话（`agy` 带 `--dangerously-skip-permissions`，`codex` 带 `--dangerously-bypass-approvals-and-sandbox`）并切换为默认接单会话；
   - `/status` — 查看守护进程版本、离机状态、监听与待办统计；
   - `/usg [agy|codex]` — 通过原生 `agy usage --json` 与 `codex app-server` 查看 Antigravity（Gemini + Claude）与 Codex 剩余额度及到期时间；
   - `/away [on|off|status]` — 切换离机审批模式；

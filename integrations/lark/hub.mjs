@@ -8,6 +8,7 @@ import { extractCodexRolloutReply, findCodexRolloutPath } from '../../lib/codex-
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import {
   getAwayMode,
+  getGateMode,
   isAgyGateHookInstalled,
   listInterventions,
   markRemoteSession,
@@ -38,6 +39,7 @@ const CLEAR_INIT_PROMPT = '新会话已由飞书 /clear 创建，仅简短回复
 
 const HANDLED_HUB_KEEP = 500;
 const PENDING_DEMAND_KEEP = 100;
+const UNRESTRICTED_SESSION_KEEP = 50;
 const PENDING_DEMAND_TTL_MS = 48 * 3_600_000;
 const CARD_ROLLOVER_MS = 13 * 86_400_000;
 const MAX_CARD_ITEMS = 10;
@@ -61,7 +63,8 @@ export function emptyHub() {
     cardCreatedAt: 0,
     cardFingerprint: '',
     handledEvents: [],
-    pendingDemands: []
+    pendingDemands: [],
+    unrestrictedSessions: []
   };
 }
 
@@ -71,7 +74,8 @@ export function hubState(state) {
     ...emptyHub(),
     ...raw,
     handledEvents: Array.isArray(raw.handledEvents) ? raw.handledEvents : [],
-    pendingDemands: Array.isArray(raw.pendingDemands) ? raw.pendingDemands : []
+    pendingDemands: Array.isArray(raw.pendingDemands) ? raw.pendingDemands : [],
+    unrestrictedSessions: Array.isArray(raw.unrestrictedSessions) ? raw.unrestrictedSessions : []
   };
   if (state && typeof state === 'object') state.hub = h;
   return h;
@@ -87,8 +91,30 @@ export function configureHub(patch, env = process.env) {
     if (h.pendingDemands.length > PENDING_DEMAND_KEEP) {
       h.pendingDemands = h.pendingDemands.slice(-PENDING_DEMAND_KEEP);
     }
+    if (h.unrestrictedSessions.length > UNRESTRICTED_SESSION_KEEP) {
+      h.unrestrictedSessions = h.unrestrictedSessions.slice(-UNRESTRICTED_SESSION_KEEP);
+    }
     return { ...h };
   });
+}
+
+function recordUnrestrictedSession(address, env) {
+  if (typeof address !== 'string' || !address.trim()) return;
+  const norm = address.trim().toLowerCase();
+  updateState(env, (state) => {
+    const h = hubState(state);
+    h.unrestrictedSessions = h.unrestrictedSessions.filter((s) => typeof s === 'string' && s.toLowerCase() !== norm);
+    h.unrestrictedSessions.push(norm);
+    if (h.unrestrictedSessions.length > UNRESTRICTED_SESSION_KEEP) {
+      h.unrestrictedSessions = h.unrestrictedSessions.slice(-UNRESTRICTED_SESSION_KEEP);
+    }
+  });
+}
+
+export function isUnrestrictedSession(hub, address) {
+  if (!hub || !Array.isArray(hub.unrestrictedSessions) || typeof address !== 'string' || !address.trim()) return false;
+  const norm = address.trim().toLowerCase();
+  return hub.unrestrictedSessions.some((s) => typeof s === 'string' && s.toLowerCase() === norm);
 }
 
 function recordPendingDemand(id, target, env, now = Date.now(), address = null) {
@@ -679,7 +705,7 @@ export function parseAgyPrintResponse(stdout, stderr = '') {
   throw new Error(lastError || 'agy 未返回有效结果');
 }
 
-export function runAgyConversation({ bin, conversationId, prompt, cwd, env = process.env, timeoutS, signal, gateProtected }) {
+export function runAgyConversation({ bin, conversationId, prompt, cwd, env = process.env, timeoutS, signal, gateProtected, unrestricted = false }) {
   const effectiveTimeoutS =
     Number.isFinite(timeoutS) && timeoutS > 0
       ? Math.floor(timeoutS)
@@ -694,7 +720,9 @@ export function runAgyConversation({ bin, conversationId, prompt, cwd, env = pro
   const args = ['-p', prompt];
   if (conversationId) args.push('--conversation', conversationId);
   args.push('--output-format', 'json', '--print-timeout', `${effectiveTimeoutS}s`);
-  if (useGateBridge) {
+  if (unrestricted) {
+    args.push('--dangerously-skip-permissions');
+  } else if (useGateBridge) {
     args.push('--sandbox', '--dangerously-skip-permissions');
   }
 
@@ -827,7 +855,7 @@ export function parseCodexExecResponse(stdout, stderr = '', outputFileText = '')
   throw new Error('codex 本轮已结束但未输出最终回复（可能被权限拦截或中途取消）');
 }
 
-export function runCodexConversation({ bin, threadId, prompt, cwd, env = process.env, timeoutS, signal }) {
+export function runCodexConversation({ bin, threadId, prompt, cwd, env = process.env, timeoutS, signal, unrestricted = false }) {
   const effectiveTimeoutS =
     Number.isFinite(timeoutS) && timeoutS > 0
       ? Math.floor(timeoutS)
@@ -838,9 +866,10 @@ export function runCodexConversation({ bin, threadId, prompt, cwd, env = process
   delete childEnv.BUN_BE_BUN;
   const workDir = existingDir(cwd) || homedir();
   const outputPath = join(tmpdir(), `room-codex-last-${randomUUID()}.txt`);
+  const bypassArgs = unrestricted ? ['--dangerously-bypass-approvals-and-sandbox'] : [];
   const args = threadId
-    ? ['exec', 'resume', '--json', '--skip-git-repo-check', '-o', outputPath, threadId, prompt]
-    : ['exec', '--json', '--skip-git-repo-check', '-o', outputPath, prompt];
+    ? ['exec', 'resume', ...bypassArgs, '--json', '--skip-git-repo-check', '-o', outputPath, threadId, prompt]
+    : ['exec', ...bypassArgs, '--json', '--skip-git-repo-check', '-o', outputPath, prompt];
 
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
@@ -2219,7 +2248,7 @@ function registerFreshHubPeer(address, cwd, env, status = 'available') {
   return boundTarget;
 }
 
-export async function createFreshHubSession({ host = null, hub = null, env = process.env, signal = null, deps = {} } = {}) {
+export async function createFreshHubSession({ host = null, hub = null, env = process.env, signal = null, deps = {}, unrestricted = true } = {}) {
   const currentHub = hub || hubState(readState(env));
   const currentResolved = currentHub?.target ? resolveHubTarget(currentHub.target, env) : { address: null, cwd: null };
   const normalizedHost =
@@ -2233,33 +2262,32 @@ export async function createFreshHubSession({ host = null, hub = null, env = pro
   const cwd = currentResolved.cwd || existingDir(currentHub?.defaultCwd) || homedir();
 
   if (normalizedHost === 'antigravity') {
+    const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
+    if (agyBin && !deps.createAgySession) {
+      const res = deps.runAgy
+        ? await deps.runAgy({ conversationId: null, prompt: CLEAR_INIT_PROMPT, cwd, target: null, event: null, unrestricted })
+        : await runAgyConversation({ bin: agyBin, conversationId: null, prompt: CLEAR_INIT_PROMPT, cwd, env, timeoutS: 120, signal, unrestricted });
+      if (!res?.ok || !res.conversationId) {
+        return { ok: false, host: 'antigravity', error: singleLine(res?.error || '未能获取新 Antigravity 会话 ID') };
+      }
+      const address = 'antigravity:' + String(res.conversationId).toLowerCase();
+      const boundTarget = registerFreshHubPeer(address, cwd, env, 'offline');
+      if (unrestricted) recordUnrestrictedSession(address, env);
+      configureHub({ target: boundTarget, defaultCwd: cwd }, env);
+      return { ok: true, host: 'antigravity', address, target: boundTarget, mode: unrestricted ? 'unrestricted' : 'offline', unrestricted };
+    }
+
     const roomHome = env?.ROOM_HOME || join(env?.HOME || homedir(), '.room');
     const liveRes = deps.createAgySession
       ? await deps.createAgySession({ home: roomHome, env, preferredAddress: currentResolved.address, cwd })
       : await createHostSession('antigravity', { home: roomHome, env, preferredAddress: currentResolved.address, cwd });
     if (liveRes?.ok && liveRes.address) {
       const boundTarget = registerFreshHubPeer(liveRes.address, liveRes.cwd || cwd, env, 'available');
+      if (unrestricted) recordUnrestrictedSession(liveRes.address, env);
       configureHub({ target: boundTarget, defaultCwd: liveRes.cwd || cwd }, env);
-      return { ok: true, host: 'antigravity', address: liveRes.address, target: boundTarget, mode: 'live' };
+      return { ok: true, host: 'antigravity', address: liveRes.address, target: boundTarget, mode: 'live', unrestricted };
     }
-    if (liveRes && liveRes.reason === 'error' && !deps.runAgy) {
-      return { ok: false, host: 'antigravity', error: liveRes.error || '创建 Antigravity 会话失败' };
-    }
-
-    const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
-    if (!agyBin) {
-      return { ok: false, host: 'antigravity', error: liveRes?.error || '未找到本机 agy 可执行文件' };
-    }
-    const res = deps.runAgy
-      ? await deps.runAgy({ conversationId: null, prompt: CLEAR_INIT_PROMPT, cwd, target: null, event: null })
-      : await runAgyConversation({ bin: agyBin, conversationId: null, prompt: CLEAR_INIT_PROMPT, cwd, env, timeoutS: 120, signal });
-    if (!res?.ok || !res.conversationId) {
-      return { ok: false, host: 'antigravity', error: singleLine(res?.error || '未能获取新 Antigravity 会话 ID') };
-    }
-    const address = 'antigravity:' + String(res.conversationId).toLowerCase();
-    const boundTarget = registerFreshHubPeer(address, cwd, env, 'offline');
-    configureHub({ target: boundTarget, defaultCwd: cwd }, env);
-    return { ok: true, host: 'antigravity', address, target: boundTarget, mode: 'offline' };
+    return { ok: false, host: 'antigravity', error: liveRes?.error || '未找到本机 agy 可执行文件' };
   }
 
   const codexBin = deps.runCodex ? 'injected' : findCodexBinary(env);
@@ -2267,15 +2295,16 @@ export async function createFreshHubSession({ host = null, hub = null, env = pro
     return { ok: false, host: 'codex', error: '未找到本机 codex 可执行文件' };
   }
   const res = deps.runCodex
-    ? await deps.runCodex({ threadId: null, prompt: CLEAR_INIT_PROMPT, cwd, target: null, event: null })
-    : await runCodexConversation({ bin: codexBin, threadId: null, prompt: CLEAR_INIT_PROMPT, cwd, env, timeoutS: 120, signal });
+    ? await deps.runCodex({ threadId: null, prompt: CLEAR_INIT_PROMPT, cwd, target: null, event: null, unrestricted })
+    : await runCodexConversation({ bin: codexBin, threadId: null, prompt: CLEAR_INIT_PROMPT, cwd, env, timeoutS: 120, signal, unrestricted });
   if (!res?.ok || !res.threadId) {
     return { ok: false, host: 'codex', error: singleLine(res?.error || '未能获取新 Codex 会话 ID') };
   }
   const address = 'codex:' + String(res.threadId).toLowerCase();
   const boundTarget = registerFreshHubPeer(address, cwd, env, 'offline');
+  if (unrestricted) recordUnrestrictedSession(address, env);
   configureHub({ target: boundTarget, defaultCwd: cwd }, env);
-  return { ok: true, host: 'codex', address, target: boundTarget, mode: 'exec' };
+  return { ok: true, host: 'codex', address, target: boundTarget, mode: unrestricted ? 'unrestricted' : 'exec', unrestricted };
 }
 
 function escapeInlineMd(text) {
@@ -2546,7 +2575,7 @@ export async function handleBotMessage(event, deps) {
       'Room 飞书个人指挥台指令：',
       '• /who — 查看本机在线和已登记会话',
       '• /to <会话别名|短ID|地址> — 切换默认接单会话',
-      '• /clear [agy|codex] — 新开一个会话并切换为默认接单',
+      '• /clear [agy|codex] — 新开无沙盒最大权限会话并切换为默认接单',
       '• /status — 查看守护进程、版本、离机状态与待办统计',
       '• /usg [agy|codex] — 查看 Antigravity 与 Codex 剩余额度及到期时间',
       '• /away [on|off|status] — 切换离机审批模式',
@@ -2605,6 +2634,7 @@ export async function handleBotMessage(event, deps) {
   if (/^\/status$/i.test(text)) {
     const state = readState(env);
     const away = getAwayMode(env);
+    const gateMode = getGateMode(env);
     const pendingCount = listInterventions({ all: false }, env).length;
     const liveWatches = (state.watches || []).filter((w) => w.expires > (deps.now ? deps.now() : Date.now())).length;
     const chatMonitors = Array.isArray(state.party?.members) ? state.party.members.length : 0;
@@ -2614,28 +2644,30 @@ export async function handleBotMessage(event, deps) {
       `版本：v${roomVersion}`,
       `默认接单：${h.target ? singleLine(h.target) : '未设置（发 /to <会话> 设置）'}`,
       `离机模式：${away ? '🌙 已开启 (on)' : '☀️ 已关闭 (off)'}`,
+      `待办模式：${gateMode === 'all' ? '全量审批 (all)' : '仅拍板提问 (questions)'}`,
       `待办审批：${pendingCount} 项 · 待回传任务：${h.pendingDemands.length} 项`,
       `飞书监听：消息 ${liveWatches} 个 · 会话 ${chatMonitors} 个`
     ];
     await sendBotText(run, h.ownerOpenId, lines.join('\n')).catch(() => {});
-    return { handled: 'status', away, pendingCount, pendingDemands: h.pendingDemands.length };
+    return { handled: 'status', away, gateMode, pendingCount, pendingDemands: h.pendingDemands.length };
   }
 
   const clearCmd = /^\/clear(?:\s+(agy|antigravity|codex))?$/i.exec(text);
   if (clearCmd) {
     const hostArg = clearCmd[1] ? clearCmd[1].toLowerCase() : null;
     const res = deps.createFreshSession
-      ? await deps.createFreshSession({ host: hostArg, hub: h, env, signal: deps.signal })
-      : await createFreshHubSession({ host: hostArg, hub: h, env, signal: deps.signal, deps });
+      ? await deps.createFreshSession({ host: hostArg, hub: h, env, signal: deps.signal, unrestricted: true })
+      : await createFreshHubSession({ host: hostArg, hub: h, env, signal: deps.signal, deps, unrestricted: true });
     if (!res?.ok) {
       await sendBotText(run, h.ownerOpenId, `新开会话失败：${singleLine(res?.error || '未知错误')}`).catch(() => {});
       return { handled: 'clear-failed', error: res?.error || 'unknown' };
     }
     const hostLabel = res.host === 'codex' ? 'Codex' : 'Antigravity';
     const suffix = res.target && res.target !== res.address ? ` (${res.address})` : '';
-    await sendBotText(run, h.ownerOpenId, `已新开 ${hostLabel} 会话并切换为默认接单：${singleLine(res.target || res.address)}${suffix}`).catch(() => {});
+    const permNote = res.unrestricted ? '（无沙盒最大权限）' : '';
+    await sendBotText(run, h.ownerOpenId, `已新开 ${hostLabel} 会话${permNote}并切换为默认接单：${singleLine(res.target || res.address)}${suffix}`).catch(() => {});
     log(`hub: /clear created ${res.address} (${res.mode || 'ok'}) and switched target -> ${res.target}`);
-    return { handled: 'clear', host: res.host, address: res.address, target: res.target, mode: res.mode };
+    return { handled: 'clear', host: res.host, address: res.address, target: res.target, mode: res.mode, unrestricted: Boolean(res.unrestricted) };
   }
 
   const usgCmd = /^\/usg(?:\s+(agy|antigravity|codex|all))?$/i.exec(text);
@@ -2702,48 +2734,60 @@ export async function handleBotMessage(event, deps) {
     } catch {}
   }
 
-  const note = formatDemandNote(route.body, event, larkProfile(env), resolvedTarget.address);
-  const delivery = normalizeDeliverResult(await deps.deliver(route.target, note));
-  const isOfflineWake =
-    delivery.wake === 'parked' ||
-    delivery.wake === 'stored' ||
-    delivery.wake === 'failed' ||
-    delivery.wake === 'unavailable' ||
-    delivery.code === 2;
-
-  const scheduleFallbackJob = async (queueKey, runTurn, resultBase) => {
+  const unrestrictedTarget = isUnrestrictedSession(h, resolvedTarget.address);
+  const scheduleFallbackJob = async (queueKey, runTurn, resultBase, { unrestricted = false } = {}) => {
     const scheduler = deps.scheduleTurnJob || deps.scheduleAgyJob;
     const depthFn = deps.turnQueueDepth || deps.agyQueueDepth;
     if (scheduler) {
       const ahead = typeof depthFn === 'function' ? depthFn(queueKey) : 0;
       const ack =
         ahead > 0
-          ? `${singleLine(route.target)} 窗口离线，已加入后台续写队列（前方 ${ahead} 项），完成后自动回复。`
-          : `${singleLine(route.target)} 窗口离线，已转后台自动处理，完成后自动回复。`;
+          ? `${singleLine(route.target)} ${unrestricted ? '正忙' : '窗口离线'}，已加入后台续写队列（前方 ${ahead} 项），完成后自动回复。`
+          : unrestricted
+            ? '[啊？][啊？][啊？]在看了，别叫'
+            : `${singleLine(route.target)} 窗口离线，已转后台自动处理，完成后自动回复。`;
       await sendBotText(run, h.ownerOpenId, ack).catch(() => {});
       const { promise } = scheduler(queueKey, runTurn);
       return { ...resultBase, queuedAhead: ahead, job: promise };
     }
-    await sendBotText(run, h.ownerOpenId, `${singleLine(route.target)} 窗口离线，已转后台自动处理，完成后自动回复。`).catch(() => {});
+    await sendBotText(
+      run,
+      h.ownerOpenId,
+      unrestricted ? '[啊？][啊？][啊？]在看了，别叫' : `${singleLine(route.target)} 窗口离线，已转后台自动处理，完成后自动回复。`
+    ).catch(() => {});
     await runTurn();
     return { ...resultBase, queuedAhead: 0 };
   };
 
-  // Offline fallback: if the target is an antigravity:<uuid> or codex:<uuid> session that cannot be woken live,
-  // automatically execute a headless turn (`agy -p` / `codex exec resume`) so Feishu still gets a reply.
-  const resolved = isOfflineWake ? resolvedTarget : { address: null, cwd: null };
-  if (isOfflineWake && resolved.address?.startsWith('antigravity:')) {
+  let delivery = null;
+  let isOfflineWake = false;
+  if (!unrestrictedTarget) {
+    const note = formatDemandNote(route.body, event, larkProfile(env), resolvedTarget.address);
+    delivery = normalizeDeliverResult(await deps.deliver(route.target, note));
+    isOfflineWake =
+      delivery.wake === 'parked' ||
+      delivery.wake === 'stored' ||
+      delivery.wake === 'failed' ||
+      delivery.wake === 'unavailable' ||
+      delivery.code === 2;
+  }
+
+  // Headless execution: for `/clear` unrestricted sessions or offline antigravity/codex windows,
+  // execute a serialized turn (`agy -p` / `codex exec resume`) so Feishu gets the reply directly.
+  const useHeadless = unrestrictedTarget || isOfflineWake;
+  const resolved = useHeadless ? resolvedTarget : { address: null, cwd: null };
+  if (useHeadless && resolved.address?.startsWith('antigravity:')) {
     const conversationId = resolved.address.slice('antigravity:'.length);
     const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
     if (agyBin) {
-      markHandledByOfflineFallback(delivery.id, env, 'agy');
+      if (delivery?.id) markHandledByOfflineFallback(delivery.id, env, 'agy');
       const prompt = formatAgyDemandPrompt(route.body, event);
       const cwd = resolved.cwd || existingDir(h.defaultCwd) || homedir();
       const runTurn = async () => {
-        log(`hub: offline agy fallback for ${route.target} (${conversationId}) on ${event.message_id}`);
+        log(`hub: ${unrestrictedTarget ? 'unrestricted' : 'offline'} agy turn for ${route.target} (${conversationId}) on ${event.message_id}`);
         const res = deps.runAgy
-          ? await deps.runAgy({ conversationId, prompt, cwd, target: route.target, event })
-          : await runAgyConversation({ bin: agyBin, conversationId, prompt, cwd, env, signal: deps.signal });
+          ? await deps.runAgy({ conversationId, prompt, cwd, target: route.target, event, unrestricted: unrestrictedTarget })
+          : await runAgyConversation({ bin: agyBin, conversationId, prompt, cwd, env, signal: deps.signal, unrestricted: unrestrictedTarget });
         if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
           const sent = await sendSmartBotReply(
             run,
@@ -2756,37 +2800,43 @@ export async function handleBotMessage(event, deps) {
             error: { message: error?.message || String(error) }
           }));
           if (sent.ok) {
-            log(`hub: replied to Lark from offline agy fallback ${route.target} (${conversationId})`);
+            log(`hub: replied to Lark from agy turn ${route.target} (${conversationId})`);
           } else {
             log(`hub: failed sending agy reply for ${route.target}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
           }
         } else {
           const errMsg = singleLine(res?.error || '未知错误');
-          log(`hub: offline agy fallback failed for ${route.target} (${conversationId}): ${errMsg}`);
+          log(`hub: agy turn failed for ${route.target} (${conversationId}): ${errMsg}`);
           await sendBotText(run, h.ownerOpenId, `处理失败（${singleLine(route.target)}）：${errMsg}`).catch(() => {});
         }
         return res;
       };
-      return scheduleFallbackJob(conversationId, runTurn, {
-        handled: 'demand-agy-fallback',
-        target: route.target,
-        conversationId
-      });
+      return scheduleFallbackJob(
+        conversationId,
+        runTurn,
+        {
+          handled: 'demand-agy-fallback',
+          target: route.target,
+          conversationId,
+          unrestricted: unrestrictedTarget
+        },
+        { unrestricted: unrestrictedTarget }
+      );
     }
   }
 
-  if (isOfflineWake && resolved.address?.startsWith('codex:')) {
+  if (useHeadless && resolved.address?.startsWith('codex:')) {
     const threadId = resolved.address.slice('codex:'.length);
     const codexBin = deps.runCodex ? 'injected' : findCodexBinary(env);
     if (codexBin) {
-      markHandledByOfflineFallback(delivery.id, env, 'codex');
+      if (delivery?.id) markHandledByOfflineFallback(delivery.id, env, 'codex');
       const prompt = formatCodexDemandPrompt(route.body, event);
       const cwd = resolved.cwd || existingDir(h.defaultCwd) || homedir();
       const runTurn = async () => {
-        log(`hub: offline codex fallback for ${route.target} (${threadId}) on ${event.message_id}`);
+        log(`hub: ${unrestrictedTarget ? 'unrestricted' : 'offline'} codex turn for ${route.target} (${threadId}) on ${event.message_id}`);
         const res = deps.runCodex
-          ? await deps.runCodex({ threadId, prompt, cwd, target: route.target, event })
-          : await runCodexConversation({ bin: codexBin, threadId, prompt, cwd, env, signal: deps.signal });
+          ? await deps.runCodex({ threadId, prompt, cwd, target: route.target, event, unrestricted: unrestrictedTarget })
+          : await runCodexConversation({ bin: codexBin, threadId, prompt, cwd, env, signal: deps.signal, unrestricted: unrestrictedTarget });
         if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
           const sent = await sendSmartBotReply(
             run,
@@ -2799,23 +2849,34 @@ export async function handleBotMessage(event, deps) {
             error: { message: error?.message || String(error) }
           }));
           if (sent.ok) {
-            log(`hub: replied to Lark from offline codex fallback ${route.target} (${threadId})`);
+            log(`hub: replied to Lark from codex turn ${route.target} (${threadId})`);
           } else {
             log(`hub: failed sending codex reply for ${route.target}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
           }
         } else {
           const errMsg = singleLine(res?.error || '未知错误');
-          log(`hub: offline codex fallback failed for ${route.target} (${threadId}): ${errMsg}`);
+          log(`hub: codex turn failed for ${route.target} (${threadId}): ${errMsg}`);
           await sendBotText(run, h.ownerOpenId, `处理失败（${singleLine(route.target)}）：${errMsg}`).catch(() => {});
         }
         return res;
       };
-      return scheduleFallbackJob(resolved.address, runTurn, {
-        handled: 'demand-codex-fallback',
-        target: route.target,
-        threadId
-      });
+      return scheduleFallbackJob(
+        resolved.address,
+        runTurn,
+        {
+          handled: 'demand-codex-fallback',
+          target: route.target,
+          threadId,
+          unrestricted: unrestrictedTarget
+        },
+        { unrestricted: unrestrictedTarget }
+      );
     }
+  }
+
+  if (!delivery) {
+    const note = formatDemandNote(route.body, event, larkProfile(env), resolvedTarget.address);
+    delivery = normalizeDeliverResult(await deps.deliver(route.target, note));
   }
 
   if (delivery.code === 0 || delivery.code === 2) {
