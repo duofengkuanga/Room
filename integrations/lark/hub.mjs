@@ -4,7 +4,7 @@ import { readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { extractCodexRolloutRateLimits, extractCodexRolloutReply, findCodexRolloutPath } from '../../lib/codex-rollout.mjs';
+import { extractCodexRolloutReply, findCodexRolloutPath } from '../../lib/codex-rollout.mjs';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import {
   getAwayMode,
@@ -17,7 +17,7 @@ import {
 } from '../../lib/gate.mjs';
 import { createHostSession } from '../../lib/host-registry.mjs';
 import { DESKTOP_CODEX_CLI, resolveHostBinary, stripHostSessionEnv } from '../../lib/identity.mjs';
-import { codexHistory, version as roomVersion } from '../../lib/maintenance.mjs';
+import { version as roomVersion } from '../../lib/maintenance.mjs';
 import { Room } from '../../lib/room.mjs';
 import { loadSessionMetaMap } from '../../lib/session-meta.mjs';
 import { singleLine } from '../../lib/terminal-output.mjs';
@@ -32,8 +32,8 @@ import {
 } from './lark.mjs';
 
 const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g;
-const STATEBAR_TIMEOUT_MS = 15_000;
-const MAX_STATEBAR_STDOUT_BYTES = 512 * 1024;
+const USAGE_TIMEOUT_MS = 20_000;
+const MAX_USAGE_STDOUT_BYTES = 512 * 1024;
 const CLEAR_INIT_PROMPT = '新会话已由飞书 /clear 创建，仅简短回复「已就绪」。';
 
 const HANDLED_HUB_KEEP = 500;
@@ -1145,34 +1145,9 @@ function formatPct(value) {
   return `${Math.round(value * 10) / 10}%`;
 }
 
-function extractRemainingPct(win) {
-  if (!win || typeof win !== 'object') return null;
-  const rem = win.remaining_pct ?? win.remainingPct ?? win.remaining_percent;
-  if (typeof rem === 'number' && Number.isFinite(rem)) {
-    return Math.max(0, Math.min(100, rem));
-  }
-  const used = win.used_pct ?? win.usedPct ?? win.used_percent;
-  if (typeof used === 'number' && Number.isFinite(used)) {
-    return Math.max(0, Math.min(100, 100 - used));
-  }
-  return null;
-}
-
-function classifyQuotaBucket(key, win) {
-  if (!win || typeof win !== 'object') return null;
-  if (key === 'five_hour' || key === 'fiveHour' || key === '5h') return 'fiveHour';
-  if (key === 'weekly' || key === 'seven_day' || key === 'sevenDay' || key === '7d') return 'sevenDay';
-  const mins = Number(win.window_minutes ?? win.windowMinutes);
-  if (Number.isFinite(mins)) {
-    if (mins >= 240 && mins <= 360) return 'fiveHour';
-    if (mins >= 9000 && mins <= 11000) return 'sevenDay';
-  }
-  return null;
-}
-
 function extractResetTimestampMs(win) {
   if (!win || typeof win !== 'object') return null;
-  const raw = win.resets_at ?? win.reset_at ?? win.resetsAt ?? win.resetAt;
+  const raw = win.reset_time ?? win.resets_at ?? win.reset_at ?? win.resetsAt ?? win.resetAt;
   if (raw === undefined || raw === null || raw === '') return null;
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
     return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
@@ -1202,72 +1177,19 @@ function formatResetDateTime(ms, nowMs = Date.now()) {
   return y !== nowYear ? `${y}-${mdhm}` : mdhm;
 }
 
-function collectQuotaRemaining(payload) {
-  const out = { fiveHour: null, sevenDay: null };
-  if (!payload || typeof payload !== 'object') return out;
-  const entries = [
-    ['five_hour', payload.five_hour],
-    ['fiveHour', payload.fiveHour],
-    ['weekly', payload.weekly],
-    ['seven_day', payload.seven_day],
-    ['sevenDay', payload.sevenDay],
-    ['primary', payload.rate_limits?.primary],
-    ['secondary', payload.rate_limits?.secondary]
-  ];
-  for (const [key, win] of entries) {
-    const bucket = classifyQuotaBucket(key, win);
-    if (!bucket) continue;
-    const rem = extractRemainingPct(win);
-    if (rem === null) continue;
-    const resetsAtMs = extractResetTimestampMs(win);
-    if (out[bucket] === null || rem < out[bucket].remaining) {
-      out[bucket] = { remaining: rem, resetsAtMs: resetsAtMs ?? out[bucket]?.resetsAtMs ?? null };
-    } else if (out[bucket].resetsAtMs === null && resetsAtMs !== null) {
-      out[bucket].resetsAtMs = resetsAtMs;
-    }
-  }
-  return out;
+function formatWindowDurationLabel(mins) {
+  const n = Number(mins);
+  if (!Number.isFinite(n) || n <= 0) return '窗口';
+  if (n >= 240 && n <= 360) return '5h';
+  if (n >= 9000 && n <= 11000) return '7d';
+  if (n >= 1380 && n <= 1500) return '24h';
+  if (n % 1440 === 0) return `${n / 1440}d`;
+  if (n % 60 === 0) return `${n / 60}h`;
+  return `${Math.round(n)}m`;
 }
 
-function formatQuotaBucketLine(label, item, nowMs = Date.now()) {
-  if (!item || item.remaining === null) return `  ${label} 剩余：暂无`;
-  const resetText = formatResetDateTime(item.resetsAtMs, nowMs);
-  return resetText ? `  ${label} 剩余：${formatPct(item.remaining)}（到期 ${resetText}）` : `  ${label} 剩余：${formatPct(item.remaining)}`;
-}
-
-export function formatStatebarSection(label, payload, errorFallback = '', nowMs = Date.now()) {
-  if (payload && typeof payload === 'object') {
-    if (payload.success === false) {
-      const err = singleLine(payload.error || '暂无可用额度数据');
-      return `${label}\n  ${err}`;
-    }
-    const q = collectQuotaRemaining(payload);
-    return [
-      label,
-      formatQuotaBucketLine('5h', q.fiveHour, nowMs),
-      formatQuotaBucketLine('7d', q.sevenDay, nowMs)
-    ].join('\n');
-  }
-  const cleaned = singleLine(String(errorFallback ?? '').replace(ANSI_ESCAPE_RE, ''));
-  if (cleaned) {
-    return `${label}\n  ${cleaned}`;
-  }
-  return `${label}\n  5h 剩余：暂无\n  7d 剩余：暂无`;
-}
-
-function findStatebarBinary(name, envKey, env = process.env) {
-  const home = env?.HOME || homedir();
-  const override = env?.[envKey] || undefined;
-  return resolveHostBinary(name, {
-    override,
-    extraPaths: override ? [] : [join(home, '.local', 'bin', name), '/opt/homebrew/bin/' + name, '/usr/local/bin/' + name],
-    env,
-    returnRealpath: false
-  });
-}
-
-function runStatebarCli(bin, args, env, timeoutMs = STATEBAR_TIMEOUT_MS) {
-  const childEnv = { ...stripHostSessionEnv(env), CODEX_STATEBAR_NO_UPDATE: '1', NO_COLOR: '1' };
+function runNativeCliJson(bin, args, env, timeoutMs = USAGE_TIMEOUT_MS) {
+  const childEnv = { ...stripHostSessionEnv(env), NO_COLOR: '1' };
   return new Promise((resolve) => {
     let settled = false;
     let failure = null;
@@ -1302,7 +1224,7 @@ function runStatebarCli(bin, args, env, timeoutMs = STATEBAR_TIMEOUT_MS) {
 
     child.stdout.on('data', (chunk) => {
       bytes += chunk.byteLength;
-      if (bytes > MAX_STATEBAR_STDOUT_BYTES) {
+      if (bytes > MAX_USAGE_STDOUT_BYTES) {
         failure = '命令输出超过 512KB 上限';
         try {
           child.kill('SIGKILL');
@@ -1340,152 +1262,291 @@ function parseJsonObject(raw) {
   return null;
 }
 
-function collectCodexCandidateThreadIds(env, hub) {
-  const ids = [];
-  const seen = new Set();
-  const push = (id) => {
-    const norm = typeof id === 'string' ? id.trim().toLowerCase() : '';
-    if (!norm || seen.has(norm)) return;
-    seen.add(norm);
-    ids.push(norm);
-  };
-  const targetAddr = hub?.target ? resolveHubTarget(hub.target, env).address : null;
-  if (targetAddr?.startsWith('codex:')) {
-    push(targetAddr.slice('codex:'.length));
-  }
-  try {
-    const prevCodex = process.env.CODEX_HOME;
-    const prevHome = process.env.HOME;
-    try {
-      if (env?.HOME) process.env.HOME = env.HOME;
-      if (env?.CODEX_HOME) process.env.CODEX_HOME = env.CODEX_HOME;
-      for (const item of codexHistory(8)) {
-        push(item?.threadId);
-      }
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      if (prevCodex === undefined) delete process.env.CODEX_HOME;
-      else process.env.CODEX_HOME = prevCodex;
-    }
-  } catch {}
-  return ids;
-}
-
-function readCodexRolloutQuotaFallback(threadIds, env) {
-  for (const id of threadIds) {
-    const rolloutPath = findCodexRolloutPath(id, env);
-    if (!rolloutPath) continue;
-    const rl = extractCodexRolloutRateLimits(rolloutPath);
-    if (!rl) continue;
-    const synthetic = { success: true, rate_limits: rl };
-    const q = collectQuotaRemaining(synthetic);
-    if (q.fiveHour !== null || q.sevenDay !== null) return synthetic;
-  }
-  return null;
-}
-
-async function queryUsageEntries(scope = 'all', env = process.env, hub = null) {
-  const wantAgs = scope === 'all' || scope === 'ags' || scope === 'agy';
-  const wantCxs = scope === 'all' || scope === 'cxs' || scope === 'codex';
+function parseAgyUsageGroups(payload) {
+  const groups = payload?.command?.data?.groups;
+  if (!Array.isArray(groups) || groups.length === 0) return [];
   const entries = [];
-
-  if (wantAgs) {
-    const agsBin = findStatebarBinary('ags', 'ROOM_AGS_BIN', env);
-    if (agsBin) {
-      const res = await runStatebarCli(agsBin, ['--json-output'], env);
-      const parsed = parseJsonObject(res.stdout);
-      entries.push({
-        id: 'ags',
-        label: 'Antigravity',
-        badge: 'ags',
-        tagColor: 'wathet',
-        accentColor: 'blue',
-        payload: parsed,
-        errorFallback: parsed ? '' : res.error || res.stdout
-      });
-    } else if (!wantCxs) {
-      entries.push({
-        id: 'ags',
-        label: 'Antigravity',
-        badge: 'ags',
-        tagColor: 'wathet',
-        accentColor: 'blue',
-        payload: null,
-        errorFallback: '未检测到 ags 命令'
-      });
+  for (const group of groups) {
+    const rawName = singleLine(group?.name || '');
+    const lower = rawName.toLowerCase();
+    let label = rawName ? `Antigravity · ${rawName}` : 'Antigravity';
+    let badge = 'agy';
+    let tagColor = 'wathet';
+    if (lower.includes('gemini')) {
+      label = 'Antigravity · Gemini';
+      badge = 'Gemini';
+      tagColor = 'wathet';
+    } else if (lower.includes('claude') || lower.includes('gpt')) {
+      label = 'Antigravity · Claude / GPT';
+      badge = 'Claude/GPT';
+      tagColor = 'indigo';
     }
+    const rawBuckets = Array.isArray(group?.buckets) ? group.buckets : [];
+    const mapped = rawBuckets.map((b) => {
+      const win = String(b?.window || '').toLowerCase();
+      const windowLabel = win === '5h' ? '5h' : win === 'weekly' || win === '7d' ? '7d' : singleLine(b?.window || b?.name || '窗口');
+      const frac = typeof b?.remaining_fraction === 'number' && Number.isFinite(b.remaining_fraction) ? b.remaining_fraction : null;
+      const remaining = frac !== null ? Math.max(0, Math.min(100, frac * 100)) : null;
+      const resetsAtMs = extractResetTimestampMs(b);
+      const order = windowLabel === '5h' ? 0 : windowLabel === '7d' ? 1 : 2;
+      return { label: windowLabel, remaining, resetsAtMs, order };
+    });
+    mapped.sort((a, b) => a.order - b.order);
+    entries.push({
+      host: 'agy',
+      label,
+      badge,
+      tagColor,
+      accentColor: 'blue',
+      windows: mapped.map(({ label: wLabel, remaining, resetsAtMs }) => ({ label: wLabel, remaining, resetsAtMs })),
+      error: null
+    });
   }
+  return entries;
+}
 
-  if (wantCxs) {
-    const cxsBin = findStatebarBinary('cxs', 'ROOM_CXS_BIN', env);
-    const threadIds = collectCodexCandidateThreadIds(env, hub);
-    if (cxsBin) {
-      const primaryThread = threadIds[0] || null;
-      const baseArgs = primaryThread ? ['--session', primaryThread, '--no-auto-update'] : ['--no-auto-update'];
-      const jsonRes = await runStatebarCli(cxsBin, [...baseArgs, '--json-output'], env);
-      let parsed = parseJsonObject(jsonRes.stdout);
-      const q = collectQuotaRemaining(parsed);
-      if (q.fiveHour === null && q.sevenDay === null) {
-        const rolloutQuota = readCodexRolloutQuotaFallback(threadIds, env);
-        if (rolloutQuota) parsed = rolloutQuota;
+async function queryNativeAgyUsage(env = process.env) {
+  const agyBin = findAgyBinary(env);
+  if (!agyBin) {
+    return [
+      {
+        host: 'agy',
+        label: 'Antigravity',
+        badge: 'agy',
+        tagColor: 'wathet',
+        accentColor: 'blue',
+        windows: [],
+        error: '未检测到本机 agy 命令'
       }
-      entries.push({
-        id: 'cxs',
+    ];
+  }
+  const res = await runNativeCliJson(agyBin, ['usage', '--json'], env, USAGE_TIMEOUT_MS);
+  const parsed = parseJsonObject(res.stdout);
+  if (parsed && parsed.status === 'SUCCESS') {
+    const groups = parseAgyUsageGroups(parsed);
+    if (groups.length > 0) return groups;
+  }
+  const errMsg = singleLine(parsed?.error || res.error || res.stdout || '未能读取 Antigravity 额度').slice(0, 160);
+  return [
+    {
+      host: 'agy',
+      label: 'Antigravity',
+      badge: 'agy',
+      tagColor: 'wathet',
+      accentColor: 'blue',
+      windows: [],
+      error: errMsg
+    }
+  ];
+}
+
+function runCodexAppServerRateLimits(bin, env, timeoutMs = USAGE_TIMEOUT_MS) {
+  const childEnv = { ...stripHostSessionEnv(env), NO_COLOR: '1' };
+  return new Promise((resolve) => {
+    let settled = false;
+    let initSent = false;
+    let killTimer = null;
+    const child = spawn(bin, ['app-server'], {
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'ignore']
+    });
+
+    const cleanup = () => {
+      try {
+        child.stdin?.end();
+      } catch {}
+      try {
+        if (child.exitCode === null && !child.killed) child.kill('SIGTERM');
+      } catch {}
+      killTimer = setTimeout(() => {
+        try {
+          if (child.exitCode === null) child.kill('SIGKILL');
+        } catch {}
+      }, 1000);
+      killTimer.unref?.();
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: `codex app-server 超时（>${Math.round(timeoutMs / 1000)}s）` });
+    }, timeoutMs);
+
+    const writeMsg = (obj) => {
+      try {
+        child.stdin.write(JSON.stringify(obj) + '\n');
+      } catch (error) {
+        finish({ ok: false, error: singleLine(error?.message || String(error)) });
+      }
+    };
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) return;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (msg.id === 1 && !initSent) {
+        initSent = true;
+        if (msg.error) {
+          return finish({ ok: false, error: singleLine(msg.error?.message || 'codex initialize 失败') });
+        }
+        writeMsg({ method: 'initialized' });
+        writeMsg({ id: 2, method: 'account/rateLimits/read', params: {} });
+        return;
+      }
+      if (msg.id === 2) {
+        if (msg.error) {
+          return finish({ ok: false, error: singleLine(msg.error?.message || 'account/rateLimits/read 失败') });
+        }
+        return finish({ ok: true, result: msg.result || {} });
+      }
+    });
+
+    child.once('error', (error) => finish({ ok: false, error: singleLine(error?.message || String(error)) }));
+    child.once('close', (code) => {
+      if (!settled) finish({ ok: false, error: `codex app-server 提前退出（退出码 ${String(code)}）` });
+    });
+
+    writeMsg({
+      id: 1,
+      method: 'initialize',
+      params: {
+        clientInfo: { name: 'room-usage', version: roomVersion },
+        capabilities: { experimentalApi: true }
+      }
+    });
+  });
+}
+
+function parseCodexRateLimitsEntry(result) {
+  const rl = result?.rateLimits || result?.rateLimitsByLimitId?.codex || null;
+  if (!rl || typeof rl !== 'object') {
+    return {
+      host: 'codex',
+      label: 'Codex',
+      badge: 'codex',
+      tagColor: 'purple',
+      accentColor: 'purple',
+      windows: [],
+      error: '暂无可用额度数据'
+    };
+  }
+  const plan = typeof rl.planType === 'string' && rl.planType.trim() ? rl.planType.trim() : 'codex';
+  const rawWindows = [];
+  for (const [slot, win] of [
+    ['primary', rl.primary],
+    ['secondary', rl.secondary]
+  ]) {
+    if (!win || typeof win !== 'object') continue;
+    const used = win.usedPercent ?? win.used_percent;
+    const remaining = typeof used === 'number' && Number.isFinite(used) ? Math.max(0, Math.min(100, 100 - used)) : null;
+    if (remaining === null) continue;
+    const mins = win.windowDurationMins ?? win.window_minutes;
+    const baseLabel = formatWindowDurationLabel(mins);
+    const resetsAtMs = extractResetTimestampMs(win);
+    rawWindows.push({ slot, baseLabel, remaining, resetsAtMs });
+  }
+  const duplicateBase =
+    rawWindows.length === 2 && rawWindows[0].baseLabel === rawWindows[1].baseLabel;
+  const windows = rawWindows.map((w) => ({
+    label: duplicateBase ? `${w.baseLabel} ${w.slot === 'primary' ? '主窗口' : '次窗口'}` : w.baseLabel,
+    remaining: w.remaining,
+    resetsAtMs: w.resetsAtMs
+  }));
+  return {
+    host: 'codex',
+    label: 'Codex',
+    badge: plan,
+    tagColor: 'purple',
+    accentColor: 'purple',
+    windows,
+    error: windows.length ? null : '暂无可用额度数据'
+  };
+}
+
+async function queryNativeCodexUsage(env = process.env) {
+  const codexBin = findCodexBinary(env);
+  if (!codexBin) {
+    return [
+      {
+        host: 'codex',
         label: 'Codex',
-        badge: 'cxs',
+        badge: 'codex',
         tagColor: 'purple',
         accentColor: 'purple',
-        payload: parsed,
-        errorFallback: parsed ? '' : jsonRes.error || jsonRes.stdout
-      });
-    } else {
-      const rolloutQuota = readCodexRolloutQuotaFallback(threadIds, env);
-      if (rolloutQuota) {
-        entries.push({
-          id: 'cxs',
-          label: 'Codex',
-          badge: 'cxs',
-          tagColor: 'purple',
-          accentColor: 'purple',
-          payload: rolloutQuota,
-          errorFallback: ''
-        });
-      } else if (!wantAgs) {
-        entries.push({
-          id: 'cxs',
-          label: 'Codex',
-          badge: 'cxs',
-          tagColor: 'purple',
-          accentColor: 'purple',
-          payload: null,
-          errorFallback: '未检测到 cxs 命令'
-        });
+        windows: [],
+        error: '未检测到本机 codex 命令'
       }
-    }
+    ];
   }
+  const res = await runCodexAppServerRateLimits(codexBin, env, USAGE_TIMEOUT_MS);
+  if (!res.ok) {
+    return [
+      {
+        host: 'codex',
+        label: 'Codex',
+        badge: 'codex',
+        tagColor: 'purple',
+        accentColor: 'purple',
+        windows: [],
+        error: singleLine(res.error || '未能读取 Codex 额度').slice(0, 160)
+      }
+    ];
+  }
+  return [parseCodexRateLimitsEntry(res.result)];
+}
 
-  return entries;
+async function queryUsageEntries(scope = 'all', env = process.env) {
+  const wantAgy = scope === 'all' || scope === 'agy' || scope === 'antigravity';
+  const wantCodex = scope === 'all' || scope === 'codex';
+  const tasks = [];
+  if (wantAgy) tasks.push(queryNativeAgyUsage(env));
+  if (wantCodex) tasks.push(queryNativeCodexUsage(env));
+  const settled = await Promise.all(tasks);
+  return settled.flat();
 }
 
 function formatUsageEntriesText(entries, nowMs = Date.now()) {
   if (!entries.length) {
-    return '未检测到本机 ags 或 cxs，无法读取额度。';
+    return '未检测到本机 agy 或 codex，无法读取额度。';
   }
   return entries
-    .map((e) => formatStatebarSection(e.label, e.payload, e.errorFallback, nowMs))
+    .map((entry) => {
+      if (entry.error || !entry.windows?.length) {
+        return `${entry.label}\n  ${singleLine(entry.error || '暂无可用额度数据')}`;
+      }
+      const lines = [entry.label];
+      for (const w of entry.windows) {
+        const pct = formatPct(w.remaining);
+        const reset = formatResetDateTime(w.resetsAtMs, nowMs);
+        const tail = reset ? `（到期 ${reset}）` : w.remaining === 100 ? '（满额）' : '';
+        lines.push(`  ${w.label} 剩余：${pct ?? '暂无'}${tail}`);
+      }
+      return lines.join('\n');
+    })
     .join('\n');
 }
 
-function buildUsageMetricColumn(windowLabel, item, accentColor, nowMs) {
-  const hasValue = Boolean(item && item.remaining !== null);
+function buildUsageMetricColumn(win, accentColor, nowMs) {
+  const hasValue = Boolean(win && win.remaining !== null);
   let valueColor = 'grey';
   let bg = 'grey-50';
   if (hasValue) {
-    if (item.remaining < 15) {
+    if (win.remaining < 15) {
       valueColor = 'red';
       bg = 'red-50';
-    } else if (item.remaining < 40) {
+    } else if (win.remaining < 40) {
       valueColor = 'orange';
       bg = 'orange-50';
     } else {
@@ -1493,9 +1554,9 @@ function buildUsageMetricColumn(windowLabel, item, accentColor, nowMs) {
       bg = 'grey-50';
     }
   }
-  const valueText = hasValue ? formatPct(item.remaining) : '—';
-  const resetText = hasValue ? formatResetDateTime(item.resetsAtMs, nowMs) : null;
-  const subText = resetText ? `到期 ${resetText}` : hasValue ? '未提供到期时间' : '暂无数据';
+  const valueText = hasValue ? formatPct(win.remaining) : '—';
+  const resetText = hasValue ? formatResetDateTime(win.resetsAtMs, nowMs) : null;
+  const subText = resetText ? `到期 ${resetText}` : hasValue && win.remaining === 100 ? '满额' : hasValue ? '未提供到期时间' : '暂无数据';
 
   return {
     tag: 'column',
@@ -1507,7 +1568,7 @@ function buildUsageMetricColumn(windowLabel, item, accentColor, nowMs) {
     elements: [
       {
         tag: 'markdown',
-        content: `<font color='grey'>${windowLabel} 剩余</font>`,
+        content: `<font color='grey'>${escapeInlineMd(win?.label || '窗口')} 剩余</font>`,
         text_size: 'notation',
         text_align: 'center',
         margin: '0px'
@@ -1531,7 +1592,7 @@ function buildUsageMetricColumn(windowLabel, item, accentColor, nowMs) {
 
 export function buildUsageCard(entries, scope = 'all', nowMs = Date.now()) {
   const scopeTag =
-    scope === 'ags' || scope === 'agy' ? 'Antigravity' : scope === 'cxs' || scope === 'codex' ? 'Codex' : '全部';
+    scope === 'agy' || scope === 'antigravity' ? 'Antigravity' : scope === 'codex' ? 'Codex' : '全部';
   const queriedAt = formatResetDateTime(nowMs, nowMs) || '';
   const subtitle = queriedAt ? `${queriedAt} · 本机实时额度` : '本机实时额度';
   const elements = [];
@@ -1551,7 +1612,7 @@ export function buildUsageCard(entries, scope = 'all', nowMs = Date.now()) {
           elements: [
             {
               tag: 'markdown',
-              content: "<font color='grey'>未检测到本机 ags 或 cxs，无法读取额度。</font>",
+              content: "<font color='grey'>未检测到本机 agy 或 codex，无法读取额度。</font>",
               margin: '0px'
             }
           ]
@@ -1568,11 +1629,7 @@ export function buildUsageCard(entries, scope = 'all', nowMs = Date.now()) {
         margin: '0px 0px 6px 0px'
       });
 
-      const isExplicitError = Boolean(entry.payload && entry.payload.success === false);
-      const cleanedErr = singleLine(
-        String((isExplicitError ? entry.payload.error : entry.errorFallback) ?? '').replace(ANSI_ESCAPE_RE, '')
-      );
-      if (isExplicitError || (!entry.payload && cleanedErr)) {
+      if (entry.error || !entry.windows?.length) {
         elements.push({
           tag: 'column_set',
           flex_mode: 'none',
@@ -1587,7 +1644,7 @@ export function buildUsageCard(entries, scope = 'all', nowMs = Date.now()) {
               elements: [
                 {
                   tag: 'markdown',
-                  content: `<font color='grey'>${escapeInlineMd(clipText(cleanedErr || '暂无可用额度数据', 120))}</font>`,
+                  content: `<font color='grey'>${escapeInlineMd(clipText(entry.error || '暂无可用额度数据', 120))}</font>`,
                   text_size: 'notation',
                   margin: '0px'
                 }
@@ -1598,23 +1655,23 @@ export function buildUsageCard(entries, scope = 'all', nowMs = Date.now()) {
         return;
       }
 
-      const q = collectQuotaRemaining(entry.payload);
-      elements.push({
-        tag: 'column_set',
-        flex_mode: 'none',
-        horizontal_spacing: '10px',
-        margin: isLast ? '0px 0px 10px 0px' : '0px 0px 12px 0px',
-        columns: [
-          buildUsageMetricColumn('5h', q.fiveHour, entry.accentColor, nowMs),
-          buildUsageMetricColumn('7d', q.sevenDay, entry.accentColor, nowMs)
-        ]
-      });
+      for (let i = 0; i < entry.windows.length; i += 2) {
+        const pair = entry.windows.slice(i, i + 2);
+        const isLastRow = i + 2 >= entry.windows.length;
+        elements.push({
+          tag: 'column_set',
+          flex_mode: 'none',
+          horizontal_spacing: '10px',
+          margin: !isLastRow ? '0px 0px 8px 0px' : isLast ? '0px 0px 10px 0px' : '0px 0px 12px 0px',
+          columns: pair.map((w) => buildUsageMetricColumn(w, entry.accentColor, nowMs))
+        });
+      }
     });
   }
 
   elements.push({
     tag: 'markdown',
-    content: "<font color='grey'>单独查询：`/usg ags`  ·  `/usg cxs`</font>",
+    content: "<font color='grey'>单独查询：`/usg agy`  ·  `/usg codex`</font>",
     text_size: 'notation',
     margin: '0px'
   });
@@ -1641,8 +1698,8 @@ export function buildUsageCard(entries, scope = 'all', nowMs = Date.now()) {
   };
 }
 
-export async function queryStatebarSummary(scope = 'all', env = process.env, hub = null, nowMs = Date.now()) {
-  const entries = await queryUsageEntries(scope, env, hub);
+export async function queryUsageSummary(scope = 'all', env = process.env, nowMs = Date.now()) {
+  const entries = await queryUsageEntries(scope, env);
   return formatUsageEntriesText(entries, nowMs);
 }
 
@@ -2011,7 +2068,7 @@ export async function handleBotMessage(event, deps) {
       '• /to <会话别名|短ID|地址> — 切换默认接单会话',
       '• /clear [agy|codex] — 新开一个会话并切换为默认接单',
       '• /status — 查看守护进程、版本、离机状态与待办统计',
-      '• /usg [ags|cxs] — 查看 5h 与 7d 剩余额度',
+      '• /usg [agy|codex] — 查看 Antigravity 与 Codex 剩余额度及到期时间',
       '• /away [on|off|status] — 切换离机审批模式',
       '• #<会话> <需求> — 临时派单给指定会话（不改默认接单）'
     ].join('\n');
@@ -2101,16 +2158,16 @@ export async function handleBotMessage(event, deps) {
     return { handled: 'clear', host: res.host, address: res.address, target: res.target, mode: res.mode };
   }
 
-  const usgCmd = /^\/usg(?:\s+(ags|agy|cxs|codex|all))?$/i.exec(text);
+  const usgCmd = /^\/usg(?:\s+(agy|antigravity|codex|all))?$/i.exec(text);
   if (usgCmd) {
     const scope = (usgCmd[1] || 'all').toLowerCase();
-    if (deps.queryStatebar) {
-      const summary = await deps.queryStatebar(scope, env, h);
+    if (deps.queryUsage) {
+      const summary = await deps.queryUsage(scope, env, h);
       await sendBotLongText(run, h.ownerOpenId, summary).catch(() => {});
       return { handled: 'usg', scope, mode: 'text' };
     }
     const nowMs = deps.now ? deps.now() : Date.now();
-    const entries = await queryUsageEntries(scope, env, h);
+    const entries = await queryUsageEntries(scope, env);
     const card = buildUsageCard(entries, scope, nowMs);
     const cardRes = await sendBotCard(run, h.ownerOpenId, card).catch((error) => ({
       ok: false,

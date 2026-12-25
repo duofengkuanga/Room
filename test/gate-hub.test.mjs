@@ -45,7 +45,6 @@ import {
   buildApprovalCard,
   configureHub,
   createFreshHubSession,
-  formatStatebarSection,
   handleBotMessage,
   handleCardAction,
   hubState,
@@ -53,7 +52,7 @@ import {
   parseCodexExecResponse,
   parseCustomGateReply,
   parseDemandRouting,
-  queryStatebarSummary,
+  queryUsageSummary,
   resolveHubTarget,
   splitBotText,
   syncApprovalCard,
@@ -1378,43 +1377,53 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_${botReplies.length + botCards.length}` } }) };
   };
 
-  // Fake ags & cxs binaries for /statebar — explicitly drain stdin to EOF to lock down the stdin-hang regression
-  const sbDir = join(env.HOME, 'sb-bin');
-  mkdirSync(sbDir, { recursive: true });
-  const fakeAgs = join(sbDir, 'ags');
-  const fakeCxs = join(sbDir, 'cxs');
+  // Fake native agy (`agy usage --json`) and codex (`codex app-server` account/rateLimits/read) binaries for /usg
+  const usgDir = join(env.HOME, 'usg-bin');
+  mkdirSync(usgDir, { recursive: true });
+  const fakeAgy = join(usgDir, 'agy');
+  const fakeCodex = join(usgDir, 'codex');
   writeFileSync(
-    fakeAgs,
+    fakeAgy,
     [
       '#!' + process.execPath,
-      'process.stdin.resume();',
-      'process.stdin.on("end", () => {',
-      '  console.log(JSON.stringify({ success: true, model: { display_name: "Gemini Neon (High)" }, session: { plan_tier: "Google AI Pro" }, five_hour: { used_pct: 52.5, remaining_pct: 47.5, resets_at: 1798217423, reset_in: "1h10m", projection: "→70%" }, weekly: { used_pct: 30, remaining_pct: 70, resets_at: 1798427604, reset_in: "3d" }, context: { used_pct: 44.2, cache_hit: "98%" }, workspace: { project: "Room", branch: "main" } }));',
-      '});'
+      'if (process.argv[2] === "usage") {',
+      '  console.log(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [',
+      '    { name: "Gemini Models", buckets: [',
+      '      { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.7, reset_time: "2026-12-28T03:13:24Z" },',
+      '      { id: "gemini-5h", window: "5h", remaining_fraction: 0.475, reset_time: "2026-12-25T16:50:23Z" }',
+      '    ] },',
+      '    { name: "Claude and GPT models", buckets: [',
+      '      { id: "3p-weekly", window: "weekly", remaining_fraction: 0.495, reset_time: "2027-01-01T04:02:38Z" },',
+      '      { id: "3p-5h", window: "5h", remaining_fraction: 1 }',
+      '    ] }',
+      '  ] } } }));',
+      '}'
     ].join('\n'),
     { mode: 0o700 }
   );
   writeFileSync(
-    fakeCxs,
+    fakeCodex,
     [
       '#!' + process.execPath,
-      'process.stdin.resume();',
-      'process.stdin.on("end", () => {',
-      '  console.log(JSON.stringify({ success: true, source: "waiting", meta: { display_name: "gpt-6-luna" } }));',
+      'import { createInterface } from "node:readline";',
+      'const rl = createInterface({ input: process.stdin });',
+      'rl.on("line", (line) => {',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") {',
+      '    console.log(JSON.stringify({ id: msg.id, result: { ok: true } }));',
+      '  } else if (msg.method === "account/rateLimits/read") {',
+      '    console.log(JSON.stringify({ id: msg.id, result: { rateLimits: { limitId: "codex", planType: "plus", primary: { usedPercent: 12.5, windowDurationMins: 300, resetsAt: 1798275593 }, secondary: { usedPercent: 4.0, windowDurationMins: 10080, resetsAt: 1798275653 } } } }));',
+      '  }',
       '});'
     ].join('\n'),
     { mode: 0o700 }
   );
 
-  // Seed a Codex rollout with 5h (300m) & 7d (10080m) rate_limits so cxs waiting falls back to rollout
+  // Also verify extractCodexRolloutRateLimits helper directly
   const codexThread = '01a2ac74-20b9-74d3-bbc0-28dca1de0479';
   const sbCodexHome = join(env.HOME, '.codex');
   const codexSessDir = join(sbCodexHome, 'sessions', '2026', '12', '25');
   mkdirSync(codexSessDir, { recursive: true });
-  writeFileSync(
-    join(sbCodexHome, 'history.jsonl'),
-    JSON.stringify({ session_id: codexThread, ts: 1798189622, text: 'hi' }) + '\n'
-  );
   const rolloutFile = join(codexSessDir, `rollout-2026-12-25T17-07-01-${codexThread}.jsonl`);
   writeFileSync(
     rolloutFile,
@@ -1435,7 +1444,7 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   );
   assert.equal(extractCodexRolloutRateLimits(rolloutFile)?.secondary?.used_percent, 4.0);
 
-  const sbEnv = { ...env, CODEX_HOME: sbCodexHome, ROOM_AGS_BIN: fakeAgs, ROOM_CXS_BIN: fakeCxs };
+  const sbEnv = { ...env, CODEX_HOME: sbCodexHome, ROOM_AGY_BIN: fakeAgy, ROOM_CODEX_BIN: fakeCodex };
   const deps = { env: sbEnv, run: fakeRun, deliver: async () => ({ code: 0, wake: 'accepted', id: 'm1' }), log: () => {} };
 
   const mkMsg = (id, content) => ({
@@ -1475,8 +1484,8 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.equal((await handleBotMessage(mkMsg('om_cmd_status', '/status'), deps)).handled, 'status');
   assert.match(botReplies.at(-1), /默认接单：sample:worker/);
 
-  const fmtReset = (sec) => {
-    const d = new Date(sec * 1000);
+  const fmtReset = (input) => {
+    const d = new Date(typeof input === 'number' ? input * 1000 : Date.parse(input));
     const pad = (n) => String(n).padStart(2, '0');
     const mdhm = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
     return d.getFullYear() !== new Date().getFullYear() ? `${d.getFullYear()}-${mdhm}` : mdhm;
@@ -1488,29 +1497,32 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.equal(usgCard.schema, '2.0');
   assert.equal(usgCard.header.title.content, '额度余量');
   const usgSets = usgCard.body.elements.filter((el) => el.tag === 'column_set');
-  assert.equal(usgSets.length, 2);
-  const agsCardText = usgSets[0].columns.flatMap((c) => c.elements.map((e) => e.content)).join('\n');
-  assert.match(agsCardText, /47\.5%/);
-  assert.match(agsCardText, new RegExp(`到期 ${fmtReset(1798217423)}`));
-  assert.match(agsCardText, /70%/);
-  assert.match(agsCardText, new RegExp(`到期 ${fmtReset(1798427604)}`));
-  const cxsCardText = usgSets[1].columns.flatMap((c) => c.elements.map((e) => e.content)).join('\n');
-  assert.match(cxsCardText, /87\.5%/);
-  assert.match(cxsCardText, new RegExp(`到期 ${fmtReset(1798275593)}`));
-  assert.match(cxsCardText, /96%/);
-  assert.match(cxsCardText, new RegExp(`到期 ${fmtReset(1798275653)}`));
+  assert.equal(usgSets.length, 3);
+  const geminiText = usgSets[0].columns.flatMap((c) => c.elements.map((e) => e.content)).join('\n');
+  assert.match(geminiText, /47\.5%/);
+  assert.match(geminiText, new RegExp(`到期 ${fmtReset('2026-12-25T16:50:23Z')}`));
+  assert.match(geminiText, /70%/);
+  assert.match(geminiText, new RegExp(`到期 ${fmtReset('2026-12-28T03:13:24Z')}`));
+  const claudeText = usgSets[1].columns.flatMap((c) => c.elements.map((e) => e.content)).join('\n');
+  assert.match(claudeText, /100%/);
+  assert.match(claudeText, /满额/);
+  assert.match(claudeText, /49\.5%/);
+  assert.match(claudeText, new RegExp(`到期 ${fmtReset('2027-01-01T04:02:38Z')}`));
+  const codexText = usgSets[2].columns.flatMap((c) => c.elements.map((e) => e.content)).join('\n');
+  assert.match(codexText, /87\.5%/);
+  assert.match(codexText, new RegExp(`到期 ${fmtReset(1798275593)}`));
+  assert.match(codexText, /96%/);
+  assert.match(codexText, new RegExp(`到期 ${fmtReset(1798275653)}`));
 
-  const usgAgsRes = await handleBotMessage(mkMsg('om_cmd_usg_ags', '/usg ags'), deps);
-  assert.equal(usgAgsRes.handled, 'usg');
-  assert.equal(usgAgsRes.mode, 'card');
-  assert.equal(botCards.at(-1).body.elements.filter((el) => el.tag === 'column_set').length, 1);
+  const usgAgyRes = await handleBotMessage(mkMsg('om_cmd_usg_agy', '/usg agy'), deps);
+  assert.equal(usgAgyRes.handled, 'usg');
+  assert.equal(usgAgyRes.mode, 'card');
+  assert.equal(botCards.at(-1).body.elements.filter((el) => el.tag === 'column_set').length, 2);
 
-  const agsOnly = await queryStatebarSummary('ags', sbEnv, hubState(readState(sbEnv)));
-  assert.equal(
-    agsOnly,
-    ['Antigravity', `  5h 剩余：47.5%（到期 ${fmtReset(1798217423)}）`, `  7d 剩余：70%（到期 ${fmtReset(1798427604)}）`].join('\n')
-  );
-  assert.match(formatStatebarSection('Demo', { success: false, error: 'no data' }), /no data/);
+  const agyOnly = await queryUsageSummary('agy', sbEnv);
+  assert.match(agyOnly, /Antigravity · Gemini/);
+  assert.match(agyOnly, /Antigravity · Claude \/ GPT/);
+  assert.match(agyOnly, /5h 剩余：100%（满额）/);
 
   // 5. Hub Bot /clear: live Antigravity ConversationService, offline agy fallback, and Codex exec
   const oldAgyId = '27df7bdc-9397-4339-96a5-3b004942998d';
