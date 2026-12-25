@@ -14,7 +14,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { atomicWriteFile, atomicWriteJson, safeUpdateJsonFile } from '../../lib/fs-store.mjs';
-import { listInterventions } from '../../lib/gate.mjs';
+import { getAwayMode, listInterventions } from '../../lib/gate.mjs';
 import { assertAllowedHost, assertAllowedRuntime, currentSession, stripHostSessionEnv } from '../../lib/identity.mjs';
 import { processIdentity, processOwnsLease } from '../../lib/process-owner.mjs';
 import { Room } from '../../lib/room.mjs';
@@ -538,14 +538,17 @@ async function handleHub(rest, flags, json, env) {
     const h = hubState(readState(env));
     const poller = readPoller(env);
     let pending = 0;
+    let away = false;
     try {
       pending = listInterventions({ all: false }, env).length;
+      away = getAwayMode(env);
     } catch {}
     const out = {
       profile: activeProfile,
       running: Boolean(poller),
       pid: poller?.pid ?? null,
       enabled: h.enabled,
+      away,
       ownerOpenId: h.ownerOpenId,
       target: h.target,
       chatId: h.chatId,
@@ -555,6 +558,7 @@ async function handleHub(rest, flags, json, env) {
     if (json) return console.log(JSON.stringify(out));
     const labels = loadSessionLabels(env);
     console.log(`Bot 指挥台${profileTag}  ${h.enabled ? '已启用' : '未启用'}`);
+    console.log(`离机模式    ${away ? '已开启 (on)' : '已关闭 (off)'}`);
     if (h.ownerOpenId) console.log(`本人 ID     ${singleLine(h.ownerOpenId)}`);
     if (h.target) console.log(`默认接单    ${formatOwner(h.target, labels)}`);
     console.log(`守护进程    ${poller ? '运行中 (PID ' + poller.pid + ')' : '未运行'}`);

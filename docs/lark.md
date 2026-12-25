@@ -65,15 +65,18 @@ room lark hub on --to <会话别名或地址>
 room lark hub status
 room lark hub off
 
-# 2. 为 agy 安装人工介入钩子（仅拦截 ask_question 与 BypassSandbox 提权命令）
+# 2. 为 agy 与 Codex 安装人工介入钩子
 room gate install agy
+room gate install codex
+room gate away on|off|status   # 离机开关（默认 off：人在电脑前不打扰终端；飞书也可直接发 /away on|off）
 room gate list
 
 # 3. 任意 Agent 也可主动向飞书待办卡发起提问并等待回复
-room gate request --kind question --title "选择实现方案" --options "方案A,方案B" --wait
+room gate request --kind question --title "选择实现方案" --options "方案A,选项B" --wait
 ```
 
-- **单张聚合待办卡**：所有 `pending` 的审批与提问自动汇总在个人 Bot 单聊的 1 张 Card 2.0 卡片中，不设超时自动过期（跨 14 天自动续卡）；点按钮 1 秒内放行并原地更新卡片，也支持直接引用卡片回复自由文本（如 `G-1 改成跳登录页`）。
+- **离机模式（Away）与探活兜底**：默认 `Away = off`，人在电脑前时审批和提问留在终端零打扰；出门前运行 `room gate away on` 或在飞书 Bot 1:1 发 `/away on` 即可切到飞书接管。由飞书 Bot 1:1 远程派发的会话会自动标记为远程任务，即使 `Away = off` 也会把提问/审批送回飞书。若飞书守护进程未运行或等待超时，钩子自动安全退回终端确认，绝不卡死或粗暴拒绝。
+- **单张聚合待办卡**：来自 `agy` 与 `codex` 的所有 `pending` 审批与提问自动汇总在个人 Bot 单聊的 1 张 Card 2.0 卡片中，展示项目名与起因（`lastUserInput`），不设超时自动过期（跨 14 天自动续卡）；点按钮 1 秒内放行并原地更新卡片，也支持直接引用卡片回复自由文本或带替代指令的拒绝（如 `G-1 拒绝，先跑完测试再推`）。
 - **单聊自动处理与自动回复**：直接给个人 Bot 发消息会路由到默认接单会话，消息前加 `#<会话别名>` 可定向派给指定会话：
   - 所有目标统一优先走 `room dm` 原生唤醒：活着的交互 `agy` 窗口（`antigravity:<uuid>`）通过本机 `agy agentapi send-message` **实时推送进终端窗口**，完成后用 `room reply` 回信由守护进程自动转发回飞书；
   - 若目标 `antigravity:<uuid>` 窗口已关闭（离线），守护进程自动降级到按会话串行的后台队列，通过 `agy -p --conversation <uuid>` 续写并把最终答复发回飞书（不阻塞审批卡片回调）；

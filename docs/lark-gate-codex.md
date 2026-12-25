@@ -1,54 +1,39 @@
 # Codex 飞书待办审批与人工介入对接设计
 
-本文档记录将 **Codex** 的权限审批与人工提问接入 Room 统一待办体系（`room_interventions` + `room lark hub` 全局单张聚合审批卡）的后续实现方案。`room gate` 持久化状态机与 `room lark` Bot 指挥台已完成落地，Codex 对接直接复用同一套数据库表、卡片渲染器和回调路由，无需改造飞书侧。
+本文档记录将 **Codex** 的权限审批与人工提问接入 Room 统一待办体系（`room_interventions` + `room lark hub` 全局单张聚合审批卡）的实现与演进。**阶段一（Codex Hooks 接入 + Ikaga 风格离机模式 `Away` + 探活兜底 + 起因上下文）已落地完成**，与 `agy` 共享同一套数据库表、卡片渲染器和回调路由。
 
 ## 设计原则
 
-1. **审批范围完全由 Codex 自己决定**：不在 Room 中维护自定义命令白名单，只拦截 Codex 明确发出“需要用户介入”信号的事件。
-2. **待办永不过期**：写入 `room_interventions` 的待办项不设自动拒绝 TTL；未点击前持续保留在飞书聚合待办卡中（跨 14 天由 `hub.mjs` 自动续卡）。
-3. **两阶段落地**：先用 `hooks.json` 快速打通，再升级为 `codex app-server` 原生双向审批协议作为长期主力方案。
+1. **审批范围完全由 Codex 自己决定**：通过原生 `PermissionRequest` 钩子接入，不在 Room 中维护自定义命令白名单，只拦截 Codex 明确发出“需要用户介入”信号的事件。
+2. **人在电脑前不打扰，离机与远程任务全接管**：默认 `Away = off`（终端原生弹窗），`room gate away on` 或飞书 `/away on` 开启离机接管；飞书 Bot 1:1 远程派发的 Codex 会话自动标记为远程会话，无需开全局 `Away`。
+3. **不可达与超时绝不卡死**：`room lark` 守护进程未运行时静默退出 `0` 无输出，超时同样静默退回 Codex 终端原生弹窗。
+4. **待办永不过期**：写入 `room_interventions` 的待办项不设自动拒绝 TTL；未点击前持续保留在飞书聚合待办卡中（跨 14 天由 `hub.mjs` 自动续卡）。
 
-## 复用底座（已实现）
+## 已实现底座与阶段一（Codex Hooks）
 
-- 存储与等待原语：[lib/gate.mjs](file:///Users/xujiequan/bingo/Room/lib/gate.mjs)（`createIntervention`、`waitIntervention`、`resolveIntervention`）
-- 飞书 Bot 长连接与单张聚合待办卡：[integrations/lark/hub.mjs](file:///Users/xujiequan/bingo/Room/integrations/lark/hub.mjs)
+- 存储、离机开关、探活与双宿主钩子：[lib/gate.mjs](file:///Users/xujiequan/bingo/Room/lib/gate.mjs)（`room gate install codex` / `uninstall codex` / `hook codex` / `away on|off|status`）
+- 飞书 Bot 长连接、`/away` 远程开关与单张聚合待办卡：[integrations/lark/hub.mjs](file:///Users/xujiequan/bingo/Room/integrations/lark/hub.mjs)
 - 统一单进程守护（HTTP 轮询 + WS 长连接）：[integrations/lark/lark-cli.mjs](file:///Users/xujiequan/bingo/Room/integrations/lark/lark-cli.mjs)
 
-## 阶段一：Codex Hooks 快速接入（`room gate install codex`）
+### 钩子挂载点（`$CODEX_HOME/hooks.json` 或 `.codex/hooks.json`）
 
-### 1. 钩子挂载点（`~/.codex/hooks.json` 或 `.codex/hooks.json`）
+- **`PermissionRequest`**（`matcher: ".*"`）：拦截 Codex 需人工审批的命令执行、`apply_patch` 文件修改与 MCP 工具，输出标准 `hookSpecificOutput.decision`（`allow` / `deny` + 替代说明），超时或不可达时静默退回终端。
+- **`PreToolUse`**（`matcher: "request_user_input|ask_user_question"`）：将原生提问与选项渲染为飞书卡片按钮，支持点选或引用回复自定义文本。
+- `room gate install codex` 复用 `safeUpdateJsonFile(..., { backup: true })` 写入，完整保留已有 `PostToolUse`（如 `room lark hook`）与用户自定义钩子，严禁写入任何 Claude Code 目录。
 
-- **`PermissionRequest`**（主力权限审批入口）：
-  - 触发时机：仅在 Codex 自身沙箱/审批策略判定需要人工放行时触发（命令提权、越界写、网络访问等）。
-  - 动作：执行 `room gate hook codex-permission`，从 stdin 读取工具名、命令/补丁摘要与 thread ID，写入 `kind: 'approval', host: 'codex'` 待办，并调用 `waitIntervention` 阻塞等待飞书点击。
-  - 返回：按 Codex `PermissionRequest` 约定输出 `allow` / `deny` 决策 JSON。
-- **`request_user_input` / 提问约定**：
-  - 当 Codex 需要向用户澄清需求或做多选决策时，在 Skill 中引导调用 `room gate request --kind question --title ... --options ... --wait`（或通过 `PreToolUse` 拦截原生提问工具），把选项渲染为飞书卡片按钮并等待答复。
+## 阶段二：Codex App Server 原生双向审批（后续可选演进）
 
-### 2. 配置安装与安全
-
-- `room gate install codex` 复用 `safeUpdateJsonFile(..., { backup: true })` 写入 `$CODEX_HOME/hooks.json`，保留已有 `PostToolUse`（如 `room lark hook`）与用户自定义钩子；首次启用需在 Codex `/hooks` 中确认信任。
-- 不写入任何 Claude Code 配置目录。
-
-## 阶段二：Codex App Server 原生双向审批（长期主力方案）
-
-相较于同步子进程 Hook，**Codex App Server**（JSON-RPC / WebSocket，见 [lib/codex-turn.mjs](file:///Users/xujiequan/bingo/Room/lib/codex-turn.mjs)）提供真正异步、无超时的原生审批协议，适合作为下班后远程跑长任务的最终形态：
+相较于同步子进程 Hook，**Codex App Server**（JSON-RPC / WebSocket，见 [lib/codex-turn.mjs](file:///Users/xujiequan/bingo/Room/lib/codex-turn.mjs)）可提供不依赖子进程超时的原生异步审批协议：
 
 | Codex App Server 事件 | 映射到 `room_interventions` | 飞书卡片操作 | 回写 App Server |
 | --- | --- | --- | --- |
-| `item/commandExecution/requestApproval` | `kind: 'approval'`, `toolName: 'commandExecution'`, `detail: command` | `[允许]` / `[拒绝]` | 返回对应 `request_id` 的 `accept` / `decline`（后续可扩展 `acceptForSession`） |
+| `item/commandExecution/requestApproval` | `kind: 'approval'`, `toolName: 'commandExecution'`, `detail: command` | `[允许]` / `[拒绝]` | 返回对应 `request_id` 的 `accept` / `decline` |
 | `item/fileChange/requestApproval` | `kind: 'approval'`, `toolName: 'fileChange'`, `detail: diff 摘要` | `[允许]` / `[拒绝]` | 返回 `accept` / `decline` |
 | `request_user_input` / 提问事件 | `kind: 'question'`, `options: [...]`, `allowCustom: true` | 选项按钮 + 引用卡片自定义回复 | 回传用户选中的选项或自由文本 |
 
-### 关键收益
+## 验收清单
 
-1. **真正无限期挂起**：不依赖任何 Hook 子进程超时，下班后隔一整夜点允许也能原回合继续执行。
-2. **零白名单维护**：完全遵从 Codex 原生沙箱与审批策略。
-3. **断线兜底一致**：即使本机重启导致原 App Server 会话断开，`room_interventions` 仍持久化在 SQLite；用户点击后，`hub.mjs` 检测到 `waiterAlive === false`，自动通过 `room dm codex:<thread_id>` 把决策结果送回原会话恢复上下文。
-
-## 验收清单（实现 Codex 阶段时逐项核验）
-
-- [ ] `room gate install codex` / `uninstall codex` 保留既有 `hooks.json` 内容并生成时间戳备份。
-- [ ] Codex 触发普通只读命令时不弹出飞书审批；触发需审批命令时在 1 秒内出现在 `quanwei` 聚合待办卡中。
-- [ ] 在飞书点「允许」/「拒绝」后，Codex 在 1 秒内继续执行或收到拒绝原因，卡片原地更新。
-- [ ] 与 `agy` 同时产生待办时，两者的待办正确汇集在同一张待办审批卡中，标明 `codex` / `agy` 与各自工程名。
+- [x] `room gate install codex` / `uninstall codex` 保留既有 `hooks.json` 内容并生成时间戳备份。
+- [x] `Away = off` 或守护进程离线时自动退回终端，绝不阻塞。
+- [x] Codex `PermissionRequest`（命令 / `apply_patch`）与 `PreToolUse` 提问正确写入待办卡、支持允许/拒绝附说明与超时退回终端。
+- [x] 与 `agy` 同时产生待办时，两者的待办正确汇集在同一张待办审批卡中，标明 `codex` / `agy`、工程名与起因上下文。

@@ -5,7 +5,14 @@ import { homedir } from 'node:os';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
-import { listInterventions, normalizeGateId, resolveIntervention } from '../../lib/gate.mjs';
+import {
+  getAwayMode,
+  listInterventions,
+  markRemoteSession,
+  normalizeGateId,
+  resolveIntervention,
+  setAwayMode
+} from '../../lib/gate.mjs';
 import { assertAllowedExecutable, stripHostSessionEnv } from '../../lib/identity.mjs';
 import { Room } from '../../lib/room.mjs';
 import { singleLine } from '../../lib/terminal-output.mjs';
@@ -233,6 +240,9 @@ export function buildApprovalCard(items, options = {}) {
       `**${singleLine(item.id)} · ${escapeCardMarkdown(singleLine(item.title))}**`,
       `<font color='grey'>${escapeCardMarkdown(meta)}</font>`
     ];
+    if (item.context) {
+      mdLines.push(`<font color='grey'>起因：${escapeCardMarkdown(clipText(singleLine(item.context), 120))}</font>`);
+    }
     if (detailText) {
       mdLines.push(item.kind === 'approval' ? `\`${escapeCardMarkdown(singleLine(detailText))}\`` : escapeCardMarkdown(detailText));
     }
@@ -246,6 +256,10 @@ export function buildApprovalCard(items, options = {}) {
           makeCallbackButton('拒绝', 'danger', { gateId: item.id, decision: 'deny' })
         ])
       );
+      colElements.push({
+        tag: 'markdown',
+        content: `<font color='grey'>也可引用本卡片回复「${singleLine(item.id)} 拒绝，改成…」附替代指令</font>`
+      });
     } else {
       const opts = Array.isArray(item.options) ? item.options.slice(0, 6) : [];
       for (let i = 0; i < opts.length; i += 2) {
@@ -310,7 +324,7 @@ export function buildApprovalCard(items, options = {}) {
 }
 
 export function fingerprintItems(items) {
-  const payload = items.map((i) => [i.id, i.kind, i.host, i.project, i.title, i.detail, i.options, i.status]);
+  const payload = items.map((i) => [i.id, i.kind, i.host, i.project, i.title, i.detail, i.context, i.options, i.status]);
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
 }
 
@@ -825,17 +839,33 @@ export async function handleBotMessage(event, deps) {
   const text = String(event.content ?? '').trim();
   if (!text) return { ignored: 'empty' };
 
+  // 0. Built-in /away command to toggle Ikaga-style Away mode remotely from Feishu
+  const awayCmd = /^\/away(?:\s+(on|off|status))?$/i.exec(text);
+  if (awayCmd) {
+    const sub = (awayCmd[1] || 'status').toLowerCase();
+    const away = sub === 'status' ? getAwayMode(env) : setAwayMode(sub === 'on', env);
+    const pendingCount = listInterventions({ all: false }, env).length;
+    const reply =
+      sub === 'on'
+        ? '🌙 已开启离机模式（Away = on）：agy 与 Codex 的审批和提问将发送到飞书卡片。'
+        : sub === 'off'
+          ? '☀️ 已关闭离机模式（Away = off）：本地终端审批留在终端，仅飞书远程派发任务回传飞书。'
+          : `当前离机模式：${away ? '🌙 已开启 (on)' : '☀️ 已关闭 (off)'} · 待办审批 ${pendingCount} 项\n发送 /away on 或 /away off 可切换。`;
+    await sendBotText(run, h.ownerOpenId, reply).catch(() => {});
+    return { handled: 'away', away, action: sub };
+  }
+
   // 1. Check if this message answers a pending approval / question
   const pending = listInterventions({ all: false }, env);
   const custom = parseCustomGateReply(text, event.reply_to, h.cardMessageId, pending);
   if (custom) {
     const decision =
       custom.item.kind === 'approval'
-        ? /^(?:允许|同意|通过|ok|yes|allow|y)$/i.test(custom.text)
+        ? /^(?:允许|同意|通过|ok|yes|allow|y)(?:$|[\s,，:：。.!！])/i.test(custom.text)
           ? 'allow'
-          : /^(?:拒绝|不同意|取消|no|deny|n)$/i.test(custom.text)
+          : /^(?:拒绝|不同意|取消|no|deny|n)(?:$|[\s,，:：。.!！])/i.test(custom.text)
             ? 'deny'
-            : 'answer'
+            : 'deny'
         : 'answer';
     const resolved = resolveIntervention(
       custom.item.id,
@@ -862,6 +892,13 @@ export async function handleBotMessage(event, deps) {
     return { handled: 'no-target' };
   }
 
+  const resolvedTarget = resolveHubTarget(route.target, env);
+  if (resolvedTarget.address) {
+    try {
+      markRemoteSession(resolvedTarget.address, env, undefined, deps.now ? deps.now() : Date.now());
+    } catch {}
+  }
+
   const note = formatDemandNote(route.body, event, larkProfile(env));
   const delivery = normalizeDeliverResult(await deps.deliver(route.target, note));
   const isOfflineWake =
@@ -873,7 +910,7 @@ export async function handleBotMessage(event, deps) {
 
   // Offline fallback: if the target is an antigravity:<uuid> session whose interactive window is closed,
   // automatically execute a headless `agy -p --conversation <uuid>` turn so Feishu still gets a reply.
-  const resolved = isOfflineWake ? resolveHubTarget(route.target, env) : { address: null, cwd: null };
+  const resolved = isOfflineWake ? resolvedTarget : { address: null, cwd: null };
   if (isOfflineWake && resolved.address?.startsWith('antigravity:')) {
     const conversationId = resolved.address.slice('antigravity:'.length);
     const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);

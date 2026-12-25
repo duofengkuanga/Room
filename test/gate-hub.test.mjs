@@ -8,13 +8,21 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 import {
   buildAgyInterventionSpec,
+  buildCodexInterventionSpec,
   cancelIntervention,
   createIntervention,
   formatAgyHookDecision,
+  formatCodexHookDecision,
+  getAwayMode,
   getIntervention,
   installAgyGateHook,
+  installCodexGateHook,
+  isRemoteSession,
   listInterventions,
+  markRemoteSession,
   resolveIntervention,
+  setAwayMode,
+  shouldInterceptGate,
   waitIntervention
 } from '../lib/gate.mjs';
 import { stripHostSessionEnv } from '../lib/identity.mjs';
@@ -98,17 +106,19 @@ test('agy PreToolUse hook ignores normal tools, intercepts ask_question & Bypass
   );
   assert.equal(buildAgyInterventionSpec({ toolCall: { name: 'read_file', args: { Path: '/tmp/a' } } }), null);
 
-  // BypassSandbox: true -> approval
+  // BypassSandbox: true -> approval (captures lastUserInput as context, timeout falls back to ask)
   const approvalSpec = buildAgyInterventionSpec({
     conversationId: 'conv-1',
     cwd: '/Users/me/work/fe-mall',
+    lastUserInput: '帮我把热修推到 main',
     toolCall: { name: 'run_command', args: { CommandLine: 'git push origin main', BypassSandbox: true, toolSummary: 'Push main' } }
   });
   assert.equal(approvalSpec.kind, 'approval');
   assert.equal(approvalSpec.project, 'fe-mall');
   assert.equal(approvalSpec.session, 'antigravity:conv-1');
+  assert.equal(approvalSpec.context, '帮我把热修推到 main');
   assert.equal(formatAgyHookDecision(approvalSpec, { status: 'resolved', item: { id: 'G-1', decision: 'allow' } }).decision, 'allow');
-  assert.equal(formatAgyHookDecision(approvalSpec, { status: 'timeout', item: { id: 'G-1' } }).decision, 'deny');
+  assert.equal(formatAgyHookDecision(approvalSpec, { status: 'timeout', item: { id: 'G-1' } }).decision, 'ask');
 
   // ask_question -> question
   const askSpec = buildAgyInterventionSpec({
@@ -125,14 +135,49 @@ test('agy PreToolUse hook ignores normal tools, intercepts ask_question & Bypass
   assert.equal(askDecision.decision, 'deny');
   assert.match(askDecision.reason, /弹 Toast/);
 
-  // End-to-end hook process execution via stdin -> resolved externally -> stdout decision JSON
-  const hookProc = spawn(process.execPath, [cli, 'gate', 'hook', 'agy'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  // Away=off passes through immediately without creating an intervention
+  assert.equal(getAwayMode(env), false);
+  const passProc = spawn(process.execPath, [cli, 'gate', 'hook', 'agy'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let passOut = '';
+  passProc.stdout.on('data', (c) => (passOut += c.toString('utf8')));
+  passProc.stdin.end(
+    JSON.stringify({
+      conversationId: 'conv-local',
+      cwd: '/Users/me/work/Room',
+      toolCall: { name: 'run_command', args: { CommandLine: 'npm publish', BypassSandbox: true } }
+    })
+  );
+  assert.equal(await new Promise((r) => passProc.on('close', r)), 0);
+  assert.equal(passOut.trim(), '{}');
+  assert.equal(listInterventions({}, env).length, 0);
+
+  // Away=on but hub daemon offline ALSO fails open immediately (never hangs)
+  setAwayMode(true, env);
+  assert.equal(shouldInterceptGate('antigravity:conv-local', env).reason, 'hub-offline');
+  const offlineProc = spawn(process.execPath, [cli, 'gate', 'hook', 'agy'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let offlineOut = '';
+  offlineProc.stdout.on('data', (c) => (offlineOut += c.toString('utf8')));
+  offlineProc.stdin.end(
+    JSON.stringify({
+      conversationId: 'conv-local',
+      cwd: '/Users/me/work/Room',
+      toolCall: { name: 'run_command', args: { CommandLine: 'npm publish', BypassSandbox: true } }
+    })
+  );
+  assert.equal(await new Promise((r) => offlineProc.on('close', r)), 0);
+  assert.equal(offlineOut.trim(), '{}');
+  assert.equal(listInterventions({}, env).length, 0);
+
+  // End-to-end hook process execution via stdin when active -> resolved externally -> stdout decision JSON
+  const activeEnv = { ...env, ROOM_GATE_FORCE_ACTIVE: '1' };
+  const hookProc = spawn(process.execPath, [cli, 'gate', 'hook', 'agy'], { env: activeEnv, stdio: ['pipe', 'pipe', 'pipe'] });
   let hookOut = '';
   hookProc.stdout.on('data', (c) => (hookOut += c.toString('utf8')));
   hookProc.stdin.end(
     JSON.stringify({
       conversationId: 'conv-live',
       cwd: '/Users/me/work/Room',
+      lastUserInput: '发版 0.1.8',
       toolCall: { name: 'run_command', args: { CommandLine: 'npm publish', BypassSandbox: true, toolSummary: 'Publish' } }
     })
   );
@@ -632,4 +677,162 @@ test('hub agy queue runs per-conversation turns serially without blocking concur
   assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2']);
   assert.ok(sentTexts.includes('第一条完成'));
   assert.ok(sentTexts.includes('第二条完成'));
+});
+
+test('codex gate hooks: PermissionRequest, apply_patch, question, Away toggle, remote sessions, and hooks.json install', async (t) => {
+  const env = makeTempEnv(t);
+  const codexHome = join(env.HOME, '.codex');
+  mkdirSync(codexHome, { recursive: true });
+  writeFileSync(
+    join(codexHome, 'hooks.json'),
+    JSON.stringify({ hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'room lark hook' }] }] } }, null, 2)
+  );
+  const codexEnv = { ...env, CODEX_HOME: codexHome };
+
+  // Install preserves existing PostToolUse and never touches ~/.claude
+  const installed = installCodexGateHook('install', {}, codexEnv);
+  assert.equal(installed.changed, true);
+  assert.equal(existsSync(join(env.HOME, '.claude')), false);
+  assert.ok(readdirSync(codexHome).some((f) => f.startsWith('hooks.json.bak.')));
+  const hooksAfter = JSON.parse(readFileSync(installed.target, 'utf8'));
+  assert.equal(hooksAfter.hooks.PostToolUse.length, 1);
+  assert.equal(hooksAfter.hooks.PermissionRequest.length, 1);
+  assert.equal(hooksAfter.hooks.PreToolUse.length, 1);
+
+  // Spec & decision formatting for PermissionRequest (Bash + apply_patch) and PreToolUse question
+  const bashSpec = buildCodexInterventionSpec({
+    hook_event_name: 'PermissionRequest',
+    session_id: '01a2306f-439c-7673-be6c-a9dd92082167',
+    cwd: '/Users/me/work/Room',
+    last_user_input: '帮我发布新版本',
+    tool_name: 'Bash',
+    tool_input: { command: 'git push origin main' }
+  });
+  assert.equal(bashSpec.host, 'codex');
+  assert.equal(bashSpec.project, 'Room');
+  assert.equal(bashSpec.context, '帮我发布新版本');
+  assert.deepEqual(
+    formatCodexHookDecision(bashSpec, { status: 'resolved', item: { id: 'G-1', decision: 'allow' } }),
+    { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } }
+  );
+  const denied = formatCodexHookDecision(bashSpec, {
+    status: 'resolved',
+    item: { id: 'G-1', decision: 'deny', answer: '先跑完单测再推' }
+  });
+  assert.equal(denied.hookSpecificOutput.decision.behavior, 'deny');
+  assert.match(denied.hookSpecificOutput.decision.message, /先跑完单测再推/);
+  // Timeout returns null (silent exit 0 -> fallback to Codex terminal)
+  assert.equal(formatCodexHookDecision(bashSpec, { status: 'timeout', item: { id: 'G-1' } }), null);
+
+  const patchSpec = buildCodexInterventionSpec({
+    hook_event_name: 'PermissionRequest',
+    session_id: '01a2306f-439c-7673-be6c-a9dd92082167',
+    cwd: '/Users/me/work/Room',
+    tool_name: 'apply_patch',
+    tool_input: { patch: '*** Update File: lib/gate.mjs\n+hello' }
+  });
+  assert.match(patchSpec.title, /apply_patch/);
+  assert.match(patchSpec.detail, /lib\/gate\.mjs/);
+
+  const qSpec = buildCodexInterventionSpec({
+    hook_event_name: 'PreToolUse',
+    session_id: '01a2306f-439c-7673-be6c-a9dd92082167',
+    cwd: '/Users/me/work/Room',
+    tool_name: 'request_user_input',
+    tool_input: { questions: [{ question: '选择构建目标', options: ['arm64', 'universal'] }] }
+  });
+  assert.equal(qSpec.kind, 'question');
+  assert.equal(qSpec.options.length, 2);
+  const qDecision = formatCodexHookDecision(qSpec, { status: 'resolved', item: { id: 'G-2', decision: 'answer', answer: 'arm64' } });
+  assert.equal(qDecision.hookSpecificOutput.hookEventName, 'PreToolUse');
+  assert.match(qDecision.hookSpecificOutput.permissionDecisionReason, /arm64/);
+
+  // End-to-end: Codex hook passes through silently when Away=off
+  const silentProc = spawn(process.execPath, [cli, 'gate', 'hook', 'codex'], { env: codexEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  let silentOut = '';
+  silentProc.stdout.on('data', (c) => (silentOut += c.toString('utf8')));
+  silentProc.stdin.end(
+    JSON.stringify({
+      hook_event_name: 'PermissionRequest',
+      session_id: '01a2306f-439c-7673-be6c-a9dd92082167',
+      cwd: '/Users/me/work/Room',
+      tool_name: 'Bash',
+      tool_input: { command: 'rm -rf dist' }
+    })
+  );
+  assert.equal(await new Promise((r) => silentProc.on('close', r)), 0);
+  assert.equal(silentOut.trim(), '');
+
+  // End-to-end: Codex hook intercepts when active and returns allow JSON
+  const activeCodexEnv = { ...codexEnv, ROOM_GATE_FORCE_ACTIVE: '1' };
+  const liveProc = spawn(process.execPath, [cli, 'gate', 'hook', 'codex'], { env: activeCodexEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  let liveOut = '';
+  liveProc.stdout.on('data', (c) => (liveOut += c.toString('utf8')));
+  liveProc.stdin.end(
+    JSON.stringify({
+      hook_event_name: 'PermissionRequest',
+      session_id: '01a2306f-439c-7673-be6c-a9dd92082167',
+      cwd: '/Users/me/work/Room',
+      last_user_input: '清理构建产物',
+      tool_name: 'Bash',
+      tool_input: { command: 'rm -rf dist' }
+    })
+  );
+  for (let i = 0; i < 40; i++) {
+    if (listInterventions({}, activeCodexEnv).length > 0) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const pending = listInterventions({}, activeCodexEnv);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].host, 'codex');
+  assert.equal(pending[0].context, '清理构建产物');
+
+  // Card renders context ("起因：...") and deny-with-note hint
+  const card = buildApprovalCard(pending, { profile: 'quanwei' });
+  const cardText = JSON.stringify(card);
+  assert.match(cardText, /起因：清理构建产物/);
+  assert.match(cardText, /附替代指令/);
+
+  await run(process.execPath, [cli, 'gate', 'resolve', pending[0].id, '--allow', '--json'], { env: activeCodexEnv });
+  assert.equal(await new Promise((r) => liveProc.on('close', r)), 0);
+  assert.deepEqual(JSON.parse(liveOut.trim()), {
+    hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } }
+  });
+
+  // Hub /away command and remote-session tracking
+  configureHub({ enabled: true, ownerOpenId: 'ou_owner', target: 'sample:worker' }, codexEnv);
+  const botMsgs = [];
+  const fakeRun = async (args) => {
+    const tIdx = args.indexOf('--text');
+    if (tIdx >= 0) botMsgs.push(args[tIdx + 1]);
+    return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, identity: 'bot', data: { message_id: `om_${botMsgs.length}` } }) };
+  };
+  const hubDeps = { env: codexEnv, run: fakeRun, deliver: async () => ({ code: 0, wake: 'accepted', id: 'm1' }), log: () => {} };
+
+  const awayOn = await handleBotMessage(
+    { message_id: 'om_away_1', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '/away on' },
+    hubDeps
+  );
+  assert.equal(awayOn.handled, 'away');
+  assert.equal(getAwayMode(codexEnv), true);
+
+  const awayOff = await handleBotMessage(
+    { message_id: 'om_away_2', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '/away off' },
+    hubDeps
+  );
+  assert.equal(awayOff.handled, 'away');
+  assert.equal(getAwayMode(codexEnv), false);
+
+  // Remote session stays eligible even when Away=off
+  const targetSession = 'codex:01a2306f-439c-7673-be6c-a9dd92082167';
+  markRemoteSession(targetSession, codexEnv);
+  assert.equal(isRemoteSession(targetSession, codexEnv), true);
+
+  // Uninstall removes only room-gate entries and keeps PostToolUse
+  const uninstalled = installCodexGateHook('uninstall', {}, codexEnv);
+  assert.equal(uninstalled.changed, true);
+  const hooksRemoved = JSON.parse(readFileSync(uninstalled.target, 'utf8'));
+  assert.equal(hooksRemoved.hooks.PermissionRequest, undefined);
+  assert.equal(hooksRemoved.hooks.PreToolUse, undefined);
+  assert.equal(hooksRemoved.hooks.PostToolUse.length, 1);
 });
