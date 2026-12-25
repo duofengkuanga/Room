@@ -1385,19 +1385,35 @@ function readCodexRolloutQuotaFallback(threadIds, env) {
   return null;
 }
 
-export async function queryStatebarSummary(scope = 'all', env = process.env, hub = null) {
+async function queryUsageEntries(scope = 'all', env = process.env, hub = null) {
   const wantAgs = scope === 'all' || scope === 'ags' || scope === 'agy';
   const wantCxs = scope === 'all' || scope === 'cxs' || scope === 'codex';
-  const sections = [];
+  const entries = [];
 
   if (wantAgs) {
     const agsBin = findStatebarBinary('ags', 'ROOM_AGS_BIN', env);
     if (agsBin) {
       const res = await runStatebarCli(agsBin, ['--json-output'], env);
       const parsed = parseJsonObject(res.stdout);
-      sections.push(formatStatebarSection('Antigravity', parsed, parsed ? '' : res.error || res.stdout));
+      entries.push({
+        id: 'ags',
+        label: 'Antigravity',
+        badge: 'ags',
+        tagColor: 'wathet',
+        accentColor: 'blue',
+        payload: parsed,
+        errorFallback: parsed ? '' : res.error || res.stdout
+      });
     } else if (!wantCxs) {
-      sections.push('Antigravity\n  未检测到 ags 命令');
+      entries.push({
+        id: 'ags',
+        label: 'Antigravity',
+        badge: 'ags',
+        tagColor: 'wathet',
+        accentColor: 'blue',
+        payload: null,
+        errorFallback: '未检测到 ags 命令'
+      });
     }
   }
 
@@ -1414,21 +1430,220 @@ export async function queryStatebarSummary(scope = 'all', env = process.env, hub
         const rolloutQuota = readCodexRolloutQuotaFallback(threadIds, env);
         if (rolloutQuota) parsed = rolloutQuota;
       }
-      sections.push(formatStatebarSection('Codex', parsed, parsed ? '' : jsonRes.error || jsonRes.stdout));
+      entries.push({
+        id: 'cxs',
+        label: 'Codex',
+        badge: 'cxs',
+        tagColor: 'purple',
+        accentColor: 'purple',
+        payload: parsed,
+        errorFallback: parsed ? '' : jsonRes.error || jsonRes.stdout
+      });
     } else {
       const rolloutQuota = readCodexRolloutQuotaFallback(threadIds, env);
       if (rolloutQuota) {
-        sections.push(formatStatebarSection('Codex', rolloutQuota));
+        entries.push({
+          id: 'cxs',
+          label: 'Codex',
+          badge: 'cxs',
+          tagColor: 'purple',
+          accentColor: 'purple',
+          payload: rolloutQuota,
+          errorFallback: ''
+        });
       } else if (!wantAgs) {
-        sections.push('Codex\n  未检测到 cxs 命令');
+        entries.push({
+          id: 'cxs',
+          label: 'Codex',
+          badge: 'cxs',
+          tagColor: 'purple',
+          accentColor: 'purple',
+          payload: null,
+          errorFallback: '未检测到 cxs 命令'
+        });
       }
     }
   }
 
-  if (!sections.length) {
+  return entries;
+}
+
+function formatUsageEntriesText(entries, nowMs = Date.now()) {
+  if (!entries.length) {
     return '未检测到本机 ags 或 cxs，无法读取额度。';
   }
-  return sections.join('\n');
+  return entries
+    .map((e) => formatStatebarSection(e.label, e.payload, e.errorFallback, nowMs))
+    .join('\n');
+}
+
+function buildUsageMetricColumn(windowLabel, item, accentColor, nowMs) {
+  const hasValue = Boolean(item && item.remaining !== null);
+  let valueColor = 'grey';
+  let bg = 'grey-50';
+  if (hasValue) {
+    if (item.remaining < 15) {
+      valueColor = 'red';
+      bg = 'red-50';
+    } else if (item.remaining < 40) {
+      valueColor = 'orange';
+      bg = 'orange-50';
+    } else {
+      valueColor = accentColor;
+      bg = 'grey-50';
+    }
+  }
+  const valueText = hasValue ? formatPct(item.remaining) : '—';
+  const resetText = hasValue ? formatResetDateTime(item.resetsAtMs, nowMs) : null;
+  const subText = resetText ? `到期 ${resetText}` : hasValue ? '未提供到期时间' : '暂无数据';
+
+  return {
+    tag: 'column',
+    width: 'weighted',
+    weight: 1,
+    background_style: bg,
+    padding: '12px',
+    vertical_spacing: '2px',
+    elements: [
+      {
+        tag: 'markdown',
+        content: `<font color='grey'>${windowLabel} 剩余</font>`,
+        text_size: 'notation',
+        text_align: 'center',
+        margin: '0px'
+      },
+      {
+        tag: 'markdown',
+        content: `## <font color='${valueColor}'>${valueText}</font>`,
+        text_align: 'center',
+        margin: '0px'
+      },
+      {
+        tag: 'markdown',
+        content: `<font color='grey'>${subText}</font>`,
+        text_size: 'notation',
+        text_align: 'center',
+        margin: '0px'
+      }
+    ]
+  };
+}
+
+export function buildUsageCard(entries, scope = 'all', nowMs = Date.now()) {
+  const scopeTag =
+    scope === 'ags' || scope === 'agy' ? 'Antigravity' : scope === 'cxs' || scope === 'codex' ? 'Codex' : '全部';
+  const queriedAt = formatResetDateTime(nowMs, nowMs) || '';
+  const subtitle = queriedAt ? `${queriedAt} · 本机实时额度` : '本机实时额度';
+  const elements = [];
+
+  if (!entries.length) {
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'none',
+      margin: '0px 0px 10px 0px',
+      columns: [
+        {
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          background_style: 'grey-50',
+          padding: '10px 12px',
+          elements: [
+            {
+              tag: 'markdown',
+              content: "<font color='grey'>未检测到本机 ags 或 cxs，无法读取额度。</font>",
+              margin: '0px'
+            }
+          ]
+        }
+      ]
+    });
+  } else {
+    entries.forEach((entry, idx) => {
+      const isLast = idx === entries.length - 1;
+      elements.push({
+        tag: 'markdown',
+        content: `**<font color='${entry.accentColor}'>${escapeInlineMd(entry.label)}</font>** <text_tag color='${entry.tagColor}'>${escapeInlineMd(entry.badge)}</text_tag>`,
+        text_size: 'normal',
+        margin: '0px 0px 6px 0px'
+      });
+
+      const isExplicitError = Boolean(entry.payload && entry.payload.success === false);
+      const cleanedErr = singleLine(
+        String((isExplicitError ? entry.payload.error : entry.errorFallback) ?? '').replace(ANSI_ESCAPE_RE, '')
+      );
+      if (isExplicitError || (!entry.payload && cleanedErr)) {
+        elements.push({
+          tag: 'column_set',
+          flex_mode: 'none',
+          margin: isLast ? '0px 0px 10px 0px' : '0px 0px 12px 0px',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              background_style: 'grey-50',
+              padding: '10px 12px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: `<font color='grey'>${escapeInlineMd(clipText(cleanedErr || '暂无可用额度数据', 120))}</font>`,
+                  text_size: 'notation',
+                  margin: '0px'
+                }
+              ]
+            }
+          ]
+        });
+        return;
+      }
+
+      const q = collectQuotaRemaining(entry.payload);
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        horizontal_spacing: '10px',
+        margin: isLast ? '0px 0px 10px 0px' : '0px 0px 12px 0px',
+        columns: [
+          buildUsageMetricColumn('5h', q.fiveHour, entry.accentColor, nowMs),
+          buildUsageMetricColumn('7d', q.sevenDay, entry.accentColor, nowMs)
+        ]
+      });
+    });
+  }
+
+  elements.push({
+    tag: 'markdown',
+    content: "<font color='grey'>单独查询：`/usg ags`  ·  `/usg cxs`</font>",
+    text_size: 'notation',
+    margin: '0px'
+  });
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'default',
+      summary: { content: `额度余量（${scopeTag}）` }
+    },
+    header: {
+      title: { tag: 'plain_text', content: '额度余量' },
+      subtitle: { tag: 'plain_text', content: subtitle },
+      template: 'blue',
+      icon: { tag: 'standard_icon', token: 'myai_colorful' },
+      text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: scopeTag }, color: 'blue' }]
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 16px 12px',
+      elements
+    }
+  };
+}
+
+export async function queryStatebarSummary(scope = 'all', env = process.env, hub = null, nowMs = Date.now()) {
+  const entries = await queryUsageEntries(scope, env, hub);
+  return formatUsageEntriesText(entries, nowMs);
 }
 
 function registerFreshHubPeer(address, cwd, env, status = 'available') {
@@ -1889,11 +2104,23 @@ export async function handleBotMessage(event, deps) {
   const usgCmd = /^\/usg(?:\s+(ags|agy|cxs|codex|all))?$/i.exec(text);
   if (usgCmd) {
     const scope = (usgCmd[1] || 'all').toLowerCase();
-    const summary = deps.queryStatebar
-      ? await deps.queryStatebar(scope, env, h)
-      : await queryStatebarSummary(scope, env, h);
-    await sendBotLongText(run, h.ownerOpenId, summary).catch(() => {});
-    return { handled: 'usg', scope };
+    if (deps.queryStatebar) {
+      const summary = await deps.queryStatebar(scope, env, h);
+      await sendBotLongText(run, h.ownerOpenId, summary).catch(() => {});
+      return { handled: 'usg', scope, mode: 'text' };
+    }
+    const nowMs = deps.now ? deps.now() : Date.now();
+    const entries = await queryUsageEntries(scope, env, h);
+    const card = buildUsageCard(entries, scope, nowMs);
+    const cardRes = await sendBotCard(run, h.ownerOpenId, card).catch((error) => ({
+      ok: false,
+      error: { message: error?.message || String(error) }
+    }));
+    if (!cardRes.ok) {
+      log('hub: /usg card failed, falling back to text: ' + (cardRes.error?.message || cardRes.error?.type || 'unknown'));
+      await sendBotLongText(run, h.ownerOpenId, formatUsageEntriesText(entries, nowMs)).catch(() => {});
+    }
+    return { handled: 'usg', scope, mode: cardRes.ok ? 'card' : 'text' };
   }
 
   // 1. Check if this message answers a pending approval / question

@@ -1481,25 +1481,29 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     const mdhm = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
     return d.getFullYear() !== new Date().getFullYear() ? `${d.getFullYear()}-${mdhm}` : mdhm;
   };
-  assert.equal((await handleBotMessage(mkMsg('om_cmd_usg', '/usg'), deps)).handled, 'usg');
-  const sbReply = botReplies.at(-1);
-  assert.equal(
-    sbReply,
-    [
-      'Antigravity',
-      `  5h 剩余：47.5%（到期 ${fmtReset(1798217423)}）`,
-      `  7d 剩余：70%（到期 ${fmtReset(1798427604)}）`,
-      'Codex',
-      `  5h 剩余：87.5%（到期 ${fmtReset(1798275593)}）`,
-      `  7d 剩余：96%（到期 ${fmtReset(1798275653)}）`
-    ].join('\n')
-  );
-  assert.doesNotMatch(sbReply, /Gemini Neon|Google AI Pro|gpt-6-luna|上下文|项目|重置|预计|已用/);
-  assert.equal((await handleBotMessage(mkMsg('om_cmd_usg_ags', '/usg ags'), deps)).handled, 'usg');
-  assert.equal(
-    botReplies.at(-1),
-    ['Antigravity', `  5h 剩余：47.5%（到期 ${fmtReset(1798217423)}）`, `  7d 剩余：70%（到期 ${fmtReset(1798427604)}）`].join('\n')
-  );
+  const usgRes = await handleBotMessage(mkMsg('om_cmd_usg', '/usg'), deps);
+  assert.equal(usgRes.handled, 'usg');
+  assert.equal(usgRes.mode, 'card');
+  const usgCard = botCards.at(-1);
+  assert.equal(usgCard.schema, '2.0');
+  assert.equal(usgCard.header.title.content, '额度余量');
+  const usgSets = usgCard.body.elements.filter((el) => el.tag === 'column_set');
+  assert.equal(usgSets.length, 2);
+  const agsCardText = usgSets[0].columns.flatMap((c) => c.elements.map((e) => e.content)).join('\n');
+  assert.match(agsCardText, /47\.5%/);
+  assert.match(agsCardText, new RegExp(`到期 ${fmtReset(1798217423)}`));
+  assert.match(agsCardText, /70%/);
+  assert.match(agsCardText, new RegExp(`到期 ${fmtReset(1798427604)}`));
+  const cxsCardText = usgSets[1].columns.flatMap((c) => c.elements.map((e) => e.content)).join('\n');
+  assert.match(cxsCardText, /87\.5%/);
+  assert.match(cxsCardText, new RegExp(`到期 ${fmtReset(1798275593)}`));
+  assert.match(cxsCardText, /96%/);
+  assert.match(cxsCardText, new RegExp(`到期 ${fmtReset(1798275653)}`));
+
+  const usgAgsRes = await handleBotMessage(mkMsg('om_cmd_usg_ags', '/usg ags'), deps);
+  assert.equal(usgAgsRes.handled, 'usg');
+  assert.equal(usgAgsRes.mode, 'card');
+  assert.equal(botCards.at(-1).body.elements.filter((el) => el.tag === 'column_set').length, 1);
 
   const agsOnly = await queryStatebarSummary('ags', sbEnv, hubState(readState(sbEnv)));
   assert.equal(
