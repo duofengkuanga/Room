@@ -1170,6 +1170,38 @@ function classifyQuotaBucket(key, win) {
   return null;
 }
 
+function extractResetTimestampMs(win) {
+  if (!win || typeof win !== 'object') return null;
+  const raw = win.resets_at ?? win.reset_at ?? win.resetsAt ?? win.resetAt;
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n > 0) return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+      return null;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function formatResetDateTime(ms, nowMs = Date.now()) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return null;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return null;
+  const pad = (n) => String(n).padStart(2, '0');
+  const nowYear = new Date(nowMs).getFullYear();
+  const y = d.getFullYear();
+  const mdhm = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return y !== nowYear ? `${y}-${mdhm}` : mdhm;
+}
+
 function collectQuotaRemaining(payload) {
   const out = { fiveHour: null, sevenDay: null };
   if (!payload || typeof payload !== 'object') return out;
@@ -1187,12 +1219,23 @@ function collectQuotaRemaining(payload) {
     if (!bucket) continue;
     const rem = extractRemainingPct(win);
     if (rem === null) continue;
-    if (out[bucket] === null || rem < out[bucket]) out[bucket] = rem;
+    const resetsAtMs = extractResetTimestampMs(win);
+    if (out[bucket] === null || rem < out[bucket].remaining) {
+      out[bucket] = { remaining: rem, resetsAtMs: resetsAtMs ?? out[bucket]?.resetsAtMs ?? null };
+    } else if (out[bucket].resetsAtMs === null && resetsAtMs !== null) {
+      out[bucket].resetsAtMs = resetsAtMs;
+    }
   }
   return out;
 }
 
-export function formatStatebarSection(label, payload, errorFallback = '') {
+function formatQuotaBucketLine(label, item, nowMs = Date.now()) {
+  if (!item || item.remaining === null) return `  ${label} 剩余：暂无`;
+  const resetText = formatResetDateTime(item.resetsAtMs, nowMs);
+  return resetText ? `  ${label} 剩余：${formatPct(item.remaining)}（到期 ${resetText}）` : `  ${label} 剩余：${formatPct(item.remaining)}`;
+}
+
+export function formatStatebarSection(label, payload, errorFallback = '', nowMs = Date.now()) {
   if (payload && typeof payload === 'object') {
     if (payload.success === false) {
       const err = singleLine(payload.error || '暂无可用额度数据');
@@ -1201,8 +1244,8 @@ export function formatStatebarSection(label, payload, errorFallback = '') {
     const q = collectQuotaRemaining(payload);
     return [
       label,
-      `  5h 剩余：${q.fiveHour !== null ? formatPct(q.fiveHour) : '暂无'}`,
-      `  7d 剩余：${q.sevenDay !== null ? formatPct(q.sevenDay) : '暂无'}`
+      formatQuotaBucketLine('5h', q.fiveHour, nowMs),
+      formatQuotaBucketLine('7d', q.sevenDay, nowMs)
     ].join('\n');
   }
   const cleaned = singleLine(String(errorFallback ?? '').replace(ANSI_ESCAPE_RE, ''));

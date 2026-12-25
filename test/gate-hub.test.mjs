@@ -1389,7 +1389,7 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
       '#!' + process.execPath,
       'process.stdin.resume();',
       'process.stdin.on("end", () => {',
-      '  console.log(JSON.stringify({ success: true, model: { display_name: "Gemini Neon (High)" }, session: { plan_tier: "Google AI Pro" }, five_hour: { used_pct: 52.5, remaining_pct: 47.5, reset_in: "1h10m", projection: "→70%" }, weekly: { used_pct: 30, remaining_pct: 70, reset_in: "3d" }, context: { used_pct: 44.2, cache_hit: "98%" }, workspace: { project: "Room", branch: "main" } }));',
+      '  console.log(JSON.stringify({ success: true, model: { display_name: "Gemini Neon (High)" }, session: { plan_tier: "Google AI Pro" }, five_hour: { used_pct: 52.5, remaining_pct: 47.5, resets_at: 1798217423, reset_in: "1h10m", projection: "→70%" }, weekly: { used_pct: 30, remaining_pct: 70, resets_at: 1798427604, reset_in: "3d" }, context: { used_pct: 44.2, cache_hit: "98%" }, workspace: { project: "Room", branch: "main" } }));',
       '});'
     ].join('\n'),
     { mode: 0o700 }
@@ -1477,18 +1477,37 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.equal((await handleBotMessage(mkMsg('om_cmd_status', '/status'), deps)).handled, 'status');
   assert.match(botReplies.at(-1), /默认接单：sample:worker/);
 
+  const fmtReset = (sec) => {
+    const d = new Date(sec * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    const mdhm = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return d.getFullYear() !== new Date().getFullYear() ? `${d.getFullYear()}-${mdhm}` : mdhm;
+  };
   assert.equal((await handleBotMessage(mkMsg('om_cmd_usg', '/usg'), deps)).handled, 'usg');
   const sbReply = botReplies.at(-1);
   assert.equal(
     sbReply,
-    ['Antigravity', '  5h 剩余：47.5%', '  7d 剩余：70%', 'Codex', '  5h 剩余：87.5%', '  7d 剩余：96%'].join('\n')
+    [
+      'Antigravity',
+      `  5h 剩余：47.5%（到期 ${fmtReset(1798217423)}）`,
+      `  7d 剩余：70%（到期 ${fmtReset(1798427604)}）`,
+      'Codex',
+      `  5h 剩余：87.5%（到期 ${fmtReset(1798275593)}）`,
+      `  7d 剩余：96%（到期 ${fmtReset(1798275653)}）`
+    ].join('\n')
   );
   assert.doesNotMatch(sbReply, /Gemini Neon|Google AI Pro|gpt-6-luna|上下文|项目|重置|预计|已用/);
   assert.equal((await handleBotMessage(mkMsg('om_cmd_usg_ags', '/usg ags'), deps)).handled, 'usg');
-  assert.equal(botReplies.at(-1), ['Antigravity', '  5h 剩余：47.5%', '  7d 剩余：70%'].join('\n'));
+  assert.equal(
+    botReplies.at(-1),
+    ['Antigravity', `  5h 剩余：47.5%（到期 ${fmtReset(1798217423)}）`, `  7d 剩余：70%（到期 ${fmtReset(1798427604)}）`].join('\n')
+  );
 
   const agsOnly = await queryStatebarSummary('ags', sbEnv, hubState(readState(sbEnv)));
-  assert.equal(agsOnly, ['Antigravity', '  5h 剩余：47.5%', '  7d 剩余：70%'].join('\n'));
+  assert.equal(
+    agsOnly,
+    ['Antigravity', `  5h 剩余：47.5%（到期 ${fmtReset(1798217423)}）`, `  7d 剩余：70%（到期 ${fmtReset(1798427604)}）`].join('\n')
+  );
   assert.match(formatStatebarSection('Demo', { success: false, error: 'no data' }), /no data/);
 
   // 5. Hub Bot /clear: live Antigravity ConversationService, offline agy fallback, and Codex exec
