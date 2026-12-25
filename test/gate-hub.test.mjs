@@ -1852,6 +1852,18 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     assert.match(offlineCardText, /<font color='blue'>当前<\/font>/);
     assert.doesNotMatch(offlineCardText, /另有 1 个离线历史会话/);
 
+    // Switching away from an offline /clear unrestricted session still keeps it visible in "其他"
+    const switchedAwayCard = buildHubWhoCard(
+      peers,
+      {
+        ...hubState(readState(clearEnv)),
+        target: 'antigravity-aaaaaaaa',
+        unrestrictedSessions: [offlineDefaultAddr]
+      },
+      clearEnv
+    );
+    assert.match(JSON.stringify(switchedAwayCard), /antigravity-22222222/);
+
     // "当前" + "其他" grouping mixes online and standby sessions in "其他", with online sorted ahead of standby
     const mixedCard = buildHubWhoCard(
       [

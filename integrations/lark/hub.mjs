@@ -2449,7 +2449,9 @@ function classifyHubWhoPeers(peers, h, env) {
             p.address?.toLowerCase() === currentTargetKey))
     );
 
-  const listed = visible.filter((p) => p.active || p.name || p.status !== 'offline' || isDefaultPeer(p));
+  const listed = visible.filter(
+    (p) => p.active || p.name || p.status !== 'offline' || isDefaultPeer(p) || isUnrestrictedSession(h, p.address)
+  );
   const current = listed.find((p) => isDefaultPeer(p)) || null;
   const others = listed
     .filter((p) => p !== current)
