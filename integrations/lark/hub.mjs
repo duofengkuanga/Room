@@ -1546,7 +1546,7 @@ export async function handleBotMessage(event, deps) {
       '• /to <会话别名|短ID|地址> — 切换默认接单会话',
       '• /clear [agy|codex] — 新开一个会话并切换为默认接单',
       '• /status — 查看守护进程、版本、离机状态与待办统计',
-      '• /statebar [ags|cxs] — 查看 5h 与 7d 剩余额度',
+      '• /usg [ags|cxs] — 查看 5h 与 7d 剩余额度',
       '• /away [on|off|status] — 切换离机审批模式',
       '• #<会话> <需求> — 临时派单给指定会话（不改默认接单）'
     ].join('\n');
@@ -1618,14 +1618,14 @@ export async function handleBotMessage(event, deps) {
     return { handled: 'clear', host: res.host, address: res.address, target: res.target, mode: res.mode };
   }
 
-  const statebarCmd = /^\/statebar(?:\s+(ags|agy|cxs|codex|all))?$/i.exec(text);
-  if (statebarCmd) {
-    const scope = (statebarCmd[1] || 'all').toLowerCase();
+  const usgCmd = /^\/(?:usg|statebar)(?:\s+(ags|agy|cxs|codex|all))?$/i.exec(text);
+  if (usgCmd) {
+    const scope = (usgCmd[1] || 'all').toLowerCase();
     const summary = deps.queryStatebar
       ? await deps.queryStatebar(scope, env, h)
       : await queryStatebarSummary(scope, env, h);
     await sendBotLongText(run, h.ownerOpenId, summary).catch(() => {});
-    return { handled: 'statebar', scope };
+    return { handled: 'usg', scope };
   }
 
   // 1. Check if this message answers a pending approval / question

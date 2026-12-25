@@ -1211,7 +1211,7 @@ async function handleSetup(flags, json, env) {
     // 6. Send a self-test message to owner's Bot DM unless --no-test
     let selfTest = { skipped: Boolean(flags['no-test']), ok: false, messageId: null, error: null };
     if (!flags['no-test']) {
-      const testText = `✅ Room Lark v${roomVersion} 配置完成${profileTag}！默认接单：${target ? singleLine(target) : '未指定（发送 /who 查看会话，/to <别名> 切换，/statebar 查看额度）'}。`;
+      const testText = `✅ Room Lark v${roomVersion} 配置完成${profileTag}！默认接单：${target ? singleLine(target) : '未指定（发送 /who 查看会话，/to <别名> 切换，/usg 查看额度）'}。`;
       const sent = parseLarkJson(
         await run(['im', '+messages-send', '--as', 'bot', '--user-id', ownerOpenId, '--text', testText, '--format', 'json'])
       );
