@@ -2449,12 +2449,10 @@ function classifyHubWhoPeers(peers, h, env) {
             p.address?.toLowerCase() === currentTargetKey))
     );
 
-  const listed = visible.filter(
-    (p) => p.active || p.name || p.status !== 'offline' || isDefaultPeer(p) || isUnrestrictedSession(h, p.address)
-  );
-  const current = listed.find((p) => isDefaultPeer(p)) || null;
-  const others = listed
-    .filter((p) => p !== current)
+  const current = visible.find((p) => isDefaultPeer(p)) || null;
+  const isCandidatePeer = (p) => Boolean(p.active || p.name || p.status !== 'offline');
+  const others = visible
+    .filter((p) => p !== current && isCandidatePeer(p))
     .sort((a, b) => {
       if (Boolean(a.active) !== Boolean(b.active)) return b.active ? 1 : -1;
       if (Boolean(a.name) !== Boolean(b.name)) return b.name ? 1 : -1;
@@ -2462,6 +2460,8 @@ function classifyHubWhoPeers(peers, h, env) {
       if (obsDiff !== 0) return obsDiff;
       return String(a.id || a.address || '').localeCompare(String(b.id || b.address || ''));
     });
+
+  const listed = current ? [current, ...others] : others;
 
   const onlineCount = listed.filter((p) => p.active).length;
   const standbyCount = listed.length - onlineCount;

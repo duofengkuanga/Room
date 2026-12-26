@@ -1852,14 +1852,22 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     assert.match(offlineCardText, /<font color='blue'>当前<\/font>/);
     assert.doesNotMatch(offlineCardText, /另有 1 个离线历史会话/);
 
-    // Switching away from an offline /clear unrestricted session still keeps it visible in "其他"
-    const switchedAwayCard = buildHubWhoCard(
-      peers,
+    // /clear sessions are registered with status='registered', so switching away keeps them visible via standard status alone
+    const registeredClearPeers = [
       {
-        ...hubState(readState(clearEnv)),
-        target: 'antigravity-aaaaaaaa',
-        unrestrictedSessions: [offlineDefaultAddr]
-      },
+        address: offlineDefaultAddr,
+        host: 'antigravity',
+        id: 'antigravity-22222222',
+        session: offlineDefaultId,
+        name: null,
+        status: 'registered',
+        active: false,
+        project: 'Room'
+      }
+    ];
+    const switchedAwayCard = buildHubWhoCard(
+      registeredClearPeers,
+      { ...hubState(readState(clearEnv)), target: 'antigravity-aaaaaaaa', unrestrictedSessions: [] },
       clearEnv
     );
     assert.match(JSON.stringify(switchedAwayCard), /antigravity-22222222/);
