@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
-import { lstatSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { createConnection } from 'node:net';
+import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { acquireLock, atomicWriteJson } from '../../lib/fs-store.mjs';
@@ -382,4 +383,171 @@ export async function createAntigravityConversation({ home, env = process.env, p
   } catch {}
 
   return { ok: true, conversationId: rawId, address, cwd: resolvedCwd, mode: 'live' };
+}
+
+function readTailSafe(filePath, maxBytes) {
+  let fd;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.uid !== process.getuid() || st.size <= 0) return null;
+    const readSize = Math.min(st.size, maxBytes);
+    const start = st.size - readSize;
+    const buf = Buffer.allocUnsafe(readSize);
+    let offset = 0;
+    while (offset < readSize) {
+      const n = readSync(fd, buf, offset, readSize - offset, start + offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const text = buf.toString('utf8', 0, offset);
+    if (start > 0) {
+      const nl = text.indexOf('\n');
+      return nl >= 0 ? text.slice(nl + 1) : text;
+    }
+    return text;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function agyCliHomeDir(env = process.env) {
+  return env?.ANTIGRAVITY_CLI_HOME || join(env?.HOME || homedir(), '.gemini', 'antigravity-cli');
+}
+
+function parseGlogTimestampMs(mm, dd, hh, min, sec, fallbackMs, filenameYear) {
+  const month = Number(mm) - 1;
+  const day = Number(dd);
+  const hour = Number(hh);
+  const minute = Number(min);
+  const second = Number(sec);
+  const refYear = Number.isFinite(filenameYear) ? filenameYear : new Date(fallbackMs).getFullYear();
+  let candidate = new Date(refYear, month, day, hour, minute, second).getTime();
+  // Handle Dec 31 -> Jan 1 rollover when log started before midnight on Dec 31.
+  if (candidate < fallbackMs - 180 * 86_400_000) {
+    candidate = new Date(refYear + 1, month, day, hour, minute, second).getTime();
+  } else if (candidate > fallbackMs + 180 * 86_400_000) {
+    candidate = new Date(refYear - 1, month, day, hour, minute, second).getTime();
+  }
+  return Number.isFinite(candidate) ? candidate : null;
+}
+
+export function findRecentAntigravityExecutorError(sinceMs, env = process.env, nowMs = Date.now()) {
+  const logDir = join(agyCliHomeDir(env), 'log');
+  let entries;
+  try {
+    entries = readdirSync(logDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const files = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^cli-\d{8}_\d{6}\.log$/.test(entry.name)) continue;
+    const fullPath = join(logDir, entry.name);
+    try {
+      const st = lstatSync(fullPath);
+      if (st.isSymbolicLink() || !st.isFile() || st.uid !== process.getuid()) continue;
+      if (st.mtimeMs < sinceMs - 5000) continue;
+      const year = Number(entry.name.slice(4, 8));
+      files.push({ fullPath, mtimeMs: st.mtimeMs, year });
+    } catch {}
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const lineRe = /^E(\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.\d+\s+\d+\s+[^\]]+\]\s+agent executor error:\s*(.+)$/;
+  let latest = null;
+  for (const file of files.slice(0, 3)) {
+    const tail = readTailSafe(file.fullPath, 64 * 1024);
+    if (!tail) continue;
+    const lines = tail.split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const match = lineRe.exec(lines[i].trim());
+      if (!match) continue;
+      const ts = parseGlogTimestampMs(match[1], match[2], match[3], match[4], match[5], file.mtimeMs, file.year);
+      if (ts === null || ts < sinceMs - 1500 || ts > nowMs + 5000) continue;
+      if (!latest || ts > latest.timestamp) {
+        latest = { error: match[6].trim(), timestamp: ts };
+      }
+      break;
+    }
+  }
+  return latest;
+}
+
+export function inspectAntigravityTranscriptDemand(conversationId, demandId, env = process.env) {
+  const id = String(conversationId ?? '').trim().toLowerCase();
+  const needle = String(demandId ?? '').trim();
+  if (!UUID_RE.test(id) || !needle) return { found: false, hasModelStepAfter: false };
+  const transcriptPath = join(agyCliHomeDir(env), 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  const tail = readTailSafe(transcriptPath, 256 * 1024);
+  if (!tail) return { found: false, hasModelStepAfter: false };
+
+  const lines = tail.split('\n');
+  let anchor = -1;
+  const parsed = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(trimmed);
+      const idx = parsed.length;
+      parsed.push(obj);
+      if (typeof obj.content === 'string' && obj.content.includes(needle)) {
+        anchor = idx;
+      }
+    } catch {}
+  }
+  if (anchor < 0) return { found: false, hasModelStepAfter: false };
+  for (let i = anchor + 1; i < parsed.length; i++) {
+    if (parsed[i]?.source === 'MODEL') {
+      return { found: true, hasModelStepAfter: true };
+    }
+  }
+  return { found: true, hasModelStepAfter: false };
+}
+
+export async function getAntigravityConversationState(address, { home, timeoutMs = 1500 } = {}) {
+  if (!home || typeof address !== 'string' || !address.startsWith('antigravity:')) return null;
+  const id = address.slice('antigravity:'.length).toLowerCase();
+  if (!UUID_RE.test(id)) return null;
+  const endpoints = readEndpoints(home);
+  const endpoint = endpoints['antigravity:' + id];
+  if (!endpoint || !parseLoopbackAddress(endpoint.lsAddress) || !endpoint.csrfToken) return null;
+  try {
+    const conv = await postConversationService(endpoint, 'GetConversation', { conversationId: id }, timeoutMs);
+    const runState = typeof conv?.state?.runState === 'string' ? conv.state.runState : null;
+    const updateTime = typeof conv?.state?.updateTime === 'string' ? Date.parse(conv.state.updateTime) : null;
+    return {
+      id,
+      runState,
+      updateTime: Number.isFinite(updateTime) ? updateTime : null
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function inspectAntigravityTurnOutcome(address, demand, { home, env = process.env, now = Date.now(), graceMs = 5000 } = {}) {
+  if (!demand?.id || !Number.isFinite(demand.at)) return null;
+  if (now - demand.at < graceMs) return null;
+  const convState = await getAntigravityConversationState(address, { home });
+  if (!convState || convState.runState !== 'RUN_STATE_IDLE') return null;
+  if (convState.updateTime !== null && now - convState.updateTime < 1500) return null;
+
+  const recentError = findRecentAntigravityExecutorError(demand.at, env, now);
+  if (recentError?.error) {
+    return { status: 'error', error: recentError.error, completedAt: recentError.timestamp };
+  }
+
+  const transcript = inspectAntigravityTranscriptDemand(convState.id, demand.id, env);
+  if (transcript.found && !transcript.hasModelStepAfter && now - demand.at >= Math.max(graceMs, 8000)) {
+    return {
+      status: 'error',
+      error: '会话已回到空闲状态且未产出回复（可能遇到额度耗尽、接口报错或被取消）',
+      completedAt: convState.updateTime || now
+    };
+  }
+  return null;
 }

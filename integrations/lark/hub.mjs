@@ -9,6 +9,7 @@ import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import {
   drainAgyInjects,
   enqueueAgyInject,
+  formatHostTurnError,
   getAwayMode,
   getGateMode,
   isAgyGateHookInstalled,
@@ -18,7 +19,7 @@ import {
   resolveIntervention,
   setAwayMode
 } from '../../lib/gate.mjs';
-import { createHostSession } from '../../lib/host-registry.mjs';
+import { createHostSession, inspectHostTurnOutcome } from '../../lib/host-registry.mjs';
 import { DESKTOP_CODEX_CLI, resolveHostBinary, stripHostSessionEnv } from '../../lib/identity.mjs';
 import { version as roomVersion } from '../../lib/maintenance.mjs';
 import { Room } from '../../lib/room.mjs';
@@ -803,14 +804,17 @@ export function runAgyConversation({ bin, conversationId, prompt, cwd, env = pro
     child.once('close', (code) => {
       const out = Buffer.concat(chunks).toString('utf8');
       if (failure) return finish({ ok: false, error: failure });
+      let parsedError = null;
       try {
         const parsed = parseAgyPrintResponse(out, stderrText);
         if (code === 0) return finish({ ok: true, response: parsed.text, conversationId: parsed.conversationId || conversationId });
       } catch (error) {
-        if (code === 0) return finish({ ok: false, error: error.message });
+        parsedError = error?.message || null;
+        if (code === 0) return finish({ ok: false, error: parsedError });
       }
       const errDetail = singleLine(stderrText.trim()).slice(0, 240);
-      finish({ ok: false, error: errDetail || `agy 异常退出（退出码 ${String(code)}）` });
+      const specificParsedError = parsedError && !/未返回有效结果|未输出最终回复/.test(parsedError) ? parsedError : null;
+      finish({ ok: false, error: specificParsedError || errDetail || `agy 异常退出（退出码 ${String(code)}）` });
     });
 
     if (signal) {
@@ -955,14 +959,17 @@ export function runCodexConversation({ bin, threadId, prompt, cwd, env = process
         fileText = readFileSync(outputPath, 'utf8');
       } catch {}
       if (failure) return finish({ ok: false, error: failure });
+      let parsedError = null;
       try {
         const parsed = parseCodexExecResponse(out, stderrText, fileText);
         if (code === 0) return finish({ ok: true, response: parsed.text, threadId: parsed.threadId || threadId });
       } catch (error) {
-        if (code === 0) return finish({ ok: false, error: error.message });
+        parsedError = error?.message || null;
+        if (code === 0) return finish({ ok: false, error: parsedError });
       }
       const errDetail = singleLine(stderrText.trim()).slice(0, 240);
-      finish({ ok: false, error: errDetail || `codex 异常退出（退出码 ${String(code)}）` });
+      const specificParsedError = parsedError && !/未返回有效结果|未输出最终回复/.test(parsedError) ? parsedError : null;
+      finish({ ok: false, error: specificParsedError || errDetail || `codex 异常退出（退出码 ${String(code)}）` });
     });
 
     if (signal) {
@@ -1611,9 +1618,11 @@ export async function syncHubReplies(deps) {
     } catch {}
   }
 
-  // Fallback for live Codex sessions blocked by workspace-write sandbox when running `room reply`:
-  // inspect the thread's rollout JSONL after turn completion and forward the final assistant reply.
+  // Fallbacks for live sessions where the model could not execute `room reply`
+  // (e.g., Codex workspace-write sandbox, or quota/API errors aborting the turn before any reply).
   const graceMs = Number.isFinite(deps.rolloutGraceMs) && deps.rolloutGraceMs >= 0 ? deps.rolloutGraceMs : ROLLOUT_REPLY_GRACE_MS;
+  const agyErrorGraceMs = Number.isFinite(deps.agyErrorGraceMs) && deps.agyErrorGraceMs >= 0 ? deps.agyErrorGraceMs : 5000;
+  const roomHome = env?.ROOM_HOME || join(env?.HOME || homedir(), '.room');
   const latestHandled = new Set(hubState(readState(env)).handledEvents);
   for (const demand of active) {
     if (completedDemands.has(demand.id)) continue;
@@ -1625,40 +1634,82 @@ export async function syncHubReplies(deps) {
     const address = typeof demand.address === 'string' && demand.address
       ? demand.address
       : resolveHubTarget(demand.target, env).address;
-    if (!address?.startsWith('codex:')) continue;
-    const threadId = address.slice('codex:'.length);
-    if (hasDatabaseReply(demand.id, env)) continue;
+    if (!address) continue;
 
-    const rolloutPath = findCodexRolloutPath(threadId, env);
-    if (!rolloutPath) continue;
-    const extracted = extractCodexRolloutReply(rolloutPath, demand.id);
-    if (!extracted?.text) continue;
-    if (graceMs > 0 && extracted.completedAt != null) {
-      const ageMs = now() - extracted.completedAt;
-      if (ageMs > -5000 && ageMs < graceMs) continue;
-    }
-    if (hasDatabaseReply(demand.id, env)) continue;
-    if (!recordHubEvent(dedupKey, env)) {
+    if (address.startsWith('codex:')) {
+      const threadId = address.slice('codex:'.length);
+      if (hasDatabaseReply(demand.id, env)) continue;
+
+      const rolloutPath = findCodexRolloutPath(threadId, env);
+      if (!rolloutPath) continue;
+      const extracted = extractCodexRolloutReply(rolloutPath, demand.id);
+      if (!extracted?.text && !extracted?.error) continue;
+      if (graceMs > 0 && extracted.completedAt != null) {
+        const ageMs = now() - extracted.completedAt;
+        if (ageMs > -5000 && ageMs < graceMs) continue;
+      }
+      if (hasDatabaseReply(demand.id, env)) continue;
+      if (!recordHubEvent(dedupKey, env)) {
+        completedDemands.add(demand.id);
+        continue;
+      }
+
+      const sent = extracted.text
+        ? await sendSmartBotReply(
+            run,
+            h.ownerOpenId,
+            extracted.text,
+            { target: demand.target, address, env },
+            log
+          ).catch((error) => ({
+            ok: false,
+            error: { message: error?.message || String(error) }
+          }))
+        : await sendBotText(
+            run,
+            h.ownerOpenId,
+            formatHostTurnError(extracted.error, { target: demand.target, host: 'codex' })
+          ).catch((error) => ({
+            ok: false,
+            error: { message: error?.message || String(error) }
+          }));
       completedDemands.add(demand.id);
+      if (sent.ok) {
+        forwarded++;
+        log(
+          extracted.text
+            ? `hub: forwarded Codex rollout reply for ${demand.id} (${address}) to Lark`
+            : `hub: forwarded Codex turn error for ${demand.id} (${address}) to Lark`
+        );
+      } else {
+        log(`hub: failed forwarding Codex rollout outcome for ${demand.id}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+      }
       continue;
     }
 
-    const sent = await sendSmartBotReply(
-      run,
-      h.ownerOpenId,
-      extracted.text,
-      { target: demand.target, address, env },
-      log
-    ).catch((error) => ({
-      ok: false,
-      error: { message: error?.message || String(error) }
-    }));
-    completedDemands.add(demand.id);
-    if (sent.ok) {
-      forwarded++;
-      log(`hub: forwarded Codex rollout reply for ${demand.id} (${address}) to Lark`);
-    } else {
-      log(`hub: failed forwarding Codex rollout reply for ${demand.id}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+    if (address.startsWith('antigravity:')) {
+      if (hasDatabaseReply(demand.id, env)) continue;
+      const outcome = deps.inspectTurnOutcome
+        ? await deps.inspectTurnOutcome(address, demand, { home: roomHome, env, now: now(), graceMs: agyErrorGraceMs }).catch(() => null)
+        : await inspectHostTurnOutcome(address, demand, { home: roomHome, env, now: now(), graceMs: agyErrorGraceMs }).catch(() => null);
+      if (!outcome || outcome.status !== 'error' || !outcome.error) continue;
+      if (hasDatabaseReply(demand.id, env)) continue;
+      if (!recordHubEvent(dedupKey, env)) {
+        completedDemands.add(demand.id);
+        continue;
+      }
+      const alertText = formatHostTurnError(outcome.error, { target: demand.target, host: 'antigravity' });
+      const sent = await sendBotText(run, h.ownerOpenId, alertText).catch((error) => ({
+        ok: false,
+        error: { message: error?.message || String(error) }
+      }));
+      completedDemands.add(demand.id);
+      if (sent.ok) {
+        forwarded++;
+        log(`hub: forwarded Antigravity turn error for ${demand.id} (${address}) to Lark: ${singleLine(outcome.error).slice(0, 160)}`);
+      } else {
+        log(`hub: failed forwarding Antigravity turn error for ${demand.id}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+      }
     }
   }
 
@@ -2931,7 +2982,7 @@ export async function handleBotMessage(event, deps) {
           } else {
             const errMsg = singleLine(res?.error || '未知错误');
             log(`hub: agy turn failed for ${route.target} (${conversationId}): ${errMsg}`);
-            await sendBotText(run, h.ownerOpenId, `处理失败（${singleLine(route.target)}）：${errMsg}`).catch(() => {});
+            await sendBotText(run, h.ownerOpenId, formatHostTurnError(errMsg, { target: route.target, host: 'antigravity' })).catch(() => {});
           }
           if (deps.signal?.aborted) break;
           const unconsumed = drainAgyInjects(conversationId, env, deps.now ? deps.now() : Date.now());
@@ -2992,7 +3043,7 @@ export async function handleBotMessage(event, deps) {
         } else {
           const errMsg = singleLine(res?.error || '未知错误');
           log(`hub: codex turn failed for ${route.target} (${threadId}): ${errMsg}`);
-          await sendBotText(run, h.ownerOpenId, `处理失败（${singleLine(route.target)}）：${errMsg}`).catch(() => {});
+          await sendBotText(run, h.ownerOpenId, formatHostTurnError(errMsg, { target: route.target, host: 'codex' })).catch(() => {});
         }
         return res;
       };

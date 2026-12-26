@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,9 +24,11 @@ import {
   enqueueAgyInject,
   formatAgyHookDecision,
   formatCodexHookDecision,
+  formatHostTurnError,
   getAwayMode,
   getIntervention,
   handleAgyInvocationHook,
+  handleAgyStopHook,
   handleCodexStopHook,
   installAgyGateHook,
   installCodexGateHook,
@@ -59,6 +61,8 @@ import {
   parseDemandRouting,
   queryUsageSummary,
   resolveHubTarget,
+  runAgyConversation,
+  runCodexConversation,
   shouldRenderReplyAsCard,
   splitBotText,
   syncApprovalCard,
@@ -339,6 +343,7 @@ test('agy PreToolUse hook ignores normal tools, intercepts ask_question & Bypass
   assert.equal(hooksAfter['room-gate'].PreToolUse[0].matcher, 'run_command|ask_question|read_file|write_file|edit_file');
   assert.equal(hooksAfter['room-gate'].PreInvocation.length, 1);
   assert.equal(hooksAfter['room-gate'].PostInvocation.length, 1);
+  assert.equal(hooksAfter['room-gate'].Stop.length, 1);
 
   const uninstalled = installAgyGateHook('uninstall', {}, env);
   assert.equal(uninstalled.changed, true);
@@ -1977,4 +1982,250 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.equal(liveClear.ok, true);
   assert.equal(liveClear.mode, 'live');
   assert.equal(hubState(readState(clearEnv)).target, 'antigravity-99999999');
+});
+
+test('quota and turn-error alerts: live agy Stop hook, live agy idle fallback, live codex rollout error, and headless non-zero JSON errors', async (t) => {
+  const { registerAntigravityEndpoint } = await import('../integrations/hosts/agy-session.mjs');
+  const env = makeTempEnv(t);
+  const convId = '77777777-8888-4999-8aaa-bbbbbbbbbbbb';
+  const agyAddr = `antigravity:${convId}`;
+  const agyTarget = `antigravity-${convId.slice(0, 8)}`;
+
+  // 1. Live Antigravity Stop hook on ERROR (quota exhausted) replies once and ignores normal stops
+  {
+    const hubRoom = new Room('bridge:lark', env.ROOM_HOME);
+    const demandId = 'demand-agy-stop-quota-1';
+    try {
+      hubRoom.catalog.db.prepare('INSERT OR IGNORE INTO peers(address) VALUES(?)').run(agyAddr);
+      await hubRoom.send(agyAddr, '帮我看看这个报错', demandId, { noWake: true });
+    } finally {
+      hubRoom.close();
+    }
+
+    const normalStop = await handleAgyStopHook({ hookEventName: 'Stop', conversationId: convId, terminationReason: 'NO_TOOL_CALL' }, env);
+    assert.equal(normalStop.replied, false);
+    assert.equal(normalStop.reason, 'normal-stop');
+
+    const quotaStop = await handleAgyStopHook(
+      {
+        hookEventName: 'Stop',
+        conversationId: convId,
+        terminationReason: 'ERROR',
+        error:
+          'transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h17m50s.'
+      },
+      env
+    );
+    assert.equal(quotaStop.replied, true);
+    assert.equal(quotaStop.messageId, demandId);
+
+    // Idempotent: second Stop hook does not duplicate reply
+    const dupStop = await handleAgyStopHook(
+      { hookEventName: 'Stop', conversationId: convId, terminationReason: 'ERROR', error: 'HTTP 429' },
+      env
+    );
+    assert.equal(dupStop.replied, false);
+
+    const checkRoom = new Room(null, env.ROOM_HOME);
+    try {
+      const reply = checkRoom.catalog.db.prepare('SELECT body FROM messages WHERE reply_to = ?').get(demandId);
+      assert.match(reply?.body || '', /额度已用完/);
+      assert.match(reply?.body || '', /1h17m50s/);
+    } finally {
+      checkRoom.close();
+    }
+  }
+
+  // 2. Live Antigravity syncHubReplies fallback: detects RUN_STATE_IDLE + CLI log ResourceExhausted error
+  {
+    const fbEnv = makeTempEnv(t);
+    mkdirSync(fbEnv.ROOM_HOME, { recursive: true });
+    const agyHome = join(fbEnv.HOME, '.gemini', 'antigravity-cli');
+    mkdirSync(join(agyHome, 'log'), { recursive: true });
+    mkdirSync(join(agyHome, 'brain', convId, '.system_generated', 'logs'), { recursive: true });
+
+    let currentRunState = 'RUN_STATE_RUNNING';
+    const server = createServer((req, res) => {
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: convId,
+            state: { runState: currentRunState, updateTime: new Date(Date.now() - 5000).toISOString() }
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const port = server.address().port;
+
+    registerAntigravityEndpoint(agyAddr, fbEnv.ROOM_HOME, {
+      ...fbEnv,
+      ANTIGRAVITY_CONVERSATION_ID: convId,
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-test-token'
+    });
+
+    const demandId = 'demand-agy-idle-429';
+    const demandAt = Date.now() - 10_000;
+    const errDate = new Date(demandAt + 1500);
+    const pad = (n) => String(n).padStart(2, '0');
+    const logName = `cli-${errDate.getFullYear()}${pad(errDate.getMonth() + 1)}${pad(errDate.getDate())}_193157.log`;
+    const glogLine = `E${pad(errDate.getMonth() + 1)}${pad(errDate.getDate())} ${pad(errDate.getHours())}:${pad(errDate.getMinutes())}:${pad(errDate.getSeconds())}.963211  134718 errorreport.go:271] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h17m50s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h17m50s.\n`;
+    writeFileSync(join(agyHome, 'log', logName), glogLine, 'utf8');
+    writeFileSync(
+      join(agyHome, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({ step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: `消息 ID: ${demandId}` }) + '\n',
+      'utf8'
+    );
+
+    const botMsgs = [];
+    const mockRun = async (args) => {
+      const textIdx = args.indexOf('--text');
+      const contentIdx = args.indexOf('--content');
+      if (textIdx >= 0) botMsgs.push(args[textIdx + 1]);
+      else if (contentIdx >= 0) botMsgs.push(JSON.parse(args[contentIdx + 1]).text);
+      return { stdout: JSON.stringify({ ok: true, data: { message_id: `om_${botMsgs.length}` } }), stderr: '', code: 0 };
+    };
+    configureHub(
+      {
+        enabled: true,
+        ownerOpenId: 'ou_quota_owner',
+        target: agyTarget,
+        pendingDemands: [{ id: demandId, target: agyTarget, address: agyAddr, at: demandAt }]
+      },
+      fbEnv
+    );
+
+    // While RUN_STATE_RUNNING, must not alert prematurely
+    const whileRunning = await syncHubReplies({ env: fbEnv, run: mockRun, agyErrorGraceMs: 1000 });
+    assert.equal(whileRunning.forwarded, 0);
+    assert.equal(botMsgs.length, 0);
+
+    // Once RUN_STATE_IDLE with quota error in CLI log, notifies Feishu once and clears pendingDemands
+    currentRunState = 'RUN_STATE_IDLE';
+    const afterIdle = await syncHubReplies({ env: fbEnv, run: mockRun, agyErrorGraceMs: 1000 });
+    assert.equal(afterIdle.forwarded, 1);
+    assert.equal(botMsgs.length, 1);
+    assert.match(botMsgs[0], /额度已用完/);
+    assert.match(botMsgs[0], /约 1h17m50s 后重置/);
+    assert.equal(hubState(readState(fbEnv)).pendingDemands.length, 0);
+
+    // Background task guard: when MODEL step exists and no executor error exists, RUN_STATE_IDLE must NOT false-alarm
+    const bgDemandId = 'demand-agy-bg-running';
+    rmSync(join(agyHome, 'log', logName), { force: true });
+    writeFileSync(
+      join(agyHome, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: `消息 ID: ${bgDemandId}` }),
+        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', content: '后台跑测试中…' })
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    configureHub(
+      { pendingDemands: [{ id: bgDemandId, target: agyTarget, address: agyAddr, at: Date.now() - 20_000 }] },
+      fbEnv
+    );
+    const bgRes = await syncHubReplies({ env: fbEnv, run: mockRun, agyErrorGraceMs: 1000 });
+    assert.equal(bgRes.forwarded, 0);
+    assert.equal(botMsgs.length, 1);
+  }
+
+  // 3. Live Codex rollout task_complete.error (usage_limit_exceeded) forwards Chinese quota alert to Feishu
+  {
+    const cxEnv = makeTempEnv(t);
+    const threadId = '11112222-3333-4444-8555-666677778888';
+    const codexAddr = `codex:${threadId}`;
+    const demandId = 'demand-codex-quota-1';
+    const sessDir = join(cxEnv.HOME, '.codex', 'sessions', '2026', '12', '26');
+    mkdirSync(sessDir, { recursive: true });
+    const rolloutPath = join(sessDir, `rollout-2026-12-26T00-00-00-${threadId}.jsonl`);
+    writeFileSync(
+      rolloutPath,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: threadId, cwd: cxEnv.HOME } }),
+        JSON.stringify({
+          timestamp: '2026-12-26T00:00:01.000Z',
+          type: 'response_item',
+          payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `消息 ID: ${demandId}\n请帮我看下` }] }
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-26T00:00:03.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'task_complete',
+            last_agent_message: null,
+            error: {
+              message: 'You’ve hit your usage limit. Upgrade to Plus to continue using Codex, or try again at 2:49 PM.',
+              codex_error_info: 'usage_limit_exceeded'
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const extracted = extractCodexRolloutReply(rolloutPath, demandId);
+    assert.equal(extracted?.text, null);
+    assert.equal(extracted?.errorCode, 'usage_limit_exceeded');
+    assert.match(extracted?.error || '', /usage limit/i);
+
+    const botMsgs = [];
+    const mockRun = async (args) => {
+      const textIdx = args.indexOf('--text');
+      const contentIdx = args.indexOf('--content');
+      if (textIdx >= 0) botMsgs.push(args[textIdx + 1]);
+      else if (contentIdx >= 0) botMsgs.push(JSON.parse(args[contentIdx + 1]).text);
+      return { stdout: JSON.stringify({ ok: true, data: { message_id: `om_cx_${botMsgs.length}` } }), stderr: '', code: 0 };
+    };
+    configureHub(
+      {
+        enabled: true,
+        ownerOpenId: 'ou_cx_owner',
+        target: 'codex-11112222',
+        pendingDemands: [{ id: demandId, target: 'codex-11112222', address: codexAddr, at: Date.now() - 10_000 }]
+      },
+      cxEnv
+    );
+    const res = await syncHubReplies({ env: cxEnv, run: mockRun, rolloutGraceMs: 0 });
+    assert.equal(res.forwarded, 1);
+    assert.equal(botMsgs.length, 1);
+    assert.match(botMsgs[0], /Codex 额度已用完/);
+    assert.match(botMsgs[0], /预计 2:49 PM 重置/);
+    assert.equal(hubState(readState(cxEnv)).pendingDemands.length, 0);
+  }
+
+  // 4. Headless agy -p / codex exec non-zero exit preserves structured stdout JSON quota errors
+  {
+    const binDir = join(env.HOME, 'quota-bin');
+    mkdirSync(binDir, { recursive: true });
+    const fakeAgy = join(binDir, 'agy');
+    const fakeCodex = join(binDir, 'codex');
+    writeFileSync(
+      fakeAgy,
+      `#!${process.execPath}\nconsole.log(JSON.stringify({ status: 'ERROR', error: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 35m10s.' }));\nprocess.exit(1);\n`,
+      'utf8'
+    );
+    writeFileSync(
+      fakeCodex,
+      `#!${process.execPath}\nconsole.log(JSON.stringify({ type: 'turn.failed', error: { message: 'You have hit your usage limit. Please try again at 3:15 PM.' } }));\nprocess.exit(1);\n`,
+      'utf8'
+    );
+    chmodSync(fakeAgy, 0o755);
+    chmodSync(fakeCodex, 0o755);
+
+    const agyRes = await runAgyConversation({ bin: fakeAgy, conversationId: convId, prompt: 'hi', cwd: env.HOME, env });
+    assert.equal(agyRes.ok, false);
+    assert.match(agyRes.error, /RESOURCE_EXHAUSTED.*Resets in 35m10s/);
+    assert.match(formatHostTurnError(agyRes.error, { target: agyTarget, host: 'antigravity' }), /额度已用完.*约 35m10s 后重置/);
+
+    const codexRes = await runCodexConversation({ bin: fakeCodex, threadId: '11112222-3333-4444-8555-666677778888', prompt: 'hi', cwd: env.HOME, env });
+    assert.equal(codexRes.ok, false);
+    assert.match(codexRes.error, /usage limit.*3:15 PM/);
+    assert.match(formatHostTurnError(codexRes.error, { target: 'codex-11112222', host: 'codex' }), /Codex 额度已用完.*预计 3:15 PM 重置/);
+  }
 });
