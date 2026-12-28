@@ -35,7 +35,6 @@ import {
   updateState
 } from './lark.mjs';
 
-const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g;
 const USAGE_TIMEOUT_MS = 20_000;
 const MAX_USAGE_STDOUT_BYTES = 512 * 1024;
 const CLEAR_INIT_PROMPT = '新会话已由飞书 /clear 创建，仅简短回复「已就绪」。';
@@ -55,7 +54,7 @@ const DEFAULT_CODEX_TIMEOUT_S = 3600;
 const MAX_AGY_STDOUT_BYTES = 4 * 1024 * 1024;
 const UUID_RE = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
-export function emptyHub() {
+function emptyHub() {
   return {
     enabled: false,
     ownerOpenId: null,
@@ -114,7 +113,7 @@ function recordUnrestrictedSession(address, env) {
   });
 }
 
-export function isUnrestrictedSession(hub, address) {
+function isUnrestrictedSession(hub, address) {
   if (!hub || !Array.isArray(hub.unrestrictedSessions) || typeof address !== 'string' || !address.trim()) return false;
   const norm = address.trim().toLowerCase();
   return hub.unrestrictedSessions.some((s) => typeof s === 'string' && s.toLowerCase() === norm);
@@ -366,7 +365,7 @@ export function buildApprovalCard(items, options = {}) {
   };
 }
 
-export function fingerprintItems(items) {
+function fingerprintItems(items) {
   const payload = items.map((i) => [i.id, i.kind, i.host, i.project, i.title, i.detail, i.context, i.options, i.status]);
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
 }
@@ -394,7 +393,7 @@ export async function syncApprovalCard(deps, options = {}) {
   const h = hubState(readState(env));
   if (!h.enabled || !h.ownerOpenId) return { action: 'disabled' };
 
-  const items = listInterventions({ all: false }, env);
+  const items = listInterventions({ all: false, db: deps.getHubDb?.() }, env);
   const profile = larkProfile(env);
 
   if (items.length === 0) {
@@ -660,11 +659,11 @@ export function resolveHubTarget(target, env = process.env) {
   return { address: resolved, cwd };
 }
 
-export function findAgyBinary(env = process.env) {
+function findAgyBinary(env = process.env) {
   return resolveHostBinary('agy', { override: env?.ROOM_AGY_BIN || undefined, env, returnRealpath: true });
 }
 
-export function findCodexBinary(env = process.env) {
+function findCodexBinary(env = process.env) {
   const override = env?.ROOM_CODEX_BIN || undefined;
   return resolveHostBinary('codex', {
     override,
@@ -737,6 +736,8 @@ export function runAgyConversation({ bin, conversationId, prompt, cwd, env = pro
         : DEFAULT_AGY_TIMEOUT_S;
   const childEnv = stripHostSessionEnv(env);
   delete childEnv.BUN_BE_BUN;
+  delete childEnv.ROOM_STANDALONE;
+  delete childEnv.ROOM_LARK_PROFILE;
   const workDir = existingDir(cwd) || homedir();
   const useGateBridge =
     typeof gateProtected === 'boolean' ? gateProtected : isAgyGateHookInstalled({ workspace: workDir }, env);
@@ -890,6 +891,8 @@ export function runCodexConversation({ bin, threadId, prompt, cwd, env = process
         : DEFAULT_CODEX_TIMEOUT_S;
   const childEnv = stripHostSessionEnv(env);
   delete childEnv.BUN_BE_BUN;
+  delete childEnv.ROOM_STANDALONE;
+  delete childEnv.ROOM_LARK_PROFILE;
   const workDir = existingDir(cwd) || homedir();
   const outputPath = join(tmpdir(), `room-codex-last-${randomUUID()}.txt`);
   const bypassArgs = unrestricted ? ['--dangerously-bypass-approvals-and-sandbox'] : [];
@@ -988,7 +991,13 @@ export function splitBotText(text, maxChars = MAX_BOT_TEXT_CHARS) {
   while (rest.length > maxChars) {
     let cut = rest.lastIndexOf('\n', maxChars);
     if (cut < Math.floor(maxChars * 0.4)) cut = maxChars;
-    parts.push(rest.slice(0, cut).trimEnd());
+    // Avoid splitting a UTF-16 surrogate pair across chunks.
+    if (cut > 0 && cut < rest.length) {
+      const hi = rest.charCodeAt(cut - 1);
+      if (hi >= 0xd800 && hi <= 0xdbff) cut--;
+    }
+    const piece = rest.slice(0, cut).trimEnd();
+    if (piece) parts.push(piece);
     rest = rest.slice(cut).trimStart();
   }
   if (rest) parts.push(rest);
@@ -1019,7 +1028,7 @@ async function sendBotCard(run, userId, card) {
   );
 }
 
-export async function sendBotLongText(run, userId, text) {
+async function sendBotLongText(run, userId, text) {
   const chunks = splitBotText(text);
   let last = { ok: true, data: {} };
   for (const chunk of chunks) {
@@ -1132,13 +1141,13 @@ function normalizeLarkMarkdownBody(body, accent = 'blue') {
     }
     const hMatch = MD_HEADING_LINE_RE.exec(trimmed);
     if (hMatch) {
-      out.push(`**<font color='${accent}'>${stripHeaderDecor(hMatch[1])}</font>**`);
+      out.push(`**<font color='${accent}'>${escapeCardMarkdown(stripHeaderDecor(hMatch[1]))}</font>**`);
       continue;
     }
     const zMatch = ZH_SECTION_LINE_RE.exec(trimmed);
     if (zMatch) {
       const rest = zMatch[2] ? `\n${zMatch[2]}` : '';
-      out.push(`**<font color='${accent}'>${singleLine(zMatch[1])}</font>**${rest}`);
+      out.push(`**<font color='${accent}'>${escapeCardMarkdown(singleLine(zMatch[1]))}</font>**${rest}`);
       continue;
     }
     if (/^\s*•\s+/.test(line)) {
@@ -1477,7 +1486,7 @@ export function buildAgentReplyCard(text, meta = {}) {
   };
 }
 
-export async function sendSmartBotReply(run, userId, text, meta = {}, log = () => {}) {
+async function sendSmartBotReply(run, userId, text, meta = {}, log = () => {}) {
   const body = String(text ?? '').trim();
   if (!body) return { ok: true, data: {}, mode: 'empty' };
   if (shouldRenderReplyAsCard(body)) {
@@ -1520,7 +1529,14 @@ function demandAckText(target, code, wake) {
   return `已派发给 ${singleLine(target)}${demandWakeSuffix(code, wake)}`;
 }
 
-function hasDatabaseReply(demandId, env) {
+function hasDatabaseReply(demandId, env, db = null) {
+  if (db) {
+    try {
+      return Boolean(db.prepare('SELECT 1 FROM messages WHERE reply_to = ? LIMIT 1').get(demandId));
+    } catch {
+      return false;
+    }
+  }
   let room;
   try {
     room = new Room(null, env?.ROOM_HOME);
@@ -1546,10 +1562,10 @@ export async function syncHubReplies(deps) {
 
   const byId = new Map(active.map((d) => [d.id, d]));
   const claimed = [];
-  let room;
+  const sharedDb = deps.getHubDb?.() || null;
+  let room = null;
   try {
-    room = new Room(`bridge:${LARK_SENDER}`, env?.ROOM_HOME);
-    const db = room.catalog.db;
+    const db = sharedDb || (room = new Room(`bridge:${LARK_SENDER}`, env?.ROOM_HOME)).catalog.db;
     const rows = db
       .prepare("SELECT id, sender, reply_to, body FROM messages WHERE recipient = ? AND reply_to IS NOT NULL AND delivery = 'stored' ORDER BY rowid ASC")
       .all(`bridge:${LARK_SENDER}`);
@@ -1605,17 +1621,17 @@ export async function syncHubReplies(deps) {
     }
   }
   if (submittedIds.length) {
+    let doneRoom = null;
     try {
-      const doneRoom = new Room(`bridge:${LARK_SENDER}`, env?.ROOM_HOME);
-      try {
-        const stmt = doneRoom.catalog.db.prepare(
-          "UPDATE messages SET delivery = 'submitted', detail = 'Forwarded to Lark Bot hub.' WHERE id = ? AND delivery = 'unknown'"
-        );
-        for (const id of submittedIds) stmt.run(id);
-      } finally {
-        doneRoom.close();
-      }
-    } catch {}
+      const doneDb = sharedDb || (doneRoom = new Room(`bridge:${LARK_SENDER}`, env?.ROOM_HOME)).catalog.db;
+      const stmt = doneDb.prepare(
+        "UPDATE messages SET delivery = 'submitted', detail = 'Forwarded to Lark Bot hub.' WHERE id = ? AND delivery = 'unknown'"
+      );
+      for (const id of submittedIds) stmt.run(id);
+    } catch {
+    } finally {
+      doneRoom?.close();
+    }
   }
 
   // Fallbacks for live sessions where the model could not execute `room reply`
@@ -1624,6 +1640,7 @@ export async function syncHubReplies(deps) {
   const agyErrorGraceMs = Number.isFinite(deps.agyErrorGraceMs) && deps.agyErrorGraceMs >= 0 ? deps.agyErrorGraceMs : 5000;
   const roomHome = env?.ROOM_HOME || join(env?.HOME || homedir(), '.room');
   const latestHandled = new Set(hubState(readState(env)).handledEvents);
+  const rolloutCache = deps.rolloutCache || null;
   for (const demand of active) {
     if (completedDemands.has(demand.id)) continue;
     const dedupKey = 'demand-reply:' + demand.id;
@@ -1638,17 +1655,51 @@ export async function syncHubReplies(deps) {
 
     if (address.startsWith('codex:')) {
       const threadId = address.slice('codex:'.length);
-      if (hasDatabaseReply(demand.id, env)) continue;
+      if (hasDatabaseReply(demand.id, env, sharedDb)) continue;
 
-      const rolloutPath = findCodexRolloutPath(threadId, env);
-      if (!rolloutPath) continue;
+      const cacheKey = `${threadId}:${demand.id}`;
+      let cached = rolloutCache?.get(cacheKey);
+      let rolloutPath = cached?.path || null;
+      if (rolloutPath) {
+        try {
+          const st = statSync(rolloutPath);
+          if (cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.pendingGrace !== true) {
+            continue;
+          }
+          cached = { ...cached, mtimeMs: st.mtimeMs, size: st.size, pendingGrace: false };
+        } catch {
+          rolloutPath = null;
+        }
+      }
+      if (!rolloutPath) {
+        const nowMs = now();
+        if (cached && !cached.path && nowMs - (cached.missedAt || 0) < 10_000) continue;
+        rolloutPath = findCodexRolloutPath(threadId, env);
+        if (!rolloutPath) {
+          rolloutCache?.set(cacheKey, { path: null, missedAt: nowMs });
+          continue;
+        }
+        try {
+          const st = statSync(rolloutPath);
+          cached = { path: rolloutPath, mtimeMs: st.mtimeMs, size: st.size, pendingGrace: false };
+        } catch {
+          continue;
+        }
+      }
       const extracted = extractCodexRolloutReply(rolloutPath, demand.id);
-      if (!extracted?.text && !extracted?.error) continue;
+      if (!extracted?.text && !extracted?.error) {
+        rolloutCache?.set(cacheKey, cached);
+        continue;
+      }
       if (graceMs > 0 && extracted.completedAt != null) {
         const ageMs = now() - extracted.completedAt;
-        if (ageMs > -5000 && ageMs < graceMs) continue;
+        if (ageMs > -5000 && ageMs < graceMs) {
+          rolloutCache?.set(cacheKey, { ...cached, pendingGrace: true });
+          continue;
+        }
       }
-      if (hasDatabaseReply(demand.id, env)) continue;
+      rolloutCache?.delete(cacheKey);
+      if (hasDatabaseReply(demand.id, env, sharedDb)) continue;
       if (!recordHubEvent(dedupKey, env)) {
         completedDemands.add(demand.id);
         continue;
@@ -1688,12 +1739,12 @@ export async function syncHubReplies(deps) {
     }
 
     if (address.startsWith('antigravity:')) {
-      if (hasDatabaseReply(demand.id, env)) continue;
+      if (hasDatabaseReply(demand.id, env, sharedDb)) continue;
       const outcome = deps.inspectTurnOutcome
         ? await deps.inspectTurnOutcome(address, demand, { home: roomHome, env, now: now(), graceMs: agyErrorGraceMs }).catch(() => null)
         : await inspectHostTurnOutcome(address, demand, { home: roomHome, env, now: now(), graceMs: agyErrorGraceMs }).catch(() => null);
       if (!outcome || outcome.status !== 'error' || !outcome.error) continue;
-      if (hasDatabaseReply(demand.id, env)) continue;
+      if (hasDatabaseReply(demand.id, env, sharedDb)) continue;
       if (!recordHubEvent(dedupKey, env)) {
         completedDemands.add(demand.id);
         continue;
@@ -1802,6 +1853,7 @@ function runNativeCliJson(bin, args, env, timeoutMs = USAGE_TIMEOUT_MS) {
           child.kill('SIGKILL');
         } catch {}
       }, 1000);
+      killTimer.unref?.();
     }, timeoutMs);
 
     child.stdout.on('data', (chunk) => {
@@ -1928,6 +1980,7 @@ function runCodexAppServerRateLimits(bin, env, timeoutMs = USAGE_TIMEOUT_MS) {
     let settled = false;
     let initSent = false;
     let killTimer = null;
+    let rl = null;
     const child = spawn(bin, ['app-server'], {
       env: childEnv,
       stdio: ['pipe', 'pipe', 'ignore']
@@ -1935,17 +1988,22 @@ function runCodexAppServerRateLimits(bin, env, timeoutMs = USAGE_TIMEOUT_MS) {
 
     const cleanup = () => {
       try {
+        rl?.close();
+      } catch {}
+      try {
         child.stdin?.end();
       } catch {}
       try {
         if (child.exitCode === null && !child.killed) child.kill('SIGTERM');
       } catch {}
-      killTimer = setTimeout(() => {
-        try {
-          if (child.exitCode === null) child.kill('SIGKILL');
-        } catch {}
-      }, 1000);
-      killTimer.unref?.();
+      if (child.exitCode === null) {
+        killTimer = setTimeout(() => {
+          try {
+            if (child.exitCode === null) child.kill('SIGKILL');
+          } catch {}
+        }, 1000);
+        killTimer.unref?.();
+      }
     };
 
     const finish = (result) => {
@@ -1968,7 +2026,7 @@ function runCodexAppServerRateLimits(bin, env, timeoutMs = USAGE_TIMEOUT_MS) {
       }
     };
 
-    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed.startsWith('{')) return;
@@ -1997,6 +2055,7 @@ function runCodexAppServerRateLimits(bin, env, timeoutMs = USAGE_TIMEOUT_MS) {
 
     child.once('error', (error) => finish({ ok: false, error: singleLine(error?.message || String(error)) }));
     child.once('close', (code) => {
+      if (killTimer) clearTimeout(killTimer);
       if (!settled) finish({ ok: false, error: `codex app-server 提前退出（退出码 ${String(code)}）` });
     });
 
@@ -2172,7 +2231,7 @@ function buildUsageMetricColumn(win, accentColor, nowMs) {
   };
 }
 
-export function buildUsageCard(entries, scope = 'all', nowMs = Date.now()) {
+function buildUsageCard(entries, scope = 'all', nowMs = Date.now()) {
   const scopeTag =
     scope === 'agy' || scope === 'antigravity' ? 'Antigravity' : scope === 'codex' ? 'Codex' : '全部';
   const queriedAt = formatResetDateTime(nowMs, nowMs) || '';
@@ -2278,11 +2337,6 @@ export function buildUsageCard(entries, scope = 'all', nowMs = Date.now()) {
       elements
     }
   };
-}
-
-export async function queryUsageSummary(scope = 'all', env = process.env, nowMs = Date.now()) {
-  const entries = await queryUsageEntries(scope, env);
-  return formatUsageEntriesText(entries, nowMs);
 }
 
 function registerFreshHubPeer(address, cwd, env, status = 'available') {
@@ -2787,12 +2841,16 @@ export async function handleBotMessage(event, deps) {
   }
 
   if (/^\/status$/i.test(text)) {
+    const nowMs = deps.now ? deps.now() : Date.now();
     const state = readState(env);
     const away = getAwayMode(env);
     const gateMode = getGateMode(env);
     const pendingCount = listInterventions({ all: false }, env).length;
-    const liveWatches = (state.watches || []).filter((w) => w.expires > (deps.now ? deps.now() : Date.now())).length;
-    const chatMonitors = Array.isArray(state.party?.members) ? state.party.members.length : 0;
+    const liveWatches = (state.watches || []).filter((w) => w.expires > nowMs).length;
+    const chatMonitors = Array.isArray(state.party?.members)
+      ? state.party.members.filter((m) => !(typeof m.expires === 'number' && m.expires <= nowMs)).length
+      : 0;
+    const activeDemands = h.pendingDemands.filter((d) => d && d.id && (d.at || 0) >= nowMs - PENDING_DEMAND_TTL_MS).length;
     const profile = larkProfile(env);
     const lines = [
       `Room Lark Hub${profile ? ` (${singleLine(profile)})` : ''}`,
@@ -2800,51 +2858,65 @@ export async function handleBotMessage(event, deps) {
       `默认接单：${h.target ? singleLine(h.target) : '未设置（发 /to <会话> 设置）'}`,
       `离机模式：${away ? '🌙 已开启 (on)' : '☀️ 已关闭 (off)'}`,
       `待办模式：${gateMode === 'all' ? '全量审批 (all)' : '仅拍板提问 (questions)'}`,
-      `待办审批：${pendingCount} 项 · 待回传任务：${h.pendingDemands.length} 项`,
+      `待办审批：${pendingCount} 项 · 待回传任务：${activeDemands} 项`,
       `飞书监听：消息 ${liveWatches} 个 · 会话 ${chatMonitors} 个`
     ];
     await sendBotText(run, h.ownerOpenId, lines.join('\n')).catch(() => {});
-    return { handled: 'status', away, gateMode, pendingCount, pendingDemands: h.pendingDemands.length };
+    return { handled: 'status', away, gateMode, pendingCount, pendingDemands: activeDemands };
   }
 
   const clearCmd = /^\/clear(?:\s+(agy|antigravity|codex))?$/i.exec(text);
   if (clearCmd) {
     const hostArg = clearCmd[1] ? clearCmd[1].toLowerCase() : null;
-    const res = deps.createFreshSession
-      ? await deps.createFreshSession({ host: hostArg, hub: h, env, signal: deps.signal, unrestricted: true })
-      : await createFreshHubSession({ host: hostArg, hub: h, env, signal: deps.signal, deps, unrestricted: true });
-    if (!res?.ok) {
-      await sendBotText(run, h.ownerOpenId, `新开会话失败：${singleLine(res?.error || '未知错误')}`).catch(() => {});
-      return { handled: 'clear-failed', error: res?.error || 'unknown' };
+    const runClear = async () => {
+      const res = deps.createFreshSession
+        ? await deps.createFreshSession({ host: hostArg, hub: h, env, signal: deps.signal, unrestricted: true })
+        : await createFreshHubSession({ host: hostArg, hub: h, env, signal: deps.signal, deps, unrestricted: true });
+      if (!res?.ok) {
+        await sendBotText(run, h.ownerOpenId, `新开会话失败：${singleLine(res?.error || '未知错误')}`).catch(() => {});
+        return { handled: 'clear-failed', error: res?.error || 'unknown' };
+      }
+      const hostLabel = res.host === 'codex' ? 'Codex' : 'Antigravity';
+      const suffix = res.target && res.target !== res.address ? ` (${res.address})` : '';
+      const permNote = res.unrestricted ? '（无沙盒最大权限）' : '';
+      await sendBotText(run, h.ownerOpenId, `已新开 ${hostLabel} 会话${permNote}并切换为默认接单：${singleLine(res.target || res.address)}${suffix}`).catch(() => {});
+      log(`hub: /clear created ${res.address} (${res.mode || 'ok'}) and switched target -> ${res.target}`);
+      return { handled: 'clear', host: res.host, address: res.address, target: res.target, mode: res.mode, unrestricted: Boolean(res.unrestricted) };
+    };
+    if (deps.runAsyncTask) {
+      deps.runAsyncTask('clear', runClear);
+      return { handled: 'clear-async' };
     }
-    const hostLabel = res.host === 'codex' ? 'Codex' : 'Antigravity';
-    const suffix = res.target && res.target !== res.address ? ` (${res.address})` : '';
-    const permNote = res.unrestricted ? '（无沙盒最大权限）' : '';
-    await sendBotText(run, h.ownerOpenId, `已新开 ${hostLabel} 会话${permNote}并切换为默认接单：${singleLine(res.target || res.address)}${suffix}`).catch(() => {});
-    log(`hub: /clear created ${res.address} (${res.mode || 'ok'}) and switched target -> ${res.target}`);
-    return { handled: 'clear', host: res.host, address: res.address, target: res.target, mode: res.mode, unrestricted: Boolean(res.unrestricted) };
+    return await runClear();
   }
 
   const usgCmd = /^\/usg(?:\s+(agy|antigravity|codex|all))?$/i.exec(text);
   if (usgCmd) {
     const scope = (usgCmd[1] || 'all').toLowerCase();
-    if (deps.queryUsage) {
-      const summary = await deps.queryUsage(scope, env, h);
-      await sendBotLongText(run, h.ownerOpenId, summary).catch(() => {});
-      return { handled: 'usg', scope, mode: 'text' };
+    const runUsg = async () => {
+      if (deps.queryUsage) {
+        const summary = await deps.queryUsage(scope, env, h);
+        await sendBotLongText(run, h.ownerOpenId, summary).catch(() => {});
+        return { handled: 'usg', scope, mode: 'text' };
+      }
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const entries = await queryUsageEntries(scope, env);
+      const card = buildUsageCard(entries, scope, nowMs);
+      const cardRes = await sendBotCard(run, h.ownerOpenId, card).catch((error) => ({
+        ok: false,
+        error: { message: error?.message || String(error) }
+      }));
+      if (!cardRes.ok) {
+        log('hub: /usg card failed, falling back to text: ' + (cardRes.error?.message || cardRes.error?.type || 'unknown'));
+        await sendBotLongText(run, h.ownerOpenId, formatUsageEntriesText(entries, nowMs)).catch(() => {});
+      }
+      return { handled: 'usg', scope, mode: cardRes.ok ? 'card' : 'text' };
+    };
+    if (deps.runAsyncTask) {
+      deps.runAsyncTask('usg', runUsg);
+      return { handled: 'usg-async', scope };
     }
-    const nowMs = deps.now ? deps.now() : Date.now();
-    const entries = await queryUsageEntries(scope, env);
-    const card = buildUsageCard(entries, scope, nowMs);
-    const cardRes = await sendBotCard(run, h.ownerOpenId, card).catch((error) => ({
-      ok: false,
-      error: { message: error?.message || String(error) }
-    }));
-    if (!cardRes.ok) {
-      log('hub: /usg card failed, falling back to text: ' + (cardRes.error?.message || cardRes.error?.type || 'unknown'));
-      await sendBotLongText(run, h.ownerOpenId, formatUsageEntriesText(entries, nowMs)).catch(() => {});
-    }
-    return { handled: 'usg', scope, mode: cardRes.ok ? 'card' : 'text' };
+    return await runUsg();
   }
 
   // 1. Check if this message answers a pending approval / question
@@ -2853,7 +2925,7 @@ export async function handleBotMessage(event, deps) {
   if (custom) {
     const decision =
       custom.item.kind === 'approval'
-        ? /^(?:允许|同意|通过|ok|yes|allow|y)(?:$|[\s,，:：。.!！])/i.test(custom.text)
+        ? /^(?:允许|同意|通过|批准|放行|可以|好的|好|行|ok|yes|allow|approve|y)(?:$|[\s,，:：。.!！吧啊呀啦呢]|(?:执行|继续|操作|修改|写入|读取|跑|运行|处理))/i.test(custom.text)
           ? 'allow'
           : 'deny'
         : 'answer';
@@ -3100,6 +3172,19 @@ export function startHubController(deps) {
   const retryTimers = new Set();
   const agyAbort = new AbortController();
   const agyQueues = new Map();
+  const rolloutCache = new Map();
+  let hubRoom = null;
+  const getHubDb = () => {
+    if (stopped) return null;
+    if (!hubRoom) {
+      try {
+        hubRoom = new Room(`bridge:${LARK_SENDER}`, env?.ROOM_HOME);
+      } catch {
+        hubRoom = null;
+      }
+    }
+    return hubRoom?.catalog.db || null;
+  };
 
   // Serialize card & event mutations so patch/send never race
   let queue = Promise.resolve();
@@ -3172,36 +3257,51 @@ export function startHubController(deps) {
       }
     });
 
-    child.on('close', (code, signal) => {
+    let exited = false;
+    const onExit = (reason) => {
+      if (exited) return;
+      exited = true;
       children.delete(child);
       rlOut.close();
       rlErr.close();
       if (stopped) return;
       const delayMs = Math.min(30_000, 2000 * Math.pow(2, Math.min(currentAttempt, 4)));
-      log(`hub: ${eventKey} exited (code=${String(code)}, signal=${String(signal)}), reconnecting in ${delayMs}ms`);
+      log(`hub: ${eventKey} ${reason}, reconnecting in ${delayMs}ms`);
       const timer = setTimeout(() => {
         retryTimers.delete(timer);
         spawnConsumer(eventKey, onEvent, currentAttempt + 1);
       }, delayMs);
       retryTimers.add(timer);
+    };
+
+    child.on('close', (code, signal) => {
+      onExit(`exited (code=${String(code)}, signal=${String(signal)})`);
     });
 
     child.on('error', (error) => {
-      log(`hub: ${eventKey} spawn error: ${String(error?.message || error)}`);
+      onExit(`spawn error: ${String(error?.message || error)}`);
     });
   }
 
   const turnQueueDepth = (sessionKey) => agyQueues.get(sessionKey)?.pending ?? 0;
+  const runAsyncTask = (label, fn) => {
+    void Promise.resolve()
+      .then(fn)
+      .catch((error) => log(`hub async ${label} error: ${singleLine(error?.message || String(error))}`));
+  };
 
   const handlerDeps = {
     env,
     run,
     deliver,
     log,
+    getHubDb,
+    rolloutCache,
     scheduleTurnJob,
     turnQueueDepth,
     scheduleAgyJob: scheduleTurnJob,
     agyQueueDepth: turnQueueDepth,
+    runAsyncTask,
     signal: agyAbort.signal
   };
   spawnConsumer('im.message.receive_v1', (ev) => handleBotMessage(ev, handlerDeps));
@@ -3237,9 +3337,20 @@ export function startHubController(deps) {
         try {
           child.stdin?.end();
           child.kill('SIGTERM');
+          const killTimer = setTimeout(() => {
+            try {
+              if (child.exitCode === null) child.kill('SIGKILL');
+            } catch {}
+          }, 2000);
+          killTimer.unref?.();
         } catch {}
       }
       children.clear();
+      rolloutCache.clear();
+      try {
+        hubRoom?.close();
+      } catch {}
+      hubRoom = null;
     }
   };
 }

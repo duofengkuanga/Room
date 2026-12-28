@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stripHostSessionEnv } from '../lib/identity.mjs';
 import { formatRoster } from '../lib/session-output.mjs';
 import { DatabaseSync } from '../lib/sqlite.mjs';
 
@@ -14,12 +15,16 @@ const thread = 'ab12cd34-aaaa-4abc-8ccc-123456789abc';
 function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), 'room-session-output-'));
   t.after(() => rmSync(home, {recursive:true, force:true}));
-  const env = {
-    ...process.env, HOME:home, ROOM_HOME:join(home,'.room'), CODEX_HOME:join(home,'.codex'),
-    GROK_HOME:join(home,'.grok'), GROK_LEADER_SOCKET:'', CODEX_THREAD_ID:'', GROK_SESSION_ID:'',
-    PI_SESSION_ID:'', HERMES_SESSION_ID:'', ANTIGRAVITY_CONVERSATION_ID:'',
-    ANTIGRAVITY_LS_ADDRESS:'', ANTIGRAVITY_CSRF_TOKEN:'', ANTIGRAVITY_AGENTAPI_EXE:'', ROOM_VIA:'',
-  };
+  const env = stripHostSessionEnv(process.env, {
+    HOME: home,
+    ROOM_HOME: join(home, '.room'),
+    CODEX_HOME: join(home, '.codex'),
+    GROK_HOME: join(home, '.grok'),
+    GROK_LEADER_SOCKET: '',
+    ANTIGRAVITY_LS_ADDRESS: '',
+    ANTIGRAVITY_CSRF_TOKEN: '',
+    ANTIGRAVITY_AGENTAPI_EXE: ''
+  });
   const run = (session, ...args) => execFileSync(process.execPath, [cli, ...args], {
     cwd:home, encoding:'utf8', env:{
       ...env,

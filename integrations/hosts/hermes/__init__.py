@@ -35,8 +35,13 @@ class Receiver:
 
     def post(self, frame):
         if self.child is not None and self.child.poll() is None:
-            self.child.stdin.write(json.dumps(frame) + "\n")
-            self.child.stdin.flush()
+            try:
+                self.child.stdin.write(json.dumps(frame) + "\n")
+                self.child.stdin.flush()
+                return True
+            except OSError:
+                return False
+        return False
 
     def listen(self, child):
         try:
@@ -59,14 +64,17 @@ class Receiver:
                 with self.lock:
                     if self.child is child:
                         self.post({"op": "result", "id": frame["id"], "message": frame["message"], "queued": queued})
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             pass
         finally:
             with self.lock:
                 if self.child is child:
                     self.child = None
                     self.routes.clear()
+                    waiters = list(self.pending.values())
                     self.pending.clear()
+                    for event in waiters:
+                        event.set()
             try:
                 child.stdin.close()
             except OSError:
@@ -83,7 +91,7 @@ class Receiver:
             return "Run /room in the local Hermes conversation to enroll."
         if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:_-]{0,255}", session_id):
             return "Hermes has not supplied the conversation ID."
-        command = raw_args.strip()
+        command = (raw_args or "").strip()
         if command == "leave":
             self.forget(session_id)
             return "Room reception disabled for this Hermes conversation."
@@ -91,22 +99,33 @@ class Receiver:
             return "Use /room join or /room leave."
         if not isinstance(session_key, str) or not session_key.strip():
             return "The host has not provided an exact route for this conversation."
+        try:
+            binary = room_binary()
+        except ValueError as err:
+            return str(err)
         with self.lock:
             if self.child is None or self.child.poll() is not None:
                 self.routes.clear()
                 self.pending.clear()
-                self.child = subprocess.Popen(
-                    [room_binary(), "_hermes-mailbox"], stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                    env={**os.environ, "ROOM_HERMES_PARENT_PID": str(os.getpid())},
-                    encoding="utf-8", bufsize=1,
-                )
+                try:
+                    self.child = subprocess.Popen(
+                        [binary, "_hermes-mailbox"], stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                        env={**os.environ, "ROOM_HERMES_PARENT_PID": str(os.getpid())},
+                        encoding="utf-8", bufsize=1,
+                    )
+                except OSError:
+                    return "Room could not start. Check ROOM_BIN and the local Room installation."
                 self.reader = threading.Thread(target=self.listen, args=(self.child,), daemon=True)
                 self.reader.start()
             self.routes[session_id] = session_key
-            ready = self.pending.setdefault(session_id, threading.Event())
-            self.post({"op": "observe", "id": session_id})
-        if not ready.wait(timeout=8):
+            ready = threading.Event()
+            self.pending[session_id] = ready
+            posted = self.post({"op": "observe", "id": session_id})
+        ok = posted and ready.wait(timeout=8)
+        with self.lock:
+            enrolled = ok and session_id in self.routes and self.pending.get(session_id) is ready
+        if not enrolled:
             self.forget(session_id, expected=ready)
             return "Room could not confirm enrollment. Check ROOM_BIN and the local Room installation."
         return "Room address: hermes:" + session_id

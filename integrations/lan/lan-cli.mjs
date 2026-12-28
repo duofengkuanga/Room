@@ -1,4 +1,5 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
+import { isIP } from "node:net";
 import { spawn } from "node:child_process";
 import { readFileSync, unlinkSync } from 'node:fs';
 import { join } from "node:path";
@@ -60,7 +61,7 @@ function formatSpan(ms) {
     const left = Math.max(0, ms);
     return left >= 86_400_000 ? `${Math.round(left / 86_400_000)}d` : left >= 3_600_000 ? `${Math.round(left / 3_600_000)}h` : `${Math.max(1, Math.round(left / 60_000))}m`;
 }
-export function expiringNote(lang, peer, now = Date.now()) {
+function expiringNote(lang, peer, now = Date.now()) {
     if (!peerExpiringSoon(peer, now)) return null;
     return lanMessages(lang).peerExpiringSoon(peer.label, formatSpan(Date.parse(peer.expires_at) - now), formatStamp(peer.expires_at));
 }
@@ -122,12 +123,15 @@ async function lanUp(ctx) {
     const config = guarded(ctx, ()=>loadLanConfig());
     const port = flagString(ctx, "port");
     if (port !== undefined) {
-        const n = Number(port);
+        const n = /^\d+$/.test(port) ? Number(port) : NaN;
         if (!Number.isInteger(n) || n < 0 || n > 65535) ctx.fail(L.badPort(port));
         config.port = n;
     }
     const bind = flagString(ctx, "bind");
-    if (bind !== undefined) config.bind = bind;
+    if (bind !== undefined) {
+        if (!bind || (!isIP(bind) && bind !== "localhost")) ctx.fail(L.badBind(bind));
+        config.bind = bind;
+    }
     const name = flagString(ctx, "name");
     if (name !== undefined) {
         if (!PEER_LABEL_RE.test(name)) ctx.fail(L.badLabel(name));
@@ -136,7 +140,8 @@ async function lanUp(ctx) {
     if (ctx.flags.has("no-discover") && ctx.flags.has("discover")) ctx.fail(L.usage);
     if (ctx.flags.has("no-discover")) config.discover = false;
     if (ctx.flags.has("discover")) config.discover = true;
-    saveLanConfig(config);
+    const prevConfig = guarded(ctx, ()=>loadLanConfig());
+    guarded(ctx, ()=>saveLanConfig(config));
     const id = identity(ctx);
     const env = stripHostSessionEnv(process.env);
     if (ctx.standalone) delete env.BUN_BE_BUN;
@@ -149,6 +154,8 @@ async function lanUp(ctx) {
         env,
         detached: true
     });
+    let spawnErr = null;
+    child.on("error", (err) => { spawnErr = err; });
     child.unref();
     const deadline = Date.now() + 5000;
     while(Date.now() < deadline){
@@ -157,14 +164,15 @@ async function lanUp(ctx) {
             return report(ctx, {running:true, already_running:false, pid:state.pid, name:state.name, port:state.port, bind:state.bind, discover:state.discover},
                 L.upStarted(state.name, state.port, shortFingerprint(id.fingerprint), state.discover));
         }
-        if (child.exitCode !== null) break;
+        if (spawnErr || child.exitCode !== null || child.signalCode !== null) break;
         await new Promise((resolve)=>setTimeout(resolve, 100));
     }
+    try { saveLanConfig(prevConfig); } catch {}
     let tail = "";
     try {
         tail = readFileSync(daemonLogPath(), "utf8").trim().split("\n").slice(-3).join("\n");
     } catch  {}
-    ctx.fail(L.upFailed(tail === "" ? "no state written within 5s" : tail));
+    ctx.fail(L.upFailed(tail === "" ? L.upNoState : tail));
 }
 async function lanDown(ctx) {
     const L = lanMessages(ctx.lang);
@@ -181,7 +189,7 @@ async function lanDown(ctx) {
         while(Date.now() < deadline && liveDaemonState() !== null){
             await new Promise((resolve)=>setTimeout(resolve, 100));
         }
-        if (liveDaemonState() !== null) ctx.fail("Room LAN daemon did not stop.");
+        if (liveDaemonState() !== null) ctx.fail(L.downFailed);
     } finally {
         try { unlinkSync(stopFile); } catch {}
     }
@@ -229,6 +237,7 @@ function lanStatus(ctx) {
         name: state.name,
         bind: state.bind,
         port: state.port,
+        endpoint: typeof state.bind === 'string' ? formatHostPort(state.bind, state.port) : undefined,
         discover: state.discover,
         version: state.version,
         started: state.started_at
@@ -286,13 +295,13 @@ async function lanPairIssue(ctx) {
     const grant = parseGrant(ctx, DEFAULT_PEER_GRANT);
     const mode = ctx.flags.has("code") ? "code" : "approve";
     const id = identity(ctx);
-    const { offer, token } = createPairOffer({
+    const { offer, token } = guarded(ctx, ()=>createPairOffer({
         ...label === undefined ? {} : {
             label
         },
         mode,
         grant
-    });
+    }));
     const minutes = Math.round(PAIR_OFFER_TTL_MS / 60000);
     const hosts = !state.bind || state.bind === '0.0.0.0' || state.bind === '::'
         ? localIpv4Addresses().filter(ip => !ip.startsWith('169.254.')) : [state.bind];
@@ -318,7 +327,7 @@ async function lanPairIssue(ctx) {
 async function waitForOffer(ctx, offer) {
     const L = lanMessages(ctx.lang);
     const promptOutput = ctx.flags.has('json') ? process.stderr : process.stdout;
-    const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true && promptOutput.isTTY === true;
+    const interactive = process.stdin.isTTY === true && promptOutput.isTTY === true;
     let cancelled = false;
     const cancel = ()=>{
         cancelled = true;
@@ -389,12 +398,13 @@ async function waitForOffer(ctx, offer) {
             L.pairIssuerDone(final.peer.label, final.peer.name, shortFingerprint(final.peer.fingerprint)),
             ...(peer ? [L.pairTermsLine(describeTerms(ctx.lang, peer))] : []));
     }
+    const isApprove = offer.mode === "approve";
     if (stop === "cancelled") {
-        report(ctx, {paired:false, cancelled:true}, L.pairCancelled);
+        report(ctx, {paired:false, cancelled:true}, isApprove ? L.pairInviteCancelled : L.pairCancelled);
         process.exitCode = 130;
         return;
     }
-    ctx.fail(stop === "burned" ? L.pairBurned : L.pairExpired);
+    ctx.fail(stop === "burned" ? L.pairBurned : isApprove ? L.pairInviteExpired : L.pairExpired);
 }
 function askYesNo(question, stream) {
     let settle = ()=>{};
@@ -436,7 +446,7 @@ function lanDecide(ctx, approve, given) {
     const digits = given.replace(/\s+/g, "");
     const offer = approve ? pending.find((o)=>o.request.sas === digits) : pending[0];
     if (offer === undefined) ctx.fail(L.approveMismatch(given));
-    if (!decidePairRequest(offer.id, offer.request.id, approve)) ctx.fail(L.pairRequestWithdrawn);
+    if (!guarded(ctx, ()=>decidePairRequest(offer.id, offer.request.id, approve))) ctx.fail(L.pairRequestWithdrawn);
     report(ctx, {approved:approve, name:offer.request.name}, approve ? L.approveDone(offer.request.name) : L.pairRequestRejected);
 }
 async function lanPairJoin(ctx, code) {
@@ -457,7 +467,7 @@ async function lanPairJoin(ctx, code) {
             L.pairJoined(peer.label, peer.name, shortFingerprint(peer.fingerprint), used), L.pairTermsLine(describeTerms(ctx.lang, peer)), L.pairCheckFingerprint);
     } catch (error) {
         if (error instanceof LanClientError) {
-            ctx.fail(error.mismatches.length > 0 ? L.pairFailed(error.code, L.keyMismatch("the code's issuer", error.mismatches.join(", "))) : L.pairFailed(error.code, error.message));
+            ctx.fail(error.mismatches.length > 0 ? L.pairFailed(error.code, L.pairKeyMismatch(error.mismatches.join(", "))) : L.pairFailed(error.code, error.message));
         }
         ctx.fail(L.pairFailed("error", error instanceof Error ? error.message : String(error)));
     }
@@ -467,7 +477,9 @@ async function lanJoin(ctx, target) {
     if (!PAIR_TARGET_RE.test(target.toLowerCase())) ctx.fail(L.joinBadTarget(target));
     const label = flagString(ctx, "label");
     if (label !== undefined && !PEER_LABEL_RE.test(label)) ctx.fail(L.badLabel(label));
-    const addrs = (flagString(ctx, "addr") ?? "").split(",").map((a)=>a.trim()).filter((a)=>a !== "");
+    const rawAddr = flagString(ctx, "addr");
+    const addrs = rawAddr === undefined ? [] : rawAddr.split(",").map((a)=>a.trim()).filter((a)=>a !== "");
+    if (rawAddr !== undefined && addrs.length === 0) ctx.fail(L.badAddr(rawAddr));
     if (liveDaemonState() === null) pairingNote(ctx, L.joinDaemonHint);
     try {
         const { peer, addr: used } = await pairByRequest(target, identity(ctx), {
@@ -481,7 +493,7 @@ async function lanJoin(ctx, target) {
             L.pairJoined(peer.label, peer.name, shortFingerprint(peer.fingerprint), used), L.pairTermsLine(describeTerms(ctx.lang, peer)));
     } catch (error) {
         if (error instanceof LanClientError) {
-            ctx.fail(error.mismatches.length > 0 ? L.pairFailed(error.code, L.keyMismatch(target, error.mismatches.join(", "))) : L.pairFailed(error.code, L.joinErrorHint(error.code) ?? error.message));
+            ctx.fail(error.mismatches.length > 0 ? L.pairFailed(error.code, L.pairKeyMismatch(error.mismatches.join(", "))) : L.pairFailed(error.code, L.joinErrorHint(error.code) ?? error.message));
         }
         ctx.fail(L.pairFailed("error", error instanceof Error ? error.message : String(error)));
     }
@@ -513,7 +525,7 @@ function lanUnpair(ctx, query) {
     const peer = requirePeer(ctx, query, {
         allowExpired: true
     });
-    removePeer(peer.fingerprint);
+    guarded(ctx, ()=>removePeer(peer.fingerprint));
     report(ctx, {unpaired:true, peer:peer.label}, lanMessages(ctx.lang).unpaired(peer.label));
 }
 function isRejected(error) {
@@ -521,10 +533,11 @@ function isRejected(error) {
 }
 async function queryRosters(peers, now) {
     if (peers.length === 0) return [];
-    const id = loadOrCreateIdentity();
+    let id = null;
     return Promise.all(peers.map(async peer => {
         const inactive = peerInactiveReason(peer, now);
         if (inactive) return {peer, inactive};
+        id ??= loadOrCreateIdentity();
         try {
             return {peer, who: await remoteWho(peer, id)};
         } catch (error) {
@@ -536,7 +549,12 @@ function whoJsonRow({peer, inactive, who, error}) {
     const row = {peer: peer.label};
     if (peer.expires_at !== undefined) row.expires_at = peer.expires_at;
     if (inactive) return {...row, error: inactive === 'expired' ? 'trust-expired' : 'trust-used-up'};
-    if (!who) return {...row, error: isRejected(error) ? 'rejected' : 'unavailable'};
+    if (!who) {
+        if (error instanceof LanClientError && error.mismatches.length > 0) {
+            return {...row, error: 'key-mismatch', mismatches: error.mismatches};
+        }
+        return {...row, error: isRejected(error) ? 'rejected' : 'unavailable'};
+    }
     return {
         ...row, ...who,
         entries: who.entries.map(entry => ({...entry, address: `${entry.address}@${peer.label}`}))
@@ -545,7 +563,7 @@ function whoJsonRow({peer, inactive, who, error}) {
 export async function lanWhoJson() {
     return (await queryRosters(listPeers(), Date.now())).map(whoJsonRow);
 }
-export async function printLanWho(ctx, only) {
+async function printLanWho(ctx, only) {
     const L = lanMessages(ctx.lang);
     let peers;
     try {
@@ -618,7 +636,7 @@ export async function cmdLan(ctx) {
             if (arg === undefined) ctx.fail(L.usage);
             return lanUnpair(ctx, arg);
         case "who":
-            return printLanWho(ctx, arg === undefined ? undefined : requirePeer(ctx, arg));
+            return printLanWho(ctx, arg === undefined ? undefined : requirePeer(ctx, arg, { allowExpired: true }));
         case "autostart":
             {
                 if (arg !== "on" && arg !== "off") ctx.fail(L.usage);

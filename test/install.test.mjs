@@ -262,7 +262,7 @@ function publicInstaller(t, version = tag) {
   const bin = join(s.root, 'bin');
   const audit = join(s.root, 'curl-urls');
   const releases = 'https://github.com/duofengkuanga/Room/releases';
-  const assetUrl = releases + '/download/' + version + '/' + s.asset;
+  const assetUrl = releases + '/download/' + version.replace(/\+/g, '%2B') + '/' + s.asset;
   mkdirSync(bin);
   writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 1\n', {mode:0o700});
   writeFileSync(join(bin, 'curl'), `#!/bin/sh

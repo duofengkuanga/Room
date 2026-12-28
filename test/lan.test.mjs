@@ -39,6 +39,9 @@ test('LaunchAgent distinguishes absent, matching and stale configuration from fi
 
   assert.equal(enableAutostart(plan), plan.path);
   assert.equal(autostartState(plan), 'on');
+  // Different shell PATH alone does not mark LaunchAgent stale
+  const otherPathPlan = autostartPlan('darwin', command, { PATH: '/custom/bin:/usr/bin' }, home);
+  assert.equal(autostartState(otherPathPlan), 'on');
   fs.writeFileSync(plan.path, plan.content + ' ');
   assert.equal(autostartState(plan), 'stale');
   assert.equal(disableAutostart(plan), true);

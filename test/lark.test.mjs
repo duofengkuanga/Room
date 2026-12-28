@@ -40,12 +40,16 @@ const cli = fileURLToPath(new URL('../bin/room.mjs', import.meta.url));
 function makeTempEnv(t) {
   const dir = mkdtempSync(join(tmpdir(), 'room-lark-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return stripHostSessionEnv(process.env, {
+  const clean = stripHostSessionEnv(process.env, {
     HOME: dir,
     ROOM_HOME: join(dir, '.room'),
     CODEX_HOME: join(dir, '.codex'),
     ROOM_SESSION: 'sample:worker'
   });
+  for (const key of ['ROOM_LARK_PROFILE', 'ROOM_LARK_CLI', 'ROOM_LARK_EXT', 'ROOM_LARK_ACK_EMOJI', 'ROOM_STANDALONE']) {
+    delete clean[key];
+  }
+  return clean;
 }
 
 test('pollOnce handles p2p auto-detection, dual-track main + thread fetch, routing priority, and self-skip', async t => {
@@ -466,10 +470,14 @@ test('unified room lark watch (permanent default, numeric hours, oc_id, --user),
   );
   assert.equal(watchPerm.permanent, true);
 
-  // 5. `room lark list --human` shows both message and chat watches, and `unwatch` removes oc_id too
+  // 5. `room lark list --human` shows both message and chat watches, `--json` returns `{ watches, chats }`, and `unwatch` removes oc_id too
   const listHuman = (await run(process.execPath, [cli, 'lark', 'list', '--human'], { env: cliEnv })).stdout;
   assert.match(listHuman, /om_watch_1[\s\S]*长期/);
   assert.match(listHuman, /oc_p2p_zhong[\s\S]*单聊 · 长期/);
+
+  const listJson = JSON.parse((await run(process.execPath, [cli, 'lark', 'list', '--json'], { env: cliEnv })).stdout);
+  assert.ok(listJson.watches.some((w) => w.id === 'om_watch_1'));
+  assert.ok(listJson.chats.some((c) => c.chat === 'oc_p2p_zhong'));
 
   const unwatchChat = JSON.parse((await run(process.execPath, [cli, 'lark', 'unwatch', 'oc_p2p_zhong', '--json'], { env: cliEnv })).stdout);
   assert.equal(unwatchChat.removed, true);
@@ -524,6 +532,7 @@ test('end-to-end room lark send, external fallback, serve --once wake, and party
     LARK_MODE: modeFile,
     LARK_EXT_LOG: extCalls
   };
+  t.after(() => run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv }).catch(() => {}));
 
   // Enroll target Room session first
   const receiver = new Room('sample:worker', cliEnv.ROOM_HOME);
@@ -543,9 +552,10 @@ test('end-to-end room lark send, external fallback, serve --once wake, and party
   await run(process.execPath, [cli, 'lark', 'send', '--to', 'sample:worker', '--', '--chat-id', 'oc_chat1', '--text', 'hi'], { env: cliEnv });
   await run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv }).catch(() => {});
 
-  const watches = JSON.parse((await run(process.execPath, [cli, 'lark', 'list', '--json'], { env: cliEnv })).stdout);
-  assert.equal(watches.length, 1);
-  assert.equal(watches[0].id, 'om_sent1');
+  const listed = JSON.parse((await run(process.execPath, [cli, 'lark', 'list', '--json'], { env: cliEnv })).stdout);
+  assert.equal(listed.watches.length, 1);
+  assert.equal(listed.watches[0].id, 'om_sent1');
+  assert.deepEqual(listed.chats, []);
 
   await run(process.execPath, [cli, 'lark', 'serve', '--once'], { env: cliEnv });
 
@@ -636,6 +646,7 @@ test('party list shows readable group title, session alias, mode tag, and auth s
     { mode: 0o700 }
   );
   const cliEnv = { ...env, ROOM_LARK_CLI: fakeCli };
+  t.after(() => run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv }).catch(() => {}));
 
   const target = new Room('sample:worker', cliEnv.ROOM_HOME);
   target.catalog.rename('roomtest');
@@ -710,6 +721,8 @@ test('per-profile isolation separates state.json, pollers, and pins --profile on
   );
 
   const cliEnv = { ...env, ROOM_LARK_CLI: fakeCli, ACTIVE_PROFILE: activeFile, CALLS_LOG: callsLog };
+  t.after(() => run(process.execPath, [cli, 'lark', '--profile', 'orgQL', 'stop'], { env: cliEnv }).catch(() => {}));
+  t.after(() => run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv }).catch(() => {}));
   const target = new Room('sample:worker', cliEnv.ROOM_HOME);
   target.catalog.rename('roomtest');
   target.close();
@@ -782,6 +795,7 @@ test('party send resolves +chat-members-list with progress prefix and uses --con
     { mode: 0o700 }
   );
   const cliEnv = { ...env, ROOM_LARK_CLI: fakeCli, SEND_CALLS: callsLog };
+  t.after(() => run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv }).catch(() => {}));
   const target = new Room('sample:worker', cliEnv.ROOM_HOME);
   target.close();
 
@@ -825,6 +839,7 @@ test('serve auto-reacts with OnIt emoji on delivered messages and respects ROOM_
     { mode: 0o700 }
   );
   const cliEnv = { ...env, ROOM_LARK_CLI: fakeCli, REACT_CALLS: callsLog };
+  t.after(() => run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv }).catch(() => {}));
   const target = new Room('sample:worker', cliEnv.ROOM_HOME);
   target.close();
 
@@ -843,6 +858,7 @@ test('serve auto-reacts with OnIt emoji on delivered messages and respects ROOM_
   const env2 = makeTempEnv(t);
   const callsLog2 = join(env2.HOME, 'react-calls-off.jsonl');
   const cliEnv2 = { ...env2, ROOM_LARK_CLI: fakeCli, REACT_CALLS: callsLog2, ROOM_LARK_ACK_EMOJI: 'off' };
+  t.after(() => run(process.execPath, [cli, 'lark', 'stop'], { env: cliEnv2 }).catch(() => {}));
   const target2 = new Room('sample:worker', cliEnv2.ROOM_HOME);
   target2.close();
   await run(process.execPath, [cli, 'lark', 'party', 'join', 'oc_r2', '--to', 'sample:worker', '--all', '--json'], { env: cliEnv2 });

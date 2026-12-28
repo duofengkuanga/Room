@@ -17,8 +17,8 @@ export { lanWhoJson as remoteRoster };
 
 export async function lanCommand(argv) {
   assertAllowedRuntime();
-  const lang = (process.env.ROOM_LANG || process.env.LANG || '').startsWith('zh') ? 'zh' : 'en';
-  if (argv.length === 1 && argv[0] === LAN_DAEMON_COMMAND) return runLanDaemon(version, lang);
+  const lang = (process.env.ROOM_LANG || process.env.LANG || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  if (argv.length === 1 && argv[0] === LAN_DAEMON_COMMAND) return runLanDaemon(version);
   const options = Object.fromEntries(['port', 'bind', 'name', 'label', 'addr', 'for'].map(k => [k, {type: 'string'}]));
   for (const k of ['no-discover', 'discover', 'code', 'forever', 'once', 'json', 'human', 'verbose', 'help']) options[k] = {type: 'boolean'};
   options.help.short = 'h';

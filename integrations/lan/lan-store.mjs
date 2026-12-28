@@ -8,10 +8,11 @@ import { acquireLock, atomicWriteJson, roomHome } from "../../lib/fs-store.mjs";
 import { processOwnsLease } from '../../lib/process-owner.mjs';
 export const PEER_LABEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const FINGERPRINT_RE = /^[a-z2-7]{52}$/;
-export const LAN_DEFAULT_PORT = 47890;
+const LAN_DEFAULT_PORT = 47890;
 export const PAIR_OFFER_TTL_MS = 10 * 60 * 1000;
-export const PAIR_MAX_FAILURES = 5;
-export const DEFAULT_PEER_TTL_MS = 8 * 60 * 60 * 1000;
+const PAIR_MAX_FAILURES = 5;
+const DEFAULT_PEER_TTL_MS = 8 * 60 * 60 * 1000;
+const PEER_LAST_SEEN_THROTTLE_MS = 60_000;
 export function lanDir(env = process.env) {
     return join(roomHome(env), "lan");
 }
@@ -97,7 +98,7 @@ export function loadOrCreateIdentity(env = process.env) {
         }
     }
 }
-export function defaultInstanceName() {
+function defaultInstanceName() {
     const base = hostname().split(".")[0].toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
     return sanitizePeerLabel(base) ?? "room";
 }
@@ -133,7 +134,7 @@ export function grantTerms(grant, now = Date.now()) {
         }
     };
 }
-export function isPeerGrant(value) {
+function isPeerGrant(value) {
     if (typeof value !== "object" || value === null) return false;
     const g = value;
     const ok = (v)=>v === null || Number.isInteger(v) && v > 0;
@@ -170,7 +171,7 @@ function savePeers(peers, env) {
         peers
     });
 }
-export function activePeers(env = process.env, now = Date.now()) {
+function activePeers(env = process.env, now = Date.now()) {
     return listPeers(env).filter((peer)=>peerActive(peer, now));
 }
 export function peerInactiveReason(peer, now = Date.now()) {
@@ -178,7 +179,7 @@ export function peerInactiveReason(peer, now = Date.now()) {
     if (peer.uses_left !== undefined && !(peer.uses_left > 0)) return 'used-up';
     return null;
 }
-export const PEER_EXPIRY_WARN_MS = 30 * 60 * 1000;
+const PEER_EXPIRY_WARN_MS = 30 * 60 * 1000;
 export function peerExpiringSoon(peer, now = Date.now()) {
     if (!peerActive(peer, now) || peer.expires_at === undefined) return false;
     return Date.parse(peer.expires_at) - now <= PEER_EXPIRY_WARN_MS;
@@ -242,17 +243,30 @@ export function trustPeer(input, env = process.env) {
     });
 }
 export function notePeerAddress(fp, addr, env = process.env) {
+    // Fast-path: avoid acquiring peers.lock + rewriting peers.json if addr is already primary and last_seen is recent.
+    try {
+        const current = listPeers(env).find((p)=>p.fingerprint === fp);
+        if (current && peerActive(current) && current.addrs[0] === addr) {
+            const seenAt = Date.parse(current.last_seen || '');
+            if (Number.isFinite(seenAt) && Date.now() - seenAt < PEER_LAST_SEEN_THROTTLE_MS) return;
+        }
+    } catch {}
     withLock("peers", env, ()=>{
         const peers = listPeers(env);
         const peer = peers.find((p)=>p.fingerprint === fp);
         if (peer === undefined || !peerActive(peer)) return;
+        const now = Date.now();
+        if (peer.addrs[0] === addr) {
+            const seenAt = Date.parse(peer.last_seen || '');
+            if (Number.isFinite(seenAt) && now - seenAt < PEER_LAST_SEEN_THROTTLE_MS) return;
+        }
         peer.addrs = [
             ...new Set([
                 addr,
                 ...peer.addrs
             ])
         ].slice(0, 4);
-        peer.last_seen = new Date().toISOString();
+        peer.last_seen = new Date(now).toISOString();
         savePeers(peers, env);
     });
 }
@@ -502,7 +516,7 @@ export function closePairOffer(id, env = process.env) {
         return offer;
     });
 }
-export function daemonStatePath(env = process.env) {
+function daemonStatePath(env = process.env) {
     return join(lanDir(env), "daemon.json");
 }
 export function daemonLogPath(env = process.env) {
@@ -519,7 +533,7 @@ export function clearDaemonState(pid, env = process.env) {
         unlinkSync(daemonStatePath(env));
     } catch  {}
 }
-export function readDaemonState(env = process.env) {
+function readDaemonState(env = process.env) {
     try {
         const raw = readPrivateJson(daemonStatePath(env));
         return raw !== null && Number.isInteger(raw.pid) && raw.pid > 1 ? raw : null;

@@ -66,7 +66,7 @@ function safeExecutable(candidate) {
   return candidate ? resolveHostBinary('agy', { override: candidate, returnRealpath: true }) : null;
 }
 
-export function resolveAgyBinary(preferred, env = process.env) {
+function resolveAgyBinary(preferred, env = process.env) {
   return resolveHostBinary('agy', {
     override: env?.ROOM_AGY_BIN || undefined,
     extraPaths: [preferred, env?.ANTIGRAVITY_AGENTAPI_EXE],
@@ -153,6 +153,17 @@ function probeLoopback(lsAddress, timeoutMs = PROBE_TIMEOUT_MS) {
   });
 }
 
+function pruneDeadEndpoint(key, deadLsAddress, home, env) {
+  try {
+    updateEndpoints(home, env, (current) => {
+      if (!Object.hasOwn(current, key)) return false;
+      if (deadLsAddress !== null && current[key]?.lsAddress !== deadLsAddress) return false;
+      delete current[key];
+      return true;
+    });
+  } catch {}
+}
+
 export async function discoverAntigravitySessions({ home, env = process.env } = {}) {
   if (!home) return [];
   const snapshot = readEndpoints(home);
@@ -160,15 +171,21 @@ export async function discoverAntigravitySessions({ home, env = process.env } = 
   if (!entries.length) return [];
 
   const stale = new Map();
+  const probeCache = new Map();
+  const probeCached = (lsAddress) => {
+    if (!probeCache.has(lsAddress)) probeCache.set(lsAddress, probeLoopback(lsAddress));
+    return probeCache.get(lsAddress);
+  };
   const probed = await Promise.all(
     entries.map(async ([key, entry]) => {
       if (!key.startsWith('antigravity:')) return null;
       const id = key.slice('antigravity:'.length).toLowerCase();
-      if (!UUID_RE.test(id) || !entry || typeof entry !== 'object') {
+      const hasToken = typeof entry?.csrfToken === 'string' && entry.csrfToken.trim() !== '';
+      if (!UUID_RE.test(id) || !entry || typeof entry !== 'object' || !hasToken) {
         stale.set(key, null);
         return null;
       }
-      const ok = await probeLoopback(entry.lsAddress);
+      const ok = await probeCached(entry.lsAddress);
       if (!ok) {
         stale.set(key, entry.lsAddress);
         return null;
@@ -262,7 +279,7 @@ export async function deliverAntigravity(message, options = {}) {
     const parsed = parseAgentApiJson(stdout);
     if (parsed?.error) {
       if (isConnectionRefusedError(parsed.error)) {
-        removeAntigravityEndpoint(key, home);
+        pruneDeadEndpoint(key, endpoint.lsAddress, home, env);
         return { delivery: 'unavailable', detail: 'Antigravity interactive window is offline.' };
       }
       return { delivery: 'unavailable', detail: singleLine(String(parsed.error)).slice(0, 200) };
@@ -277,12 +294,7 @@ export async function deliverAntigravity(message, options = {}) {
       return { delivery: 'unavailable', detail: 'agy CLI could not start.' };
     }
     if (isConnectionRefusedError(combined)) {
-      removeAntigravityEndpoint(key, home);
-      return { delivery: 'unavailable', detail: 'Antigravity interactive window is offline.' };
-    }
-    const parsed = parseAgentApiJson(error?.stdout);
-    if (parsed?.error && isConnectionRefusedError(parsed.error)) {
-      removeAntigravityEndpoint(key, home);
+      pruneDeadEndpoint(key, endpoint.lsAddress, home, env);
       return { delivery: 'unavailable', detail: 'Antigravity interactive window is offline.' };
     }
     return { delivery: 'unknown', detail: 'Antigravity agentapi outcome unknown; do not resend.' };
@@ -328,8 +340,11 @@ export async function createAntigravityConversation({ home, env = process.env, p
   candidates.sort((a, b) => Number(b.preferred) - Number(a.preferred) || (b.entry.updatedAt || 0) - (a.entry.updatedAt || 0));
 
   let chosen = null;
+  const probedAddrs = new Map();
   for (const item of candidates) {
-    if (await probeLoopback(item.entry.lsAddress)) {
+    const ls = item.entry.lsAddress;
+    if (!probedAddrs.has(ls)) probedAddrs.set(ls, await probeLoopback(ls));
+    if (probedAddrs.get(ls)) {
       chosen = item;
       break;
     }
@@ -434,7 +449,9 @@ function parseGlogTimestampMs(mm, dd, hh, min, sec, fallbackMs, filenameYear) {
   return Number.isFinite(candidate) ? candidate : null;
 }
 
-export function findRecentAntigravityExecutorError(sinceMs, env = process.env, nowMs = Date.now()) {
+const LOG_UUID_RE = /[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}/gi;
+
+function findRecentAntigravityExecutorError(sinceMs, env = process.env, nowMs = Date.now(), conversationId = null) {
   const logDir = join(agyCliHomeDir(env), 'log');
   let entries;
   try {
@@ -456,27 +473,39 @@ export function findRecentAntigravityExecutorError(sinceMs, env = process.env, n
   }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
+  const normConv = typeof conversationId === 'string' && UUID_RE.test(conversationId) ? conversationId.toLowerCase() : null;
   const lineRe = /^E(\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.\d+\s+\d+\s+[^\]]+\]\s+agent executor error:\s*(.+)$/;
-  let latest = null;
+  let exactMatch = null;
+  let unattributed = null;
   for (const file of files.slice(0, 3)) {
     const tail = readTailSafe(file.fullPath, 64 * 1024);
     if (!tail) continue;
     const lines = tail.split('\n');
     for (let i = lines.length - 1; i >= 0; i--) {
-      const match = lineRe.exec(lines[i].trim());
+      const trimmed = lines[i].trim();
+      const match = lineRe.exec(trimmed);
       if (!match) continue;
       const ts = parseGlogTimestampMs(match[1], match[2], match[3], match[4], match[5], file.mtimeMs, file.year);
       if (ts === null || ts < sinceMs - 1500 || ts > nowMs + 5000) continue;
-      if (!latest || ts > latest.timestamp) {
-        latest = { error: match[6].trim(), timestamp: ts };
+      const uuids = (trimmed.match(LOG_UUID_RE) || []).map((u) => u.toLowerCase());
+      if (normConv && uuids.length > 0) {
+        if (uuids.includes(normConv)) {
+          if (!exactMatch || ts > exactMatch.timestamp) exactMatch = { error: match[6].trim(), timestamp: ts };
+          break;
+        }
+        // Explicitly belongs to a different conversation; skip.
+        continue;
+      }
+      if (!unattributed || ts > unattributed.timestamp) {
+        unattributed = { error: match[6].trim(), timestamp: ts };
       }
       break;
     }
   }
-  return latest;
+  return exactMatch || unattributed;
 }
 
-export function inspectAntigravityTranscriptDemand(conversationId, demandId, env = process.env) {
+function inspectAntigravityTranscriptDemand(conversationId, demandId, env = process.env) {
   const id = String(conversationId ?? '').trim().toLowerCase();
   const needle = String(demandId ?? '').trim();
   if (!UUID_RE.test(id) || !needle) return { found: false, hasModelStepAfter: false };
@@ -494,7 +523,7 @@ export function inspectAntigravityTranscriptDemand(conversationId, demandId, env
       const obj = JSON.parse(trimmed);
       const idx = parsed.length;
       parsed.push(obj);
-      if (typeof obj.content === 'string' && obj.content.includes(needle)) {
+      if (obj?.source !== 'MODEL' && typeof obj.content === 'string' && obj.content.includes(needle)) {
         anchor = idx;
       }
     } catch {}
@@ -508,7 +537,7 @@ export function inspectAntigravityTranscriptDemand(conversationId, demandId, env
   return { found: true, hasModelStepAfter: false };
 }
 
-export async function getAntigravityConversationState(address, { home, timeoutMs = 1500 } = {}) {
+async function getAntigravityConversationState(address, { home, timeoutMs = 1500 } = {}) {
   if (!home || typeof address !== 'string' || !address.startsWith('antigravity:')) return null;
   const id = address.slice('antigravity:'.length).toLowerCase();
   if (!UUID_RE.test(id)) return null;
@@ -536,12 +565,17 @@ export async function inspectAntigravityTurnOutcome(address, demand, { home, env
   if (!convState || convState.runState !== 'RUN_STATE_IDLE') return null;
   if (convState.updateTime !== null && now - convState.updateTime < 1500) return null;
 
-  const recentError = findRecentAntigravityExecutorError(demand.at, env, now);
+  const transcript = inspectAntigravityTranscriptDemand(convState.id, demand.id, env);
+  if (transcript.found && transcript.hasModelStepAfter) {
+    // The model already produced steps after this demand; do not attribute an unrelated global executor error.
+    return null;
+  }
+
+  const recentError = findRecentAntigravityExecutorError(demand.at, env, now, convState.id);
   if (recentError?.error) {
     return { status: 'error', error: recentError.error, completedAt: recentError.timestamp };
   }
 
-  const transcript = inspectAntigravityTranscriptDemand(convState.id, demand.id, env);
   if (transcript.found && !transcript.hasModelStepAfter && now - demand.at >= Math.max(graceMs, 8000)) {
     return {
       status: 'error',

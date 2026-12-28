@@ -27,7 +27,7 @@ function isGrokProcess(pid) {
 
 export function findGrokLeaders(env = process.env) {
   if (!isSupportedPlatform()) return [];
-  const root = env.GROK_HOME || join(homedir(), '.grok');
+  const root = env.GROK_HOME || join(env.HOME || homedir(), '.grok');
   const paths = new Set();
   try {
     if (owned(root, 'dir')) for (const name of readdirSync(root)) {
@@ -143,7 +143,7 @@ class Leader {
     const reply = await this.call('session/prompt',{sessionId,prompt:[{type:'text',text}],
       _meta:{promptId,clientIdentifier:'room',sendNow:false}},rpc => {
       const p = rpc.params;
-      if (!['x.ai/queue/changed','_x.ai/queue/changed'].includes(rpc.method) || p?.sessionId !== sessionId) return;
+      if (!['x.ai/queue/changed','_x.ai/queue/changed'].includes(rpc.method) || p?.sessionId?.toLowerCase() !== sessionId) return;
       if (p.runningPromptId === promptId) return {delivery:'submitted'};
       if (Array.isArray(p.entries) && p.entries.some(e => e?.id === promptId)) return {delivery:'queued'};
     });
@@ -187,6 +187,7 @@ export async function listGrokSessions(options = {}) {
 }
 
 export async function deliverGrok(message, options = {}) {
+  if (!message?.recipient?.startsWith('grok:')) return {delivery:'unavailable',detail:'Invalid Grok session address.'};
   const id = message.recipient.slice('grok:'.length).toLowerCase();
   if (!UUID.test(id)) return {delivery:'unavailable',detail:'Grok requires a full session UUID.'};
   if (message.sender === message.recipient) return {delivery:'skipped',detail:'Skipped self-wake.'};

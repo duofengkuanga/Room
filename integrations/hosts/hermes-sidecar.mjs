@@ -18,7 +18,7 @@ const timer = setInterval(() => {
   if (!writable) return;
   try {
     for (const [id, session] of sessions) {
-      if (session.pending) continue;
+      if (session.pending || !session.room.hasPending()) continue;
       const message = session.room.take();
       if (!message) continue;
       session.pending = message.id;
@@ -54,6 +54,7 @@ function forget(id) {
 process.stdout.on('drain', () => { writable = true; });
 process.stdout.on('error', fail);
 input.on('line', line => {
+  if (failed) return;
   try {
     const { op, id, message, queued } = JSON.parse(line);
     if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9:_-]{0,255}$/.test(id)) throw new Error('Invalid session ID.');
@@ -77,6 +78,8 @@ input.on('line', line => {
 });
 input.on('close', () => {
   clearInterval(timer);
-  for (const id of sessions.keys()) forget(id);
+  for (const id of [...sessions.keys()]) {
+    try { forget(id); } catch {}
+  }
   process.stdin.destroy();
 });

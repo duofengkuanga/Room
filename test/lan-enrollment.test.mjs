@@ -35,16 +35,16 @@ test('paired LAN access requires local enrollment, independently of old peers an
     const request = { op:'dm-quiet', from:'sample:sender', id:'lan-probe', body:'local fixture' };
     const consume = () => { uses++; return true; };
     for (const to of [observed, grok]) {
-      assert.deepEqual(await handleLanDm({ ...request, to }, peer, 'en', env, consume), {ok:false, error:'not-found'});
+      assert.deepEqual(await handleLanDm({ ...request, to }, peer, env, consume), {ok:false, error:'not-found'});
     }
     for (const from of ['claude-code:sender', 'lan:sample:surrogate@' + 'b'.repeat(52)]) {
-      assert.deepEqual(await handleLanDm({ ...request, from, to:local.session }, peer, 'en', env, consume), {ok:false,error:'bad-address'});
+      assert.deepEqual(await handleLanDm({ ...request, from, to:local.session }, peer, env, consume), {ok:false,error:'bad-address'});
     }
-    assert.deepEqual(await handleLanDm({ ...request, reply_to:'absent', to:local.session }, peer,'en',env,consume),
+    assert.deepEqual(await handleLanDm({ ...request, reply_to:'absent', to:local.session }, peer, env, consume),
       {ok:false,error:'bad-reply-route'});
     assert.equal(uses, 0);
     assert.equal(db.prepare('SELECT count(*) n FROM messages').get().n, 0);
-    assert.ok((await handleLanDm({ ...request, to:local.session }, peer, 'en', env, consume)).ok);
+    assert.ok((await handleLanDm({ ...request, to:local.session }, peer, env, consume)).ok);
     assert.equal(uses, 1);
     assert.equal(local.inbox()[0].sender, 'lan:sample:sender@' + peer.fingerprint);
     assert.deepEqual(local.enrolledSessions(), [local.session]);
@@ -54,7 +54,7 @@ test('paired LAN access requires local enrollment, independently of old peers an
       await send.apply(this,args);
       throw new Error('Fixture failed between commit and acknowledgement.');
     });
-    const saved = await handleLanDm({ ...request,id:'ack-failure',to:local.session }, peer,'en',env,consume);
+    const saved = await handleLanDm({ ...request,id:'ack-failure',to:local.session }, peer, env, consume);
     assert.equal(saved.delivery,'skipped');
     assert.equal(saved.seq,2);
     assert.ok(saved.channel.startsWith('dm-'));
@@ -72,7 +72,7 @@ test('LAN admission requires the registered UUID spelling before consuming a gra
   const peer = {fingerprint:'a'.repeat(52)};
   let uses = 0;
   const deliver = to => handleLanDm({op:'dm-quiet', id:'legacy-uuid', from:'test:sender',
-    to, body:'legacy UUID'}, peer, 'en', {ROOM_HOME:home}, () => { uses++; return true; });
+    to, body:'legacy UUID'}, peer, {ROOM_HOME:home}, () => { uses++; return true; });
   assert.deepEqual(await deliver(stored.toLowerCase()), {ok:false, error:'not-found'});
   assert.equal(uses, 0);
   const result = await deliver(stored);
@@ -94,7 +94,7 @@ test('finite LAN grants charge durable new messages and refund a confirmed rollb
     return replay ? Boolean(findPeerByFingerprint(peer.fingerprint, env)) : consumePeerUse(peer.fingerprint, env, true);
   };
   const send = (id, body='hello') => handleLanDm({op:'dm-quiet', id, body, from:'worker:origin',
-    to:target.session}, peer, 'en', env, admit);
+    to:target.session}, peer, env, admit);
   const remaining = () => findPeer(peer.fingerprint, env).uses_left;
   target.catalog.db.exec(`
     CREATE TABLE commit_check (peer TEXT REFERENCES peers(address) DEFERRABLE INITIALLY DEFERRED);

@@ -103,7 +103,10 @@ test('agy background worker strips outer host session env and caps failing repli
 
 test('flushDeferred handles unknown outcomes gracefully and caps coalesced preview length', async t => {
   const home = mkdtempSync(join(tmpdir(), 'room-resilience-defer-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => {
+    unregisterDeliveryAdapter('codex-defer-probe');
+    rmSync(home, { recursive: true, force: true });
+  });
 
   const prevThread = process.env.CODEX_THREAD_ID;
   const thread = 'aaaaaaaa-1111-4222-8333-444444444444';
@@ -115,26 +118,30 @@ test('flushDeferred handles unknown outcomes gracefully and caps coalesced previ
 
   const sender = new Room('sample:sender', home);
   const receiver = new Room('codex:' + thread, home);
+  let deliveredBody = null;
+  registerDeliveryAdapter('codex-defer-probe', {
+    match: recipient => recipient === receiver.session,
+    async deliver(message) {
+      deliveredBody = message.body;
+      throw new Error('simulated deferred transport timeout');
+    }
+  });
   try {
     await receiver.catalog.activity('busy', home);
-    const ids = [];
     for (let i = 1; i <= 25; i++) {
       const msg = await sender.send(receiver.session, `Task ${i}: ` + '😀'.repeat(150), `defer-${i}`, { noWake: true });
       sender.catalog.db.prepare("UPDATE messages SET delivery='deferred' WHERE id=?").run(msg.id);
-      ids.push(msg.id);
     }
-    // Point codex binary to non-existent path so deliverCodex returns unavailable without crashing flushDeferred.
-    const prevCodex = process.env.ROOM_CODEX_BIN;
-    process.env.ROOM_CODEX_BIN = join(home, 'missing-codex');
-    t.after(() => {
-      if (prevCodex === undefined) delete process.env.ROOM_CODEX_BIN;
-      else process.env.ROOM_CODEX_BIN = prevCodex;
-    });
 
     await receiver.catalog.flushDeferred(receiver.session);
+    assert.ok(deliveredBody, 'expected coalesced message to be dispatched');
+    assert.match(deliveredBody, /^25 unread Room messages\./);
+    assert.match(deliveredBody, /\.\.\. and 5 more$/);
+    const previewLines = deliveredBody.split('\n').filter(line => line.startsWith('#'));
+    assert.equal(previewLines.length, 20);
     const rows = receiver.inbox();
     assert.equal(rows.length, 25);
-    assert.ok(rows.every(r => r.delivery === 'unavailable'));
+    assert.ok(rows.every(r => r.delivery === 'unknown'));
   } finally {
     sender.close();
     receiver.close();

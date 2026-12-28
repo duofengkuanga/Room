@@ -23,7 +23,7 @@ export function lanWhoEntries(env) {
 }
 
 // The authenticated fingerprint comes from the handshake. The sender cannot choose its local namespace.
-export async function handleLanDm(req, peer, _lang, env, admit) {
+export async function handleLanDm(req, peer, env, admit) {
   let to, from;
   try {
     to = localEndpoint(req.to);
@@ -35,16 +35,26 @@ export async function handleLanDm(req, peer, _lang, env, admit) {
     return { ok: false, error: 'bad-request' };
   }
   const origin = 'lan:' + from + '@' + peer.fingerprint;
-  const registry = new Room(null, roomHome(env));
+  let registry;
   try {
+    registry = new Room(null, roomHome(env));
     if (!registry.enrolledSessions().includes(to)) return { ok: false, error: 'not-found' };
     if (req.reply_to != null && !registry.hasMessageRoute(req.reply_to, to, origin)) {
       return { ok: false, error: 'bad-reply-route' };
     }
-  } finally { registry.close(); }
-  const sender = new Room(origin, roomHome(env));
+  } catch {
+    return { ok: false, error: 'not-stored' };
+  } finally { registry?.close(); }
+  let sender;
+  try {
+    sender = new Room(origin, roomHome(env));
+  } catch {
+    return { ok: false, error: 'not-stored' };
+  }
   let denial;
+  let reachedCommit = false;
   function authorizeStore(replay) {
+    reachedCommit = true;
     const grant = admit(replay);
     if (grant !== true && typeof grant !== 'function') {
       denial = grant === 'quota-exceeded' ? grant : 'unpaired';
@@ -65,7 +75,8 @@ export async function handleLanDm(req, peer, _lang, env, admit) {
     }
     return { ok: true, id: message.id, delivery: message.delivery, channel: message.channel, seq: message.seq };
   } catch {
-    if (denial) return {ok:false, error:denial};
+    if (denial) return { ok: false, error: denial };
+    if (!reachedCommit) return { ok: false, error: 'not-stored' };
     // Admission and host delivery are separate. Report a matching durable commit even if the
     // dispatch failed before the normal receipt could be returned.
     try {

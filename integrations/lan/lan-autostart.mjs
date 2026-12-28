@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { atomicWriteFile, ROOM_HOME_ENV } from "../../lib/fs-store.mjs";
 import { LAN_DAEMON_COMMAND } from "./lan-daemon.mjs";
-export const AUTOSTART_LABEL = "com.duofengkuanga.room.lan";
+const AUTOSTART_LABEL = "com.duofengkuanga.room.lan";
 function xmlEscape(value) {
     return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
@@ -37,7 +37,6 @@ ${envBlock}  <key>RunAtLoad</key>
 </plist>
 `;
     return {
-        kind: "file",
         path: join(home, "Library", "LaunchAgents", `${AUTOSTART_LABEL}.plist`),
         content
     };
@@ -57,9 +56,16 @@ export function disableAutostart(plan) {
         throw error;
     }
 }
+function normalizeAutostartPlist(content) {
+    return String(content)
+        .replace(/\n?[ \t]*<key>PATH<\/key>\n?[ \t]*<string>[\s\S]*?<\/string>/, '')
+        .replace(/\n?[ \t]*<key>EnvironmentVariables<\/key>\n?[ \t]*<dict>\s*<\/dict>/, '');
+}
 export function autostartState(plan) {
     try {
-        return readFileSync(plan.path, 'utf8') === plan.content ? 'on' : 'stale';
+        const existing = readFileSync(plan.path, 'utf8');
+        if (existing === plan.content) return 'on';
+        return normalizeAutostartPlist(existing) === normalizeAutostartPlist(plan.content) ? 'on' : 'stale';
     } catch (error) {
         if (error.code === 'ENOENT') return 'off';
         throw error;

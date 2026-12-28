@@ -10,6 +10,12 @@ const help = [
 ].join('\n');
 
 export async function sendDirect(room, to, text, id, { noWake, local } = {}) {
+  if (typeof to === 'string' && to.startsWith('surface:')) {
+    const { resolveCmuxTarget } = await import('./hosts/cmux.mjs');
+    const resolved = resolveCmuxTarget(to);
+    if (!resolved) throw new Error('Unregistered cmux surface.');
+    to = resolved;
+  }
   if (to.includes('@') && !to.startsWith('lan:') && !local) {
     return (await import('./lan/index.mjs')).remoteDm(room, to, text, { id, noWake });
   }
@@ -17,15 +23,16 @@ export async function sendDirect(room, to, text, id, { noWake, local } = {}) {
 }
 
 export async function runRoomSlash(room, args = '') {
-  const input = args.trimStart();
+  const input = String(args ?? '').trimStart();
   const [, verb = '', rest = ''] = /^(\S+)(?:\s+([\s\S]*))?$/.exec(input) ?? [];
   if (verb === 'ask' && !rest) throw new Error('/room ask <任务>');
   if (verb === 'ask' || /^\p{Script=Han}/u.test(input)) {
     return { prompt: '请使用 Room 技能和当前 Pi 会话的 Room 工具处理我的请求。\n\n' + (verb === 'ask' ? rest : input) };
   }
   if (!input || (!rest && ['who', 'help'].includes(verb))) {
-    const peers = (await room.catalog.discover()).filter(p => !p.self).map(p => p.name ? p.name + ' · ' + p.address : p.address);
-    const lines = ['本会话 ' + room.session, '已登记的同行', ...(peers.length ? peers : ['暂无'])];
+    const peers = (await room.catalog.discover()).filter(p => !p.self)
+      .map(p => p.name ? singleLine(p.name) + ' · ' + singleLine(p.address) : singleLine(p.address));
+    const lines = ['本会话 ' + singleLine(room.session), '已登记的同行', ...(peers.length ? peers : ['暂无'])];
     if (verb !== 'who') lines.push('', help);
     return { text: lines.join('\n') };
   }
@@ -40,5 +47,5 @@ export async function runRoomSlash(room, args = '') {
   const message = verb === 'dm' ? await sendDirect(room, target, fields[3]) : await room.reply(target, fields[3]);
   const status = message.wake ?? message.delivery;
   const level = ['unknown', 'unavailable', 'failed'].includes(status) ? 'warning' : 'info';
-  return { text: [message.id, status, message.detail].filter(Boolean).join(' · '), level };
+  return { text: [singleLine(message.id), singleLine(status), message.detail ? singleLine(message.detail) : ''].filter(Boolean).join(' · '), level };
 }

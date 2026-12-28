@@ -1,6 +1,6 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
 import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, sign, timingSafeEqual, verify } from "node:crypto";
-export const LAN_PROTO = "room-lan/1";
+const LAN_PROTO = "room-lan/1";
 const KEY_BYTES = 32;
 const NONCE_BYTES = 16;
 const SIG_BYTES = 64;
@@ -30,10 +30,10 @@ export function base32(bytes) {
     return out;
 }
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-export function crockfordEncode(bytes) {
+function crockfordEncode(bytes) {
     return base32(bytes).split("").map((ch)=>CROCKFORD[B32.indexOf(ch)]).join("");
 }
-export function crockfordDecode(text) {
+function crockfordDecode(text) {
     const cleaned = text.toUpperCase().replace(/[\s-]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
     let buffer = 0;
     let bits = 0;
@@ -64,13 +64,13 @@ export function fromB64(value, bytes, field) {
     }
     return out;
 }
-export function rawEd25519Public(key) {
+function rawEd25519Public(key) {
     const jwk = key.export({
         format: "jwk"
     });
     return Buffer.from(jwk.x ?? "", "base64url");
 }
-export function ed25519PublicFromRaw(raw) {
+function ed25519PublicFromRaw(raw) {
     if (raw.length !== KEY_BYTES) throw new LanProtocolError("bad-frame", "bad ed25519 key length");
     return createPublicKey({
         key: {
@@ -129,7 +129,7 @@ export function identityFromPkcs8(pkcs8) {
         fingerprint: fingerprintOf(raw)
     };
 }
-export const PAIR_FP_PREFIX_BYTES = 8;
+const PAIR_FP_PREFIX_BYTES = 8;
 export const PAIR_TOKEN_BYTES = 7;
 export function encodePairingCode(fpDigest, token) {
     const raw = Buffer.concat([

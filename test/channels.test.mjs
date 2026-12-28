@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from '../lib/sqlite.mjs';
 import test from 'node:test';
 import { Room } from '../lib/room.mjs';
 import { Channels, dmChannel, batchBody } from '../lib/channels.mjs';

@@ -15,12 +15,13 @@ export class LanClientError extends Error {
     }
 }
 async function tryConnect(addrs, identity, expect, env, mismatches) {
+    const listenPort = liveDaemonState(env)?.port ?? null;
     for (const addr of addrs){
         const parsed = parseHostPort(addr);
         if (parsed === null) continue;
         try {
             const conn = await connectSecure(parsed, identity, expect, {
-                listenPort: liveDaemonState(env)?.port ?? null
+                listenPort
             });
             return {
                 conn,
@@ -101,10 +102,17 @@ export async function pairWithCode(code, identity, options, env = process.env) {
         hit.conn.channel.destroy();
         throw new LanClientError("self", "that pairing code belongs to this machine");
     }
+    let name;
+    try {
+        name = loadLanConfig(env).name;
+    } catch (error) {
+        hit.conn.channel.destroy();
+        throw error;
+    }
     const reply = await request(hit.conn, {
         op: "pair",
         token: decoded.token.toString("base64"),
-        name: loadLanConfig(env).name
+        name
     }, LAN_REQUEST_TIMEOUT_MS);
     if (reply.ok !== true) throw new LanClientError(String(reply.error ?? "failed"), `pairing refused: ${String(reply.error)}`);
     return savePairedPeer(hit, reply, options.label, env);
@@ -159,10 +167,17 @@ export async function pairByRequest(target, identity, options, env = process.env
     if (hit === null) {
         throw new LanClientError(mismatches.length > 0 ? "key-mismatch" : "not-found", "could not reach the machine that sent the pairing text", mismatches);
     }
-    options.onSas?.(hit.conn.sas, cleanText(hit.conn.serverName, 64));
+    let name;
+    try {
+        options.onSas?.(hit.conn.sas, cleanText(hit.conn.serverName, 64));
+        name = loadLanConfig(env).name;
+    } catch (error) {
+        hit.conn.channel.destroy();
+        throw error;
+    }
     const reply = await request(hit.conn, {
         op: "pair-request",
-        name: loadLanConfig(env).name
+        name
     }, PAIR_REQUEST_WAIT_MS + 15_000);
     if (reply.ok !== true) {
         const code = typeof reply.error === "string" && /^[a-z-]{1,32}$/.test(reply.error) ? reply.error : "failed";
@@ -192,13 +207,14 @@ export async function remoteWho(peer, identity, env = process.env) {
     const visible = reply.entries.slice(0, 200);
     for (const raw of visible){
         const e = raw;
-        if (!raw || typeof raw !== "object" || typeof e.address !== "string" || e.address.startsWith("lan:")) continue;
+        if (!raw || typeof raw !== "object" || typeof e.address !== "string") continue;
         let address;
         try {
             address = roomAddress(e.address);
         } catch  {
             continue;
         }
+        if (address.startsWith("lan:")) continue;
         const kind = address.split(":", 1)[0];
         const status = clean(e.status, 16);
         const label = typeof e.label === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(e.label) ? e.label : undefined;

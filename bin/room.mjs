@@ -100,26 +100,32 @@ async function main() {
   if (raw[0] === '--version') raw[0] = 'version';
   assertAllowedRuntime();
   if (raw[0] === '_hermes-mailbox') {
+    requireRoomRuntime();
     await import('../integrations/hosts/hermes-sidecar.mjs');
     return;
   }
   if (raw[0] === 'lan') {
+    requireRoomRuntime();
     const { lanCommand } = await import('../integrations/lan/index.mjs');
     return lanCommand(raw.slice(1));
   }
   if (raw[0] === 'gate') {
+    requireRoomRuntime();
     const { gateCommand } = await import('../lib/gate.mjs');
     return gateCommand(raw.slice(1));
   }
   if (raw[0] === 'lark') {
+    requireRoomRuntime();
     const { larkCommand } = await import('../integrations/lark/index.mjs');
     return larkCommand(raw.slice(1));
   }
   if (raw[0] === 'agy') {
+    requireRoomRuntime();
     const { agyCommand } = await import('../integrations/hosts/agy.mjs');
     return agyCommand(raw.slice(1), true);
   }
   if (raw[0] === 'cmux') {
+    requireRoomRuntime();
     const { cmuxCommand } = await import('../integrations/hosts/cmux.mjs');
     return cmuxCommand(raw.slice(1), true);
   }

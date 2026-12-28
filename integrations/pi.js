@@ -37,6 +37,7 @@ export default function roomExtension(pi) {
     }
     const drain = () => {
       try {
+        if (!room.hasPending()) return;
         const message = room.take();
         if (!message) return;
         pi.sendMessage(
@@ -56,12 +57,12 @@ export default function roomExtension(pi) {
     const timer = setInterval(drain, 750);
     timer.unref();
     stopReceiver = async () => {
+      stopReceiver = undefined;
       clearInterval(timer);
       try {
         await room.catalog.activity('offline', ctx.cwd, process.pid);
       } finally {
         room.close();
-        stopReceiver = undefined;
       }
     };
   });
@@ -74,7 +75,7 @@ export default function roomExtension(pi) {
       const room = openSession(ctx);
       try {
         let evidence;
-        if (status === 'idle' && Array.isArray(eventData.messages)) {
+        if (status === 'idle' && Array.isArray(eventData?.messages)) {
           const turns = eventData.messages;
           const source = turns.findLastIndex((m) => m.role === 'user' || m.role === 'custom');
           const last = turns.at(-1);

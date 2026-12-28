@@ -7,15 +7,15 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from '../lib/sqlite.mjs';
+import { stripHostSessionEnv } from '../lib/identity.mjs';
 import { Room } from '../lib/room.mjs';
 
 const bin = fileURLToPath(new URL('../bin/room.mjs', import.meta.url));
 function sandbox(t) {
   const dir = mkdtempSync(join(tmpdir(), 'room-cli-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const env = {
-    ...process.env,
+  const env = stripHostSessionEnv(process.env, {
     HOME: dir,
     XDG_CONFIG_HOME: join(dir, '.config'),
     ROOM_HOME: join(dir, 'room'),
@@ -23,14 +23,8 @@ function sandbox(t) {
     GROK_HOME: join(dir, 'grok'),
     GROK_LEADER_SOCKET: '',
     PI_CODING_AGENT_DIR: join(dir, 'pi'),
-    OPENCODE_CONFIG_DIR: join(dir, 'oc'),
-    CODEX_THREAD_ID: '',
-    PI_SESSION_ID: '',
-    GROK_SESSION_ID: '',
-    HERMES_SESSION_ID: '',
-    ANTIGRAVITY_CONVERSATION_ID: '',
-    ROOM_VIA: ''
-  };
+    OPENCODE_CONFIG_DIR: join(dir, 'oc')
+  });
   const call = (session, ...args) =>
     JSON.parse(
       execFileSync(process.execPath, [bin, ...args], {

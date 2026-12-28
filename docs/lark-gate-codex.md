@@ -11,13 +11,13 @@
 
 ## 已实现底座与阶段一（Codex Hooks）
 
-- 存储、离机开关、探活与双宿主钩子：[lib/gate.mjs](../lib/gate.mjs)（`room gate install codex` / `uninstall codex` / `hook codex` / `away on|off|status`）
+- 存储、离机开关、模式切换、探活与双宿主钩子：[lib/gate.mjs](../lib/gate.mjs)（`room gate install codex` / `uninstall codex` / `hook codex` / `away on|off|status` / `mode questions|all`）
 - 飞书 Bot 长连接、`/away` 远程开关与单张聚合待办卡：[integrations/lark/hub.mjs](../integrations/lark/hub.mjs)
 - 统一单进程守护（HTTP 轮询 + WS 长连接）：[integrations/lark/lark-cli.mjs](../integrations/lark/lark-cli.mjs)
 
 ### 钩子挂载点（`$CODEX_HOME/hooks.json` 或 `.codex/hooks.json`）
 
-- **`PermissionRequest`**（`matcher: ".*"`）：拦截 Codex 需人工审批的命令执行、`apply_patch` 文件修改与 MCP 工具，输出标准 `hookSpecificOutput.decision`（`allow` / `deny` + 替代说明），超时或不可达时静默退回终端。
+- **`PermissionRequest`**（`matcher: ".*"`）：拦截 Codex 需人工审批的命令执行、`apply_patch` 文件修改与 MCP 工具；默认 `mode = questions` 时自动放行（仅提问与拍板走飞书待办卡），执行 `room gate mode all`（或设置 `ROOM_GATE_MODE=all`）后将权限审批写入飞书待办卡并输出标准 `hookSpecificOutput.decision`（`allow` / `deny` + 替代说明），超时或不可达时静默退回终端。
 - **`PreToolUse`**（`matcher: "request_user_input|ask_user_question"`）：将原生提问与选项渲染为飞书卡片按钮，支持点选或引用回复自定义文本。
 - **`Stop`**：本轮回答结束时校验当前回合是否对应未回复的飞书 Bot 需求（通过 transcript/rollout 精确核对消息 ID，绝不串台），若模型因沙盒受限未运行 `room reply`，由宿主在沙盒外代为回写 Room 以便秒级转发回飞书。
 - `room gate install codex` 复用 `safeUpdateJsonFile(..., { backup: true })` 写入，完整保留已有 `PostToolUse`（如 `room lark hook`）与用户自定义钩子，严禁写入任何 Claude Code 目录。

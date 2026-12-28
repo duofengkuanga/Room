@@ -11,7 +11,7 @@ Install Room on an Apple Silicon Mac from a verified GitHub release.
   default or the saved selection. --binary-only leaves chat settings untouched.
   --with-skills explicitly enables chat setup. The default directory is ~/.local/bin.
   --replace allows replacement of a different existing room binary.
-  ROOM_INSTALL_DIR, ROOM_VERSION, ROOM_INSTALL_SKILLS=0|1 are also supported.
+  ROOM_INSTALL_DIR, ROOM_VERSION, ROOM_ASSET_DIR, ROOM_INSTALL_SKILLS=0|1 are also supported.
   For an offline release use --asset-dir DIR --version TAG. Place the asset
   and its .sha256 in DIR/TAG/.
 USAGE
@@ -47,6 +47,9 @@ while [ "$#" -gt 0 ]; do
 done
 if [ -z "$destination" ]; then destination="$HOME/.local/bin"; fi
 case "$destination" in /*) ;; *) fail 'install directory must be an absolute path' ;; esac
+while [ "$destination" != / ] && [ "${destination%/}" != "$destination" ]; do
+  destination=${destination%/}
+done
 case "$skills" in 0|1) ;; *) fail 'ROOM_INSTALL_SKILLS must be 0 or 1' ;; esac
 case "$skills_option" in --with-skills) skills=1 ;; --binary-only) skills=0 ;; esac
 normalize_agents() {
@@ -79,10 +82,19 @@ valid_tag() {
   printf '%s\n' "$1" | LC_ALL=C grep -Eq "^v$number[.]$number[.]$number(-$pre([.]$pre)*)?([+]$build([.]$build)*)?$" &&
     [ "$(printf '%s' "$1" | wc -l | tr -d ' ')" = 0 ]
 }
+urlencode_tag() {
+  printf '%s' "$1" | sed 's/+/%2B/g'
+}
 if [ -n "$version" ]; then
   version="v${version#v}"
   valid_tag "$version" || fail 'invalid release tag'
-  selector="tags/$version"
+  if [ "$skills" = 1 ]; then
+    case "$version" in
+      v0.0.*|v0.1.[012]|v0.1.[012][-+]*)
+        fail "Room $version predates agent selection; use its tagged install.sh or --binary-only" ;;
+    esac
+  fi
+  selector="tags/$(urlencode_tag "$version")"
 else
   selector=latest
 fi
@@ -94,23 +106,7 @@ stage_dir=
 cleanup() { [ -z "$stage_dir" ] || rm -rf "$stage_dir"; rm -rf "$tmp"; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-if [ -n "$asset_dir" ]; then
-  [ -n "$version" ] || fail 'offline installation requires a version'
-  cp "$asset_dir/$version/$asset" "$tmp/room" || fail 'offline asset missing'
-  expected=$(awk 'NR==1 {print tolower($1)}' "$asset_dir/$version/$asset.sha256") || fail 'offline checksum missing'
-elif command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1; then
-  api="repos/$repo/releases"
-  metadata=$(gh api --hostname github.com "$api/$selector" --jq ". as \$r | .assets[] | select(.name==\"$asset\") | [\$r.tag_name,(.id|tostring),.digest] | @tsv") || fail 'could not read GitHub release'
-  IFS="$(printf '\t')" read -r tag asset_id digest <<META
-$metadata
-META
-  valid_tag "$tag" || fail 'release or platform asset not found'
-  case "$asset_id" in ''|*[!0-9]*) fail 'invalid release asset ID' ;; esac
-  [ -z "$version" ] || [ "$version" = "$tag" ] || fail 'release tag mismatch'
-  gh api --hostname github.com -H 'Accept: application/octet-stream' "$api/assets/$asset_id" > "$tmp/room" || fail 'asset download failed'
-  version=$tag
-  case "$digest" in sha256:*) expected=${digest#sha256:} ;; *) fail 'GitHub release has no SHA-256 digest' ;; esac
-else
+download_public() {
   releases="https://github.com/$repo/releases"
   if [ -z "$version" ]; then
     redirect=$(curl -qfsSI --proto '=https' -o /dev/null -w '%{redirect_url}' "$releases/latest") || fail 'could not locate latest release'
@@ -121,10 +117,36 @@ else
     version=$(printf '%s' "$version" | sed 's/%2[Bb]/+/g')
     valid_tag "$version" || fail 'invalid release tag in redirect'
   fi
-  url="$releases/download/$version/$asset"
+  url="$releases/download/$(urlencode_tag "$version")/$asset"
   curl -qfsSL --proto '=https' --proto-redir '=https' -o "$tmp/room.sha256" "$url.sha256" || fail 'release checksum unavailable'
   expected=$(awk -v asset="$asset" 'NR != 1 || NF != 2 || $2 != asset { exit 1 } { print tolower($1) }' "$tmp/room.sha256") || fail 'invalid release checksum file'
   curl -qfsSL --proto '=https' --proto-redir '=https' -o "$tmp/room" "$url" || fail 'asset download failed'
+}
+if [ -n "$asset_dir" ]; then
+  [ -n "$version" ] || fail 'offline installation requires a version'
+  cp "$asset_dir/$version/$asset" "$tmp/room" || fail 'offline asset missing'
+  expected=$(awk 'NR==1 {print tolower($1)}' "$asset_dir/$version/$asset.sha256") || fail 'offline checksum missing'
+elif command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1; then
+  api="repos/$repo/releases"
+  gh_ok=0
+  if metadata=$(gh api --hostname github.com "$api/$selector" --jq ". as \$r | .assets[] | select(.name==\"$asset\") | [\$r.tag_name,(.id|tostring),.digest] | @tsv" 2>/dev/null); then
+    IFS="$(printf '\t')" read -r tag asset_id digest <<META
+$metadata
+META
+    if valid_tag "$tag" && [ -n "$asset_id" ] && case "$asset_id" in *[!0-9]*) false ;; *) true ;; esac &&
+       ([ -z "$version" ] || [ "$version" = "$tag" ]) &&
+       case "$digest" in sha256:*) true ;; *) false ;; esac &&
+       gh api --hostname github.com -H 'Accept: application/octet-stream' "$api/assets/$asset_id" > "$tmp/room" 2>/dev/null; then
+      version=$tag
+      expected=$(printf '%s' "${digest#sha256:}" | tr '[:upper:]' '[:lower:]')
+      gh_ok=1
+    fi
+  fi
+  if [ "$gh_ok" != 1 ]; then
+    download_public
+  fi
+else
+  download_public
 fi
 [ "${#expected}" -eq 64 ] || fail 'invalid SHA-256 digest'
 case "$expected" in *[!a-f0-9]*) fail 'invalid SHA-256 digest' ;; esac
@@ -145,7 +167,7 @@ if [ "$skills" = 1 ]; then
   esac
   if [ -z "$agents" ] && [ -z "${CI:-}" ] && [ -t 2 ]; then
     # A background job can inherit a terminal on stderr. Only its foreground process group may read it.
-    case "$(ps -o stat= -p "$$")" in
+    case "$(/bin/ps -o stat= -p "$$" 2>/dev/null || true)" in
     *+*)
       chmod 755 "$tmp/room"
       agents=$(ROOM_RUNTIME_CACHE="$tmp/runtime" "$tmp/room" agents --pick </dev/tty) || fail 'installation cancelled'

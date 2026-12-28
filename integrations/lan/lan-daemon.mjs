@@ -21,7 +21,7 @@ const UNPAIRED_REQUEST_TIMEOUT_MS = 5_000;
 const SOCKET_IDLE_MS = 90_000;
 const LOG_ROTATE_BYTES = 1024 * 1024;
 export const LAN_DAEMON_ENV_STRIP = [...HOST_SESSION_ENV_KEYS];
-export function handleLanPair(req, client, config, identity, env = process.env) {
+function handleLanPair(req, client, config, identity, env = process.env) {
     if (client.fingerprint === identity.fingerprint) return {
         ok: false,
         error: "self"
@@ -68,7 +68,7 @@ function termsReply(peer) {
         }
     };
 }
-export async function handleLanPairRequest(req, client, config, identity, env = process.env, options = {}) {
+async function handleLanPairRequest(req, client, config, identity, env = process.env, options = {}) {
     if (client.fingerprint === identity.fingerprint) return {
         ok: false,
         error: "self"
@@ -136,15 +136,26 @@ class RateLimiter {
             tokens: this.capacity,
             at: now
         };
-        bucket.tokens = Math.min(this.capacity, bucket.tokens + (now - bucket.at) / 1000 * this.perSecond);
+        bucket.tokens = Math.min(this.capacity, bucket.tokens + Math.max(0, now - bucket.at) / 1000 * this.perSecond);
         bucket.at = now;
         if (bucket.tokens < 1) {
             this.buckets.set(key, bucket);
             return false;
         }
         bucket.tokens -= 1;
+        this.buckets.delete(key);
         this.buckets.set(key, bucket);
-        if (this.buckets.size > 4096) this.buckets.clear();
+        if (this.buckets.size > 4096) {
+            const refillMs = this.perSecond > 0 ? (this.capacity / this.perSecond) * 1000 : 0;
+            for (const [k, b] of this.buckets) {
+                if (this.buckets.size <= 3072) break;
+                if (now - b.at >= refillMs) this.buckets.delete(k);
+            }
+            for (const k of this.buckets.keys()) {
+                if (this.buckets.size <= 3072) break;
+                this.buckets.delete(k);
+            }
+        }
         return true;
     }
 }
@@ -218,11 +229,14 @@ export async function startLanServer(input) {
             else preauth.set(ip, left);
         };
         try {
-            const conn = await acceptSecure(socket, identity, (fp)=>({
-                    paired: findPeerByFingerprint(fp, env) !== null,
+            let peer = null;
+            const conn = await acceptSecure(socket, identity, (fp)=>{
+                peer = findPeerByFingerprint(fp, env);
+                return {
+                    paired: peer !== null,
                     name: config.name
-                }));
-            const peer = findPeerByFingerprint(conn.clientFingerprint, env);
+                };
+            });
             if (peer !== null) release();
             const req = await conn.channel.receive(peer !== null ? REQUEST_TIMEOUT_MS : UNPAIRED_REQUEST_TIMEOUT_MS);
             const op = typeof req?.op === "string" && /^[a-z-]{1,16}$/.test(req.op) ? req.op : "?";
@@ -268,7 +282,7 @@ export async function startLanServer(input) {
                         ...(truncated ? { truncated: true } : {})
                     };
                 } else if (op === "dm" || op === "dm-quiet") {
-                    reply = await handleLanDm(req, peer, input.lang, env, replay =>
+                    reply = await handleLanDm(req, peer, env, replay =>
                         replay ? findPeerByFingerprint(peer.fingerprint, env) !== null :
                         quota.admit(peer.fingerprint, Buffer.byteLength(req.body, "utf8"), () => consumePeerUse(peer.fingerprint, env, true)));
                     log(`dm from ${peer.label}: ${reply.ok ? (reply.stored === null ? "unknown" : "stored") : String(reply.error)}`);
@@ -305,7 +319,7 @@ export async function startLanServer(input) {
         close: ()=>new Promise((resolve)=>server.close(()=>resolve()))
     };
 }
-export async function runLanDaemon(version, lang, env = process.env) {
+export async function runLanDaemon(version, env = process.env) {
     const identity = loadOrCreateIdentity(env);
     const unlock = acquireLock(join(lanDir(env), "daemon.lock"), env);
     process.once("exit", unlock);
@@ -321,7 +335,6 @@ export async function runLanDaemon(version, lang, env = process.env) {
         server = await startLanServer({
             identity,
             config,
-            lang,
             env,
             log
         });
@@ -354,7 +367,9 @@ export async function runLanDaemon(version, lang, env = process.env) {
         shuttingDown = true;
         clearInterval(stopTimer);
         log(`${signal}: shutting down`);
-        responder?.close();
+        try {
+            responder?.close();
+        } catch {}
         await Promise.race([
             server.close(),
             new Promise((resolve)=>setTimeout(resolve, 1000))

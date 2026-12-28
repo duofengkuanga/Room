@@ -6,18 +6,21 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { formatDoctor } from '../lib/doctor-output.mjs';
+import { stripHostSessionEnv } from '../lib/identity.mjs';
 
 const cli = fileURLToPath(new URL('../bin/room.mjs', import.meta.url));
 
 test('doctor uses a readable TTY report and keeps pipes and --json machine-readable', t => {
   const home = mkdtempSync(join(tmpdir(), 'room-doctor-ui-'));
   t.after(() => rmSync(home, {recursive:true, force:true}));
-  const env = {
-    ...process.env, HOME:home, XDG_CONFIG_HOME:join(home, '.config'), ROOM_HOME:join(home, '.room'),
-    CODEX_HOME:join(home, '.codex'), PI_CODING_AGENT_DIR:join(home, '.pi', 'agent'),
-    OPENCODE_CONFIG_DIR:join(home, '.config', 'opencode'), ROOM_SESSION:'', ROOM_VIA:'',
-    CODEX_THREAD_ID:'', PI_SESSION_ID:'', HERMES_SESSION_ID:'', GROK_SESSION_ID:'', ANTIGRAVITY_CONVERSATION_ID:'',
-  };
+  const env = stripHostSessionEnv(process.env, {
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    ROOM_HOME: join(home, '.room'),
+    CODEX_HOME: join(home, '.codex'),
+    PI_CODING_AGENT_DIR: join(home, '.pi', 'agent'),
+    OPENCODE_CONFIG_DIR: join(home, '.config', 'opencode')
+  });
   const options = {cwd:home, env, encoding:'utf8'};
   const run = (...args) => execFileSync(process.execPath, [cli, ...args], options).trim();
   const report = JSON.parse(run('doctor'));

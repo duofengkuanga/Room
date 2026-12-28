@@ -54,7 +54,7 @@ test('foreground agy reports readiness and releases its receiver on interrupt', 
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const executable = join(dir, 'agy');
   writeFileSync(executable, '#!/bin/sh\nexit 0\n', {mode:0o700});
-  const env = {...process.env, HOME:dir, ROOM_HOME:dir, ROOM_AGY_BIN:executable};
+  const env = stripHostSessionEnv(process.env, {HOME:dir, ROOM_HOME:dir, ROOM_AGY_BIN:executable});
   const child = spawn(process.execPath, [cli, 'agy', 'serve', '--cwd', dir, '--human'], {env, stdio:['ignore','pipe','ignore']});
   const exited = new Promise(resolve => child.once('close', resolve));
   let message = '';

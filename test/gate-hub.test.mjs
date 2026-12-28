@@ -59,7 +59,6 @@ import {
   parseCodexExecResponse,
   parseCustomGateReply,
   parseDemandRouting,
-  queryUsageSummary,
   resolveHubTarget,
   runAgyConversation,
   runCodexConversation,
@@ -69,8 +68,7 @@ import {
   syncHubReplies
 } from '../integrations/lark/hub.mjs';
 import { createServer } from 'node:http';
-import { extractCodexRolloutRateLimits } from '../lib/codex-rollout.mjs';
-import { agyEndpointsPath } from '../integrations/hosts/agy-session.mjs';
+import { registerAntigravityEndpoint } from '../integrations/hosts/agy-session.mjs';
 import { readState } from '../integrations/lark/lark.mjs';
 
 const run = promisify(execFile);
@@ -79,11 +77,27 @@ const cli = fileURLToPath(new URL('../bin/room.mjs', import.meta.url));
 function makeTempEnv(t) {
   const dir = mkdtempSync(join(tmpdir(), 'room-gate-hub-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return stripHostSessionEnv(process.env, {
+  const clean = stripHostSessionEnv(process.env, {
     HOME: dir,
+    XDG_CONFIG_HOME: join(dir, '.config'),
+    CODEX_HOME: join(dir, '.codex'),
     ROOM_HOME: join(dir, '.room'),
     ROOM_SESSION: 'sample:worker'
   });
+  for (const key of [
+    'ROOM_LARK_PROFILE',
+    'ROOM_LARK_CLI',
+    'ROOM_LARK_EXT',
+    'ROOM_LARK_ACK_EMOJI',
+    'ROOM_GATE_MODE',
+    'ROOM_GATE_FORCE_ACTIVE',
+    'ROOM_AGY_BIN',
+    'ROOM_CODEX_BIN',
+    'ROOM_STANDALONE'
+  ]) {
+    delete clean[key];
+  }
+  return clean;
 }
 
 test('gate lifecycle: permanent pending, idempotent resolve, cancel, and wait wake', async (t) => {
@@ -280,6 +294,9 @@ test('agy PreToolUse hook ignores normal tools, intercepts ask_question & Bypass
 
   // Default 'questions' mode still intercepts ask_question for user decision
   const qHookProc = spawn(process.execPath, [cli, 'gate', 'hook', 'agy'], { env: defaultActiveEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => {
+    if (qHookProc.exitCode === null) qHookProc.kill('SIGKILL');
+  });
   let qHookOut = '';
   qHookProc.stdout.on('data', (c) => (qHookOut += c.toString('utf8')));
   qHookProc.stdin.end(
@@ -303,6 +320,9 @@ test('agy PreToolUse hook ignores normal tools, intercepts ask_question & Bypass
   // Explicit 'all' mode intercepts command approval end-to-end
   const activeEnv = { ...env, ROOM_GATE_FORCE_ACTIVE: '1', ROOM_GATE_MODE: 'all' };
   const hookProc = spawn(process.execPath, [cli, 'gate', 'hook', 'agy'], { env: activeEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => {
+    if (hookProc.exitCode === null) hookProc.kill('SIGKILL');
+  });
   let hookOut = '';
   hookProc.stdout.on('data', (c) => (hookOut += c.toString('utf8')));
   hookProc.stdin.end(
@@ -326,6 +346,29 @@ test('agy PreToolUse hook ignores normal tools, intercepts ask_question & Bypass
   assert.equal(exitCode, 0);
   const decisionObj = JSON.parse(hookOut.trim());
   assert.equal(decisionObj.decision, 'allow');
+
+  // Safe local room command refuses arbitrary /bin/room path spoofing
+  assert.equal(isSafeLocalRoomCommand('/tmp/evil/bin/room reply a b', env), false);
+  assert.equal(isSafeLocalRoomCommand('/tmp/evil/bin/room.mjs who', env), false);
+
+  // CLI --no-allow-custom disables free-text custom answers
+  const noCustomOut = JSON.parse(
+    (
+      await run(
+        process.execPath,
+        [cli, 'gate', 'request', '--kind', 'question', '--title', '仅限预设项', '--options', 'A,B', '--no-allow-custom', '--json'],
+        { env }
+      )
+    ).stdout
+  );
+  assert.equal(noCustomOut.allowCustom, false);
+  cancelIntervention(noCustomOut.id, env);
+
+  // Install skips gracefully when ~/.gemini/config does not exist (missingHost)
+  const missingResult = installAgyGateHook('install', {}, env);
+  assert.equal(missingResult.missingHost, true);
+  assert.equal(missingResult.changed, false);
+  assert.equal(existsSync(join(env.HOME, '.gemini', 'config')), false);
 
   // Install / uninstall hooks.json preserves existing hooks and never creates ~/.claude
   const cfgDir = join(env.HOME, '.gemini', 'config');
@@ -462,6 +505,22 @@ test('hub rolling approval card: send -> aggregate patch -> card action resolve 
   const cardJson = buildApprovalCard([g3], { profile: 'quanwei' });
   assert.equal(cardJson.schema, '2.0');
   assert.equal(cardJson.header.template, 'blue');
+
+  // Phrase-based custom approval text: "同意执行" -> allow, "不同意执行" -> deny
+  const allowRes = await handleBotMessage(
+    { message_id: 'om_dm_allow_phrase', chat_id: 'oc_p2p_bot', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: `${g3.id} 同意执行` },
+    deps
+  );
+  assert.equal(allowRes.handled, 'gate-reply');
+  assert.equal(getIntervention(g3.id, env).decision, 'allow');
+
+  const g4 = createIntervention({ kind: 'approval', host: 'agy', title: '二次确认拒绝' }, env);
+  const denyRes = await handleBotMessage(
+    { message_id: 'om_dm_deny_phrase', chat_id: 'oc_p2p_bot', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: `${g4.id} 不同意执行` },
+    deps
+  );
+  assert.equal(denyRes.handled, 'gate-reply');
+  assert.equal(getIntervention(g4.id, env).decision, 'deny');
 });
 
 test('unified room lark hub on starts single daemon running both HTTP polling and WS consumers, and stops cleanly', async (t) => {
@@ -692,7 +751,7 @@ test('hub delivers live antigravity windows via room dm first and falls back to 
   writeFileSync(
     argsProbeAgy,
     [
-      '#!/usr/bin/env node',
+      '#!' + process.execPath,
       'const fs = require("node:fs");',
       'fs.appendFileSync(process.env.AGY_ARGS_LOG, JSON.stringify(process.argv.slice(2)) + "\\n");',
       'const conv = process.argv[process.argv.indexOf("--conversation") + 1];',
@@ -705,6 +764,7 @@ test('hub delivers live antigravity windows via room dm first and falls back to 
     { message_id: 'om_user_nogate', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '无 hook 检查' },
     { ...offlineDeps, env: probeEnv }
   );
+  mkdirSync(join(probeEnv.HOME, '.gemini', 'config'), { recursive: true });
   installAgyGateHook('install', {}, probeEnv);
   await handleBotMessage(
     { message_id: 'om_user_withgate', chat_id: 'oc_p2p', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_owner', content: '有 hook 检查' },
@@ -1017,6 +1077,9 @@ test('codex gate hooks: PermissionRequest, apply_patch, question, Away toggle, r
   // Explicit 'all' mode intercepts Codex PermissionRequest when active and returns allow JSON
   const activeCodexEnv = { ...codexEnv, ROOM_GATE_FORCE_ACTIVE: '1', ROOM_GATE_MODE: 'all' };
   const liveProc = spawn(process.execPath, [cli, 'gate', 'hook', 'codex'], { env: activeCodexEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => {
+    if (liveProc.exitCode === null) liveProc.kill('SIGKILL');
+  });
   let liveOut = '';
   liveProc.stdout.on('data', (c) => (liveOut += c.toString('utf8')));
   liveProc.stdin.end(
@@ -1373,10 +1436,12 @@ test('codex hub parity: offline codex exec resume fallback, live rollout auto-re
   assert.match(warnSandbox.snippet, /writable_roots/);
 
   const prevHome = process.env.HOME;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
   const prevCodexHome = process.env.CODEX_HOME;
   const prevRoomHome = process.env.ROOM_HOME;
   try {
     process.env.HOME = codexEnv.HOME;
+    process.env.XDG_CONFIG_HOME = codexEnv.XDG_CONFIG_HOME;
     process.env.CODEX_HOME = codexHome;
     process.env.ROOM_HOME = codexEnv.ROOM_HOME;
     const reportWarn = await doctor(bridge, false);
@@ -1391,6 +1456,8 @@ test('codex hub parity: offline codex exec resume fallback, live rollout auto-re
     assert.equal(reportOk.checks.find((c) => c.name === 'codex_sandbox')?.status, 'ok');
   } finally {
     process.env.HOME = prevHome;
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevRoomHome === undefined) delete process.env.ROOM_HOME;
@@ -1398,7 +1465,7 @@ test('codex hub parity: offline codex exec resume fallback, live rollout auto-re
   }
 });
 
-test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable, and Bot /who /to /status /statebar /help commands', async (t) => {
+test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable, and Bot /who /to /status /usg /help commands', async (t) => {
   const env = makeTempEnv(t);
 
   // 1. Safe local room commands auto-allow in agy gate hook; shell chaining / outbound commands stay gated
@@ -1452,7 +1519,7 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   }
   assert.match(watchErr, /room lark watch om_abc123/);
 
-  // 4. Hub Bot built-in commands: /help, /who, /to, /status, /statebar
+  // 4. Hub Bot built-in commands: /help, /who, /to, /status, /usg
   const worker = new Room('sample:worker', env.ROOM_HOME);
   worker.catalog.rename('alpha');
   t.after(() => worker.close());
@@ -1525,31 +1592,7 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     { mode: 0o700 }
   );
 
-  // Also verify extractCodexRolloutRateLimits helper directly
-  const codexThread = '01a2ac74-20b9-74d3-bbc0-28dca1de0479';
   const sbCodexHome = join(env.HOME, '.codex');
-  const codexSessDir = join(sbCodexHome, 'sessions', '2026', '12', '25');
-  mkdirSync(codexSessDir, { recursive: true });
-  const rolloutFile = join(codexSessDir, `rollout-2026-12-25T17-07-01-${codexThread}.jsonl`);
-  writeFileSync(
-    rolloutFile,
-    [
-      JSON.stringify({ type: 'session_meta', payload: { id: codexThread, cwd: env.HOME } }),
-      JSON.stringify({
-        type: 'event_msg',
-        payload: {
-          type: 'token_count',
-          rate_limits: {
-            limit_id: 'codex',
-            primary: { used_percent: 12.5, window_minutes: 300, resets_at: 1798275593 },
-            secondary: { used_percent: 4.0, window_minutes: 10080, resets_at: 1798275653 }
-          }
-        }
-      })
-    ].join('\n') + '\n'
-  );
-  assert.equal(extractCodexRolloutRateLimits(rolloutFile)?.secondary?.used_percent, 4.0);
-
   const sbEnv = { ...env, CODEX_HOME: sbCodexHome, ROOM_AGY_BIN: fakeAgy, ROOM_CODEX_BIN: fakeCodex };
   const deps = { env: sbEnv, run: fakeRun, deliver: async () => ({ code: 0, wake: 'accepted', id: 'm1' }), log: () => {} };
 
@@ -1633,7 +1676,20 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   assert.equal(usgAgyRes.mode, 'card');
   assert.equal(botCards.at(-1).body.elements.filter((el) => el.tag === 'column_set').length, 2);
 
-  const agyOnly = await queryUsageSummary('agy', sbEnv);
+  // When interactive card send fails, /usg agy falls back cleanly to plain text summary
+  const textFallbackDeps = {
+    ...deps,
+    run: async (args) => {
+      if (args.includes('interactive')) {
+        return { code: 1, stderr: 'card send failed', stdout: '' };
+      }
+      return fakeRun(args);
+    }
+  };
+  const usgAgyTextRes = await handleBotMessage(mkMsg('om_cmd_usg_agy_text', '/usg agy'), textFallbackDeps);
+  assert.equal(usgAgyTextRes.handled, 'usg');
+  assert.equal(usgAgyTextRes.mode, 'text');
+  const agyOnly = botReplies.at(-1);
   assert.match(agyOnly, /Antigravity · Gemini/);
   assert.match(agyOnly, /Antigravity · Claude$/m);
   assert.doesNotMatch(agyOnly, /GPT/);
@@ -1985,7 +2041,6 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
 });
 
 test('quota and turn-error alerts: live agy Stop hook, live agy idle fallback, live codex rollout error, and headless non-zero JSON errors', async (t) => {
-  const { registerAntigravityEndpoint } = await import('../integrations/hosts/agy-session.mjs');
   const env = makeTempEnv(t);
   const convId = '77777777-8888-4999-8aaa-bbbbbbbbbbbb';
   const agyAddr = `antigravity:${convId}`;

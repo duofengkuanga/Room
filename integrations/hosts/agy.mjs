@@ -98,6 +98,7 @@ export function inspectAgyWorkerLease(db, fix = false) {
 
 export function enqueueAgy(message, options = {}) {
   if (message.recipient !== address) throw new Error('Invalid agy receiver address.');
+  if (message.reply_to != null) return { delivery: 'skipped', detail: 'agy receiver ignores replies.' };
   const db = database(options.home);
   try {
     return transaction(db, () => {
@@ -204,9 +205,14 @@ async function serve(options, onReady) {
     leased = true;
     room = new Room(address);
     function ingest() {
+      const lease = db.prepare('SELECT stopping FROM agy_worker WHERE generation=?').get(generation);
+      if (!lease || lease.stopping) { interrupt(); return; }
+      const pending = db.prepare("SELECT 1 FROM messages WHERE recipient=? AND rowid>? AND delivery='stored' AND reply_to IS NULL LIMIT 1")
+        .get(address, watermark);
+      if (!pending) return;
       transaction(db, () => {
-        const lease = db.prepare('SELECT stopping FROM agy_worker WHERE generation=?').get(generation);
-        if (!lease || lease.stopping) { interrupt(); return; }
+        const currentLease = db.prepare('SELECT stopping FROM agy_worker WHERE generation=?').get(generation);
+        if (!currentLease || currentLease.stopping) { interrupt(); return; }
         const rows = db.prepare("SELECT rowid,id FROM messages WHERE recipient=? AND rowid>? AND delivery='stored' AND reply_to IS NULL ORDER BY rowid").all(address, watermark);
         for (const row of rows) {
           db.prepare("INSERT OR IGNORE INTO agy_jobs(message,state) VALUES(?,'queued')").run(row.id);
@@ -292,7 +298,7 @@ async function start(args) {
     detached:true, env: stripHostSessionEnv(process.env), stdio:['ignore','ignore','ignore','ipc'],
   });
   return new Promise((accept, reject) => {
-    const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error('agy startup timed out.')); }, 10000);
+    const timer = setTimeout(() => { child.kill('SIGTERM'); done(reject, new Error('agy startup timed out.')); }, 10000);
     function done(action, value) {
       clearTimeout(timer);
       if (child.connected) child.disconnect();
@@ -331,13 +337,14 @@ export async function agyCommand(args, display = false) {
 async function agyAction(command, values, onReady) {
   if (command === 'start' || command === 'serve') {
     const cwd = resolve(values.cwd || process.cwd());
-    const timeout = Number(values.timeout || '3600');
-    if (!statSync(cwd).isDirectory()) throw new Error('Expected a workspace directory.');
+    const timeoutRaw = values.timeout === undefined ? '3600' : values.timeout;
+    const timeout = /^\d+$/.test(timeoutRaw) ? Number(timeoutRaw) : NaN;
+    if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Error('Expected a workspace directory.');
     if (!Number.isInteger(timeout) || timeout < 1 || timeout > 21600) throw new Error('Timeout must be 1–21600 seconds.');
     if (command === 'serve') return serve({ cwd, timeout, model:values.model }, onReady);
     return start(['--cwd=' + cwd, '--timeout=' + timeout, ...(values.model !== undefined ? ['--model=' + values.model] : [])]);
   }
-  if ((command !== 'status' && command !== 'stop') || values.cwd || values.model || values.timeout) {
+  if ((command !== 'status' && command !== 'stop') || values.cwd !== undefined || values.model !== undefined || values.timeout !== undefined) {
     throw new Error(agyUsage);
   }
   const db = database();

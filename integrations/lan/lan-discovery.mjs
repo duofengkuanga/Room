@@ -3,15 +3,15 @@ import { createSocket } from "node:dgram";
 import { randomBytes } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { FINGERPRINT_RE, PEER_LABEL_RE } from "./lan-store.mjs";
-export const DISCOVERY_GROUP = "239.255.67.83";
-export const DISCOVERY_PORT_DEFAULT = 47891;
-export const DISCOVERY_PORT_ENV = "ROOM_LAN_DISCOVERY_PORT";
-export const DISCOVERY_TARGETS_ENV = "ROOM_LAN_DISCOVERY_TARGETS";
+const DISCOVERY_GROUP = "239.255.67.83";
+const DISCOVERY_PORT_DEFAULT = 47891;
+const DISCOVERY_PORT_ENV = "ROOM_LAN_DISCOVERY_PORT";
+const DISCOVERY_TARGETS_ENV = "ROOM_LAN_DISCOVERY_TARGETS";
 const MAX_DATAGRAM = 512;
-export const MIN_QUERY_BYTES = 256;
+const MIN_QUERY_BYTES = 256;
 const MAX_SCAN_RESULTS = 32;
 const RATE_TABLE_MAX = 1024;
-export function discoveryPort(env = process.env) {
+function discoveryPort(env = process.env) {
     const raw = Number(env[DISCOVERY_PORT_ENV]);
     return Number.isInteger(raw) && raw > 0 && raw < 65536 ? raw : DISCOVERY_PORT_DEFAULT;
 }
@@ -74,8 +74,8 @@ export function startDiscoveryResponder(info, env = process.env, log = ()=>{}) {
             }
         });
         socket.on("message", (msg, rinfo)=>{
-            const query = parseJsonDatagram(msg);
             if (msg.length < MIN_QUERY_BYTES) return;
+            const query = parseJsonDatagram(msg);
             if (query === null || query.room !== "lan-query" || query.v !== 1) return;
             if (typeof query.n !== "string" || !/^[0-9a-f]{16,32}$/.test(query.n)) return;
             const now = Date.now();
@@ -97,7 +97,11 @@ export function startDiscoveryResponder(info, env = process.env, log = ()=>{}) {
                 port: info.port,
                 fp: info.fingerprint
             }));
-            socket.send(reply, rinfo.port, rinfo.address);
+            if (rinfo.port > 0) {
+                try {
+                    socket.send(reply, rinfo.port, rinfo.address, ()=>{});
+                } catch {}
+            }
         });
         const bind = info.bind ?? "0.0.0.0";
         const loopback = bind.startsWith("127.") || bind === "::1" || bind === "localhost";
@@ -118,7 +122,11 @@ export function startDiscoveryResponder(info, env = process.env, log = ()=>{}) {
             }
             settled = true;
             resolve({
-                close: ()=>socket.close()
+                close: ()=>{
+                    try {
+                        socket.close();
+                    } catch {}
+                }
             });
         });
     });

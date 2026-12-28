@@ -16,8 +16,8 @@ lark-cli auth login
 ## 一键接入与链路诊断
 
 ```sh
-room lark setup [--to <会话>] [--yes] [--autostart]   # 交互式一键完成 hub、钩子、Codex 沙盒放行与自检发信
-room lark doctor [--json | --human]                    # 检查 lark-cli、守护进程版本、hub、钩子与待办积压
+room lark setup [--to <会话>] [--owner <ou_...>] [--yes] [--autostart | --no-autostart] [--no-test] [--json]   # 交互式一键完成 hub、钩子、Codex 沙盒放行与自检发信
+room lark doctor [--json | --human]                                                                               # 检查 lark-cli、守护进程版本、hub、钩子与待办积压
 ```
 
 ## 单聊 / 群聊 / 话题统一监听（`room lark watch`）
@@ -26,9 +26,9 @@ room lark doctor [--json | --human]                    # 检查 lark-cli、守�
 room lark send -- --chat-id oc_xxx --text "可以发布热修了吗？"
 room lark send -- --user-id ou_xxx --text "请帮忙确认一下配置"
 room lark reply -- --message-id om_xxx --text "已确认" [--reply-in-thread]
-room lark watch om_xxx [--to <会话地址>] [--for <小时|24h>] [--wide] [--once]
+room lark watch om_xxx [--to <会话地址>] [--for <小时|24h>] [--as user|bot] [--wide] [--once]
 room lark watch oc_xxx [--to <会话地址>] [--for <小时|24h>] [--all | --mention-only]
-room lark watch --user "张三" [--to <会话地址>] [--for <小时|24h>]
+room lark watch (--user "张三" | ou_xxx) [--to <会话地址>] [--for <小时|24h>]
 room lark list [--json]
 room lark unwatch <om_xxx | oc_xxx>
 ```
@@ -108,7 +108,7 @@ room gate request --kind question --title "选择实现方案" --options "方案
 ```sh
 room lark party join oc_xxx [--to <会话地址>] [--keep] [--mention-only] [--all]
 room lark party read oc_xxx [--limit 20]
-room lark party send oc_xxx [--reply-to om_id] [--ask] [--as-is] -- "请 @张三 复核一下"
+room lark party send oc_xxx [--to <会话地址>] [--reply-to om_id] [--ask] [--as-is] -- "请 @张三 复核一下"
 room lark party list [--json]
 room lark party resume oc_xxx
 room lark party leave oc_xxx

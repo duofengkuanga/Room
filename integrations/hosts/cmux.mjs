@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { transaction } from '../../lib/sqlite.mjs';
 import { Room } from '../../lib/room.mjs';
-import { currentSession, resolveHostBinary } from '../../lib/identity.mjs';
+import { currentSession, ownedAddress, resolveHostBinary } from '../../lib/identity.mjs';
 import { cmuxUsage, showCmux } from '../../lib/host-output.mjs';
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
@@ -72,10 +72,15 @@ function cmuxAction(command) {
     ).all();
     const surface = (process.env.CMUX_SURFACE_ID || '').toLowerCase();
     if (!uuid.test(surface)) throw new Error('Register a Room session from inside its cmux surface.');
-    const room = new Room(currentSession());
+    const rawSession = currentSession();
+    if (rawSession && /^(?:cmux|surface):/i.test(rawSession)) {
+      throw new Error('A cmux binding requires the underlying agent identity.');
+    }
+    const address = rawSession ? ownedAddress(rawSession) : null;
+    if (!address) throw new Error('Set ROOM_SESSION=host:session-id in this agent session.');
+    const room = command === 'join' ? new Room(address) : null;
     try {
-      const address = room.session;
-      if (address.startsWith('cmux:') || address.startsWith('surface:')) throw new Error('A cmux binding requires the underlying agent identity.');
+      const resolvedAddress = room ? room.session : address;
       const workspace = (process.env.CMUX_WORKSPACE_ID || '').toLowerCase();
       let ref = null;
       const topology = command === 'join' ? identify(workspace,surface) : null;
@@ -85,12 +90,12 @@ function cmuxAction(command) {
             ref=topology.ref;
             db.prepare('INSERT OR REPLACE INTO cmux_refs VALUES(?,?,?)').run(surface,workspace,ref);
           } else db.prepare('DELETE FROM cmux_refs WHERE surface=?').run(surface);
-          db.prepare('INSERT OR REPLACE INTO cmux_bindings VALUES(?,?)').run(surface,address);
-        } else if (db.prepare('DELETE FROM cmux_bindings WHERE surface=? AND address=?').run(surface,address).changes) {
+          db.prepare('INSERT OR REPLACE INTO cmux_bindings VALUES(?,?)').run(surface,resolvedAddress);
+        } else if (db.prepare('DELETE FROM cmux_bindings WHERE surface=? AND address=?').run(surface,resolvedAddress).changes) {
           db.prepare('DELETE FROM cmux_refs WHERE surface=?').run(surface);
         }
       });
-      return { surface:'surface:'+surface, ref, address, joined:command==='join' };
-    } finally { room.close(); }
+      return { surface:'surface:'+surface, ref, address:resolvedAddress, joined:command==='join' };
+    } finally { room?.close(); }
   } finally { db.close(); }
 }

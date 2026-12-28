@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import {
-  chmodSync,
   existsSync,
   mkdtempSync,
   readdirSync,
@@ -47,6 +46,11 @@ test('safeUpdateJsonFile validates JSON objects, refuses symlinks, and writes ti
   assert.deepEqual(JSON.parse(readFileSync(join(dir, backups[0]), 'utf8')), { enabled: true });
   assert.equal(statSync(join(dir, backups[0])).mode & 0o777, 0o600);
 
+  // Idempotent update does not create an extra backup file
+  const noop = safeUpdateJsonFile(configPath, cur => ({ ...cur }));
+  assert.deepEqual(noop, { enabled: true, port: 47890 });
+  assert.equal(readdirSync(dir).filter(name => name.startsWith('config.json.bak.')).length, 1);
+
   const badArray = join(dir, 'array.json');
   writeFileSync(badArray, '[1, 2, 3]', { mode: 0o600 });
   assert.throws(() => safeUpdateJsonFile(badArray, x => x), /object/);
@@ -76,7 +80,6 @@ test('acquireLock reclaims stale locks safely and cleans up on release', t => {
   const unlock = acquireLock(lockPath, { ROOM_LOCK_TIMEOUT_MS: '1000' });
   assert.equal(existsSync(lockPath), true);
   assert.equal(readFileSync(lockPath, 'utf8'), String(process.pid));
-  chmodSync(lockPath, 0o600);
   unlock();
   assert.equal(existsSync(lockPath), false);
 });

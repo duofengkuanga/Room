@@ -75,7 +75,9 @@ export default {
       stopped = true;
       clearInterval(timer);
       events.abort();
-      for (const id of sessions.keys()) forget(id);
+      for (const id of [...sessions.keys()]) {
+        try { forget(id); } catch {}
+      }
       await Promise.allSettled(hooks.map(hook=>hook.dispose()));
     }
     try {
@@ -88,7 +90,7 @@ export default {
             await ctx.session.prompt({
               ...prompt,
               sessionID,
-              text: prompt.text.trim() ? prompt.text : '显示我的 Room 会话地址和已登记的同行。',
+              text: (prompt?.text ?? '').trim() ? prompt.text : '显示我的 Room 会话地址和已登记的同行。',
               skills: skills.some(skill => skill.id === 'room') ? skills : [...skills, { id: 'room' }],
               delivery,
             });
@@ -116,7 +118,12 @@ export default {
         try {
           for await (const event of ctx.event.subscribe({
             types:['session.deleted','session.archived','session.moved'], signal:events.signal,
-          })) forget(event.data.sessionID);
+          })) {
+            const sid = event?.data?.sessionID;
+            if (sid) {
+              try { forget(sid); } catch (error) { console.error('Room OpenCode forget:', error.message); }
+            }
+          }
         } catch (error) {
           if (!stopped) console.error('Room OpenCode host events:',error.message);
         } finally { await stop(); }

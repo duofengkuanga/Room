@@ -52,11 +52,11 @@ function ensureLarkDir(env = process.env) {
   return ensurePrivateDir(join(base, 'profiles', profile));
 }
 
-export const statePath = (env = process.env) => join(larkDir(env), 'state.json');
+const statePath = (env = process.env) => join(larkDir(env), 'state.json');
 export const pollerPath = (env = process.env) => join(larkDir(env), 'poller.json');
 export const pollerLogPath = (env = process.env) => join(larkDir(env), 'poller.log');
 
-export function emptyState() {
+function emptyState() {
   return {
     v: 1,
     watches: [],
@@ -162,7 +162,7 @@ export function parseLarkJson(result) {
   };
 }
 
-export function isAuthError(error) {
+function isAuthError(error) {
   return error?.exit === 3 || /auth|token|login|scope|credential|config|permission/i.test(`${error?.type ?? ''} ${error?.subtype ?? ''}`);
 }
 
@@ -183,9 +183,14 @@ export async function deliverWithRetry(env, keys, { deliver, onCommitted, onGave
     return kept;
   });
   if (fresh.length === 0) return { outcome: 'skipped', code: 0, fresh };
-  const code = await deliver(fresh);
+  let code;
+  try {
+    code = await deliver(fresh);
+  } catch {
+    code = 'timeout';
+  }
   const retry = code === null || code === 1;
-  const unknown = code === 'timeout';
+  const unknown = code === 'timeout' || code === 3;
   const gaveUp = updateState(env, (state) => {
     state.inflight = state.inflight.filter((x) => !fresh.includes(x));
     if (retry) {
@@ -248,7 +253,7 @@ export function clipUtf8Bytes(text, maxBytes) {
   return out + ' …';
 }
 
-export function larkNote(message, watch, inThread, profile = null) {
+function larkNote(message, watch, inThread, profile = null) {
   const name = singleLine(message.sender?.name || message.sender?.id || '?');
   const content = clipUtf8Bytes(neutralizeWakeBody(message.content ?? ''), NOTE_CONTENT_BYTES);
   const pFlag = profile ? ' --profile ' + singleLine(profile) : '';
@@ -370,6 +375,9 @@ export async function pollOnce(deps) {
     if (res.outcome === 'skipped') return 'done';
     if (res.outcome === 'delivered') {
       report.delivered++;
+      if (watch.once !== true) {
+        watch.replies = [...(watch.replies ?? []), id].slice(-REPLIES_KEEP);
+      }
       deps.log('woke ' + watch.owner + ' for ' + id + ' (dm exit ' + String(res.code) + ')');
       await deps.react?.(id, watch.as).catch(() => {});
       return 'done';
@@ -414,14 +422,21 @@ export async function pollOnce(deps) {
       .sort((a, b) => num(a.message_position) - num(b.message_position));
     let reached = cursor;
     let complete = !partial || lastRead > 0;
+    let activeWatches = [...watches];
     for (const m of messages) {
       if (!skip(m, watchIds, as)) {
-        const target = routeChatMessage(watches, m);
+        const target = routeChatMessage(activeWatches, m);
         if (target === null) {
           deps.log('not routed: ' + String(m.message_id) + ' pos=' + String(m.message_position));
-        } else if ((await deliverOne(m, target, false)) === 'retry') {
-          complete = false;
-          break;
+        } else {
+          const deliveryState = await deliverOne(m, target, false);
+          if (deliveryState === 'retry') {
+            complete = false;
+            break;
+          }
+          if (target.once === true) {
+            activeWatches = activeWatches.filter((w) => w.id !== target.id);
+          }
         }
       }
       reached = num(m.message_position);
@@ -433,8 +448,9 @@ export async function pollOnce(deps) {
   }
 
   // 3. 话题回复（不进入主消息流）
+  const threadSnapshot = readState(env);
   const threads = new Map();
-  for (const w of readState(env).watches) {
+  for (const w of threadSnapshot.watches) {
     if (w.thread !== null) threads.set(w.thread, [...(threads.get(w.thread) ?? []), w]);
   }
   for (const [thread, watches] of threads) {
@@ -444,18 +460,24 @@ export async function pollOnce(deps) {
       recordError(parsed.error);
       continue;
     }
-    const cursor = readState(env).threads[thread] ?? -1;
+    const cursor = threadSnapshot.threads[thread] ?? -1;
     const messages = (Array.isArray(parsed.data.messages) ? parsed.data.messages : [])
       .filter((m) => (num(m.thread_message_position) ?? -1) > cursor)
       .sort((a, b) => num(a.thread_message_position) - num(b.thread_message_position));
     let reached = cursor;
+    let activeWatches = [...watches];
     for (const m of messages) {
       if (!skip(m, watchIds, root.as)) {
         const replyTo = m.reply_to ?? null;
         const target =
-          (replyTo !== null && newest(watches.filter((w) => w.id === replyTo || (Array.isArray(w.replies) && w.replies.includes(replyTo))))) ||
-          newest(watches);
-        if ((await deliverOne(m, target, true)) === 'retry') break;
+          (replyTo !== null && newest(activeWatches.filter((w) => w.id === replyTo || (Array.isArray(w.replies) && w.replies.includes(replyTo))))) ||
+          newest(activeWatches);
+        if (target !== null) {
+          if ((await deliverOne(m, target, true)) === 'retry') break;
+          if (target.once === true) {
+            activeWatches = activeWatches.filter((w) => w.id !== target.id);
+          }
+        }
       }
       reached = num(m.thread_message_position);
     }
@@ -586,10 +608,26 @@ export function removeSessionBindings(identifiers, env = process.env) {
         }
       }
 
-      if (state.hub && typeof state.hub === 'object' && matches(state.hub.target)) {
-        state.hub.target = null;
-        summary.hubTargets++;
-        changed = true;
+      if (state.hub && typeof state.hub === 'object') {
+        if (matches(state.hub.target)) {
+          state.hub.target = null;
+          summary.hubTargets++;
+          changed = true;
+        }
+        if (Array.isArray(state.hub.pendingDemands)) {
+          const nextDemands = state.hub.pendingDemands.filter((d) => !matches(d?.target) && !matches(d?.address));
+          if (nextDemands.length !== state.hub.pendingDemands.length) {
+            state.hub.pendingDemands = nextDemands;
+            changed = true;
+          }
+        }
+        if (Array.isArray(state.hub.unrestrictedSessions)) {
+          const nextUnrestricted = state.hub.unrestrictedSessions.filter((s) => !matches(s));
+          if (nextUnrestricted.length !== state.hub.unrestrictedSessions.length) {
+            state.hub.unrestrictedSessions = nextUnrestricted;
+            changed = true;
+          }
+        }
       }
 
       if (changed) {
@@ -628,7 +666,7 @@ export function larkCliPath(env = process.env) {
   return findBinary('lark-cli', 'ROOM_LARK_CLI', env);
 }
 
-export function larkExtPath(env = process.env) {
+function larkExtPath(env = process.env) {
   return findBinary('lark-cli-ext', 'ROOM_LARK_EXT', env);
 }
 
@@ -640,44 +678,69 @@ export function larkChildEnv(bin, env = process.env) {
 export function larkCliRunner(bin, env = process.env, timeoutMs = 60_000, options = {}) {
   const childEnv = larkChildEnv(bin, env);
   const profile = options.includeProfile === false ? null : larkProfile(env);
+  const signal = options.signal || null;
   return (args) =>
     new Promise((resolve) => {
-      let stdout = '';
-      let stderr = '';
+      if (signal?.aborted) {
+        resolve({ code: null, stdout: '', stderr: 'aborted' });
+        return;
+      }
+      const outChunks = [];
+      let outBytes = 0;
+      const errChunks = [];
+      let errBytes = 0;
+      let extraErr = '';
       let settled = false;
       const finalArgs = profile && !args.includes('--profile') ? ['--profile', profile, ...args] : [...args];
       const child = spawn(bin, finalArgs, { env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
-      const finish = (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve({ code, stdout, stderr });
-      };
-      const timer = setTimeout(() => {
+      const killChild = () => {
         try { child.kill('SIGTERM'); } catch {}
         const killTimer = setTimeout(() => {
           try { child.kill('SIGKILL'); } catch {}
         }, 2000);
         killTimer.unref?.();
+      };
+      const finish = (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        const stdout = Buffer.concat(outChunks).toString('utf8');
+        const stderr = Buffer.concat(errChunks).toString('utf8') + extraErr;
+        resolve({ code, stdout, stderr });
+      };
+      const onAbort = () => {
+        killChild();
+        finish(null);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => {
+        killChild();
         finish(null);
       }, timeoutMs);
       child.stdout.on('data', (chunk) => {
-        if (stdout.length < 8_000_000) stdout += chunk.toString('utf8');
+        if (outBytes < 8_000_000) {
+          outChunks.push(chunk);
+          outBytes += chunk.byteLength;
+        }
       });
       child.stderr.on('data', (chunk) => {
-        if (stderr.length < 1_000_000) stderr += chunk.toString('utf8');
+        if (errBytes < 1_000_000) {
+          errChunks.push(chunk);
+          errBytes += chunk.byteLength;
+        }
       });
       child.on('error', (error) => {
-        stderr += String(error);
+        extraErr += String(error);
         finish(127);
       });
       child.on('close', (code) => finish(code));
     });
 }
 
-export function larkExtRunner(env = process.env, timeoutMs = 60_000) {
+export function larkExtRunner(env = process.env, timeoutMs = 60_000, options = {}) {
   const bin = larkExtPath(env);
-  return bin ? larkCliRunner(bin, env, timeoutMs, { includeProfile: false }) : null;
+  return bin ? larkCliRunner(bin, env, timeoutMs, { ...options, includeProfile: false }) : null;
 }
 
 export function larkHookContext(input, watched) {

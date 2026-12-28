@@ -1,11 +1,11 @@
 // Adapted from Open Cross-session, Copyright (c) 2026 leeguooooo, MIT. See LICENSE.upstream.
 import { connect, isIPv6 } from "node:net";
 import { AeadStream, fingerprintDigest, fingerprintOf, LanProtocolError, respondServerHandshake, sasCode, startClientHandshake } from "./lan-crypto.mjs";
-export const HANDSHAKE_FRAME_MAX = 1024;
-export const RECORD_FRAME_MAX = 1024 * 1024;
-export const HANDSHAKE_TIMEOUT_MS = 5_000;
-export const CONNECT_TIMEOUT_MS = 2_500;
-export class FrameReader {
+const HANDSHAKE_FRAME_MAX = 1024;
+const RECORD_FRAME_MAX = 1024 * 1024;
+const HANDSHAKE_TIMEOUT_MS = 5_000;
+const CONNECT_TIMEOUT_MS = 2_500;
+class FrameReader {
     socket;
     buffer = Buffer.alloc(0);
     waiters = [];
@@ -84,7 +84,7 @@ export class FrameReader {
         });
     }
 }
-export function writeFrame(socket, payload) {
+function writeFrame(socket, payload) {
     const head = Buffer.alloc(4);
     head.writeUInt32BE(payload.length, 0);
     socket.write(Buffer.concat([
@@ -99,7 +99,7 @@ function parseJson(frame) {
         throw new LanProtocolError("bad-frame", "frame is not json");
     }
 }
-export class SecureChannel {
+class SecureChannel {
     socket;
     reader;
     sendStream;
@@ -147,19 +147,25 @@ function openSocket(host, port, timeoutMs) {
             host,
             port
         });
+        const onConnect = ()=>{
+            clearTimeout(timer);
+            socket.off("error", onError);
+            socket.setNoDelay(true);
+            resolve(socket);
+        };
+        const onError = (error)=>{
+            clearTimeout(timer);
+            socket.off("connect", onConnect);
+            reject(new LanProtocolError("unreachable", `connect to ${host}:${port}: ${error.message}`));
+        };
         const timer = setTimeout(()=>{
+            socket.off("connect", onConnect);
+            socket.off("error", onError);
             socket.destroy();
             reject(new LanProtocolError("unreachable", `connect to ${host}:${port} timed out`));
         }, timeoutMs);
-        socket.once("connect", ()=>{
-            clearTimeout(timer);
-            socket.setNoDelay(true);
-            resolve(socket);
-        });
-        socket.once("error", (error)=>{
-            clearTimeout(timer);
-            reject(new LanProtocolError("unreachable", `connect to ${host}:${port}: ${error.message}`));
-        });
+        socket.once("connect", onConnect);
+        socket.once("error", onError);
     });
 }
 export async function connectSecure(addr, identity, expect, options) {
