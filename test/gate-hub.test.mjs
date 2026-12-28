@@ -1758,17 +1758,40 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
   const clearEnv = { ...sbEnv, ROOM_AGY_BIN: clearAgyBin, ROOM_CODEX_BIN: clearCodexBin };
   const clearDeps = { ...deps, env: clearEnv };
 
-  // /clear agy runs with --dangerously-skip-permissions and without --sandbox, and persists unrestricted flag for follow-up turns
+  // /clear agy arms lazy creation without spawning a dummy turn; first real demand creates the session directly
   const agyClearRes = await handleBotMessage(mkMsg('om_cmd_clear_agy', '/clear agy'), clearDeps);
   assert.equal(agyClearRes.handled, 'clear');
   assert.equal(agyClearRes.host, 'antigravity');
   assert.equal(agyClearRes.unrestricted, true);
-  assert.equal(agyClearRes.address, 'antigravity:' + clearAgyId);
-  assert.equal(hubState(readState(clearEnv)).target, 'antigravity-aaaaaaaa');
-  assert.ok(hubState(readState(clearEnv)).unrestrictedSessions.includes('antigravity:' + clearAgyId));
+  assert.equal(agyClearRes.pending, true);
+  assert.equal(agyClearRes.mode, 'lazy');
+  assert.equal(existsSync(argvLog), false, '/clear must not invoke agy before first real demand');
+  assert.equal(hubState(readState(clearEnv)).target, null);
+  assert.equal(hubState(readState(clearEnv)).pendingNewSession?.host, 'antigravity');
   assert.match(botReplies.at(-1), /无沙盒最大权限/);
 
-  // Freshly cleared headless agy session is registered (not offline) and immediately visible in /who
+  // /who and /status clearly show the pending lazy session, and #explicit demand does not consume it
+  const whoPendingAgy = await handleBotMessage(mkMsg('om_cmd_who_pending_agy', '/who'), clearDeps);
+  assert.equal(whoPendingAgy.handled, 'who');
+  assert.match(JSON.stringify(botCards.at(-1)), /待新开 Antigravity 会话/);
+  const statusPendingAgy = await handleBotMessage(mkMsg('om_cmd_status_pending_agy', '/status'), clearDeps);
+  assert.equal(statusPendingAgy.handled, 'status');
+  assert.match(botReplies.at(-1), /待新开 Antigravity 会话/);
+  const explicitWhilePending = await handleBotMessage(mkMsg('om_cmd_explicit_pending', '#alpha 临时查一下'), clearDeps);
+  assert.equal(explicitWhilePending.handled, 'demand');
+  assert.equal(hubState(readState(clearEnv)).pendingNewSession?.host, 'antigravity');
+
+  // First real demand materializes the agy session with the user's real prompt first (no dummy init prompt)
+  const agyFirst = await handleBotMessage(mkMsg('om_cmd_clear_agy_first', '检查一下仓库状态'), clearDeps);
+  assert.equal(agyFirst.handled, 'demand-agy-fallback');
+  assert.equal(agyFirst.unrestricted, true);
+  assert.equal(agyFirst.createdFresh, true);
+  assert.equal(agyFirst.conversationId, clearAgyId);
+  assert.equal(hubState(readState(clearEnv)).target, 'antigravity-aaaaaaaa');
+  assert.equal(hubState(readState(clearEnv)).pendingNewSession, null);
+  assert.ok(hubState(readState(clearEnv)).unrestrictedSessions.includes('antigravity:' + clearAgyId));
+
+  // Freshly materialized headless agy session is registered (not offline) and immediately visible in /who
   {
     const inspectRoom = new Room(null, clearEnv.ROOM_HOME);
     try {
@@ -1786,17 +1809,32 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     assert.match(cardText, /<font color='grey'>其他<\/font>/);
   }
 
-  // Follow-up message to the /clear agy session keeps --dangerously-skip-permissions without --sandbox
-  const agyFollowup = await handleBotMessage(mkMsg('om_cmd_clear_agy_msg', '检查一下仓库状态'), clearDeps);
+  // Follow-up message to the /clear agy session resumes --conversation and keeps --dangerously-skip-permissions without --sandbox
+  const agyFollowup = await handleBotMessage(mkMsg('om_cmd_clear_agy_msg', '顺便看下 diff'), clearDeps);
   assert.equal(agyFollowup.handled, 'demand-agy-fallback');
   assert.equal(agyFollowup.unrestricted, true);
 
-  // /clear codex runs with --dangerously-bypass-approvals-and-sandbox, and follow-up resume keeps it
+  // /clear codex arms lazy creation; first real demand runs codex exec, follow-up runs codex exec resume
   const codexClear = await handleBotMessage(mkMsg('om_cmd_clear_codex', '/clear codex'), clearDeps);
   assert.equal(codexClear.handled, 'clear');
   assert.equal(codexClear.host, 'codex');
+  assert.equal(codexClear.pending, true);
   assert.equal(codexClear.unrestricted, true);
+  assert.equal(hubState(readState(clearEnv)).pendingNewSession?.host, 'codex');
+
+  // Verify /to cancels an armed lazy /clear cleanly, then re-arm /clear codex
+  const cancelByTo = await handleBotMessage(mkMsg('om_cmd_to_cancel_clear', '/to antigravity-aaaaaaaa'), clearDeps);
+  assert.equal(cancelByTo.handled, 'to');
+  assert.equal(hubState(readState(clearEnv)).pendingNewSession, null);
+  await handleBotMessage(mkMsg('om_cmd_clear_codex_2', '/clear codex'), clearDeps);
+
+  const codexFirst = await handleBotMessage(mkMsg('om_cmd_clear_codex_first', '跑下测试'), clearDeps);
+  assert.equal(codexFirst.handled, 'demand-codex-fallback');
+  assert.equal(codexFirst.unrestricted, true);
+  assert.equal(codexFirst.createdFresh, true);
+  assert.equal(codexFirst.threadId, clearCodexId);
   assert.equal(hubState(readState(clearEnv)).target, 'codex-11111111');
+  assert.equal(hubState(readState(clearEnv)).pendingNewSession, null);
   assert.ok(hubState(readState(clearEnv)).unrestrictedSessions.includes('codex:' + clearCodexId));
 
   // Freshly cleared headless codex session is registered (not offline) and immediately visible in /who
@@ -2009,7 +2047,7 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     configureHub({ target: 'codex-11111111' }, clearEnv);
   }
 
-  const codexFollowup = await handleBotMessage(mkMsg('om_cmd_clear_codex_msg', '跑下测试'), clearDeps);
+  const codexFollowup = await handleBotMessage(mkMsg('om_cmd_clear_codex_msg', '再跑一遍'), clearDeps);
   assert.equal(codexFollowup.handled, 'demand-codex-fallback');
   assert.equal(codexFollowup.unrestricted, true);
 
@@ -2018,12 +2056,20 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     .split('\n')
     .map((line) => JSON.parse(line));
   assert.equal(recorded.length, 4);
+  // First agy call creates the session using the real user prompt first (no dummy init prompt, no --conversation)
+  assert.equal(recorded[0].argv.includes('--conversation'), false);
   assert.ok(recorded[0].argv.includes('--dangerously-skip-permissions'));
   assert.equal(recorded[0].argv.includes('--sandbox'), false);
+  assert.ok(recorded[0].argv[recorded[0].argv.indexOf('-p') + 1].startsWith('检查一下仓库状态'));
+  // Second agy call resumes --conversation with unrestricted flags
   assert.ok(recorded[1].argv.includes('--conversation') && recorded[1].argv.includes(clearAgyId));
   assert.ok(recorded[1].argv.includes('--dangerously-skip-permissions'));
   assert.equal(recorded[1].argv.includes('--sandbox'), false);
+  // First codex call creates the thread using the real user prompt first
   assert.ok(recorded[2].argv.includes('exec') && recorded[2].argv.includes('--dangerously-bypass-approvals-and-sandbox'));
+  assert.equal(recorded[2].argv.includes('resume'), false);
+  assert.ok(recorded[2].argv.at(-1).startsWith('跑下测试'));
+  // Second codex call resumes the thread with unrestricted flags
   assert.ok(recorded[3].argv.includes('resume') && recorded[3].argv.includes('--dangerously-bypass-approvals-and-sandbox'));
 
   // Optional live ConversationService creation when explicitly injected

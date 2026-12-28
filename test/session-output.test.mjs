@@ -163,14 +163,20 @@ test('room sessions enriches antigravity and codex sessions with titles and regi
 
   // Backslashes are not double-escaped and emoji titles truncate on codepoint boundaries
   const agyId2 = '5567f7ea-0fe5-467b-879b-26bbd814a3a8';
+  const agyId3 = '6667f7ea-0fe5-467b-879b-26bbd814a3a8';
   const longEmoji = 'a\\b ' + '😀'.repeat(70);
   const agyDb2 = new DatabaseSync(join(agyDataDir, 'conversation_summaries.db'));
   agyDb2
     .prepare('INSERT INTO conversation_summaries(conversation_id, title, preview, workspace_uris) VALUES(?, ?, ?, ?)')
     .run(agyId2, longEmoji, '', '[]');
+  agyDb2
+    .prepare('INSERT INTO conversation_summaries(conversation_id, title, preview, workspace_uris) VALUES(?, ?, ?, ?)')
+    .run(agyId3, '', '排查打包报错\n\n[飞书 Bot 派单 · 消息 om_1] 请直接处理并输出最终答复', '[]');
   agyDb2.close();
   run(`antigravity:${agyId2}`, 'join');
+  run(`antigravity:${agyId3}`, 'join');
   const jsonEntries = JSON.parse(run('', 'sessions', '--json')).entries;
+  assert.equal(jsonEntries.find((e) => e.address === `antigravity:${agyId3}`)?.title, '排查打包报错');
   const entry2 = jsonEntries.find(e => e.address === `antigravity:${agyId2}`);
   assert.ok(entry2.title.startsWith('a\\b 😀'));
   assert.ok(!entry2.title.includes('\\\\'), 'JSON title must not be pre-escaped');

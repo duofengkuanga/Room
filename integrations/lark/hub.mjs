@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { extractCodexRolloutReply, findCodexRolloutPath } from '../../lib/codex-rollout.mjs';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
@@ -37,7 +37,6 @@ import {
 
 const USAGE_TIMEOUT_MS = 20_000;
 const MAX_USAGE_STDOUT_BYTES = 512 * 1024;
-const CLEAR_INIT_PROMPT = '新会话已由飞书 /clear 创建，仅简短回复「已就绪」。';
 
 const HANDLED_HUB_KEEP = 500;
 const PENDING_DEMAND_KEEP = 100;
@@ -64,9 +63,22 @@ function emptyHub() {
     cardMessageId: null,
     cardCreatedAt: 0,
     cardFingerprint: '',
+    pendingNewSession: null,
     handledEvents: [],
     pendingDemands: [],
     unrestrictedSessions: []
+  };
+}
+
+function normalizePendingNewSession(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const host = raw.host === 'codex' ? 'codex' : raw.host === 'antigravity' ? 'antigravity' : null;
+  if (!host) return null;
+  return {
+    host,
+    cwd: typeof raw.cwd === 'string' && raw.cwd.trim() ? raw.cwd : null,
+    unrestricted: raw.unrestricted !== false,
+    queueKey: typeof raw.queueKey === 'string' && raw.queueKey.trim() ? raw.queueKey : null
   };
 }
 
@@ -75,6 +87,7 @@ export function hubState(state) {
   const h = {
     ...emptyHub(),
     ...raw,
+    pendingNewSession: normalizePendingNewSession(raw.pendingNewSession),
     handledEvents: Array.isArray(raw.handledEvents) ? raw.handledEvents : [],
     pendingDemands: Array.isArray(raw.pendingDemands) ? raw.pendingDemands : [],
     unrestrictedSessions: Array.isArray(raw.unrestrictedSessions) ? raw.unrestrictedSessions : []
@@ -87,6 +100,10 @@ export function configureHub(patch, env = process.env) {
   return updateState(env, (state) => {
     const h = hubState(state);
     Object.assign(h, patch);
+    if (typeof patch?.target === 'string' && patch.target.trim() && !Object.hasOwn(patch, 'pendingNewSession')) {
+      h.pendingNewSession = null;
+    }
+    h.pendingNewSession = normalizePendingNewSession(h.pendingNewSession);
     if (h.handledEvents.length > HANDLED_HUB_KEEP) {
       h.handledEvents = h.handledEvents.slice(-HANDLED_HUB_KEEP);
     }
@@ -593,8 +610,16 @@ function formatDemandNote(body, event, profile, targetAddress = null) {
   ].join('\n');
 }
 
-function formatAgyDemandPrompt(body, event) {
+function formatAgyDemandPrompt(body, event, { firstTurn = false } = {}) {
   const content = clipUtf8Bytes(neutralizeWakeBody(body), DEMAND_BYTES);
+  if (firstTurn) {
+    return [
+      content,
+      '',
+      `[飞书 Bot 派单 · 消息 ${singleLine(event.message_id)}] 请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 以免重复发送。`,
+      '当前为后台无界面执行模式：优先基于当前工作区内容作答，避免读取非必要的受保护配置目录；若需提权命令、读写受保护/项目外文件或向用户提问，请正常发起调用（已接入飞书审批卡等待确认），若被拒绝请直接依据已有信息完成答复，勿重复尝试。'
+    ].join('\n');
+  }
   return [
     `[飞书 Bot 新需求] 本人通过飞书个人指挥台发来指令（消息 ${singleLine(event.message_id)}）。`,
     '请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 以免重复发送。',
@@ -605,8 +630,16 @@ function formatAgyDemandPrompt(body, event) {
   ].join('\n');
 }
 
-function formatCodexDemandPrompt(body, event) {
+function formatCodexDemandPrompt(body, event, { firstTurn = false } = {}) {
   const content = clipUtf8Bytes(neutralizeWakeBody(body), DEMAND_BYTES);
+  if (firstTurn) {
+    return [
+      content,
+      '',
+      `[飞书 Bot 派单 · 消息 ${singleLine(event.message_id)}] 请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 或 room reply 以免重复发送。`,
+      '当前为后台无界面执行模式：优先基于当前工作区内容作答；若触发权限审批或提问（已接入飞书待办卡），请等待确认，若被拒绝请直接依据已有信息完成答复，勿重复尝试。'
+    ].join('\n');
+  }
   return [
     `[飞书 Bot 新需求] 本人通过飞书个人指挥台发来指令（消息 ${singleLine(event.message_id)}）。`,
     '请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 或 room reply 以免重复发送。',
@@ -2383,55 +2416,63 @@ export async function createFreshHubSession({ host = null, hub = null, env = pro
       ? 'codex'
       : host === 'agy' || host === 'antigravity'
         ? 'antigravity'
-        : currentResolved.address?.startsWith('codex:')
-          ? 'codex'
-          : 'antigravity';
-  const cwd = currentResolved.cwd || existingDir(currentHub?.defaultCwd) || homedir();
+        : currentHub?.pendingNewSession?.host
+          ? currentHub.pendingNewSession.host
+          : currentResolved.address?.startsWith('codex:')
+            ? 'codex'
+            : 'antigravity';
+  const cwd =
+    currentResolved.cwd ||
+    existingDir(currentHub?.pendingNewSession?.cwd) ||
+    existingDir(currentHub?.defaultCwd) ||
+    homedir();
 
   if (normalizedHost === 'antigravity') {
-    const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
-    if (agyBin && !deps.createAgySession) {
-      const res = deps.runAgy
-        ? await deps.runAgy({ conversationId: null, prompt: CLEAR_INIT_PROMPT, cwd, target: null, event: null, unrestricted })
-        : await runAgyConversation({ bin: agyBin, conversationId: null, prompt: CLEAR_INIT_PROMPT, cwd, env, timeoutS: 120, signal, unrestricted });
-      if (!res?.ok || !res.conversationId) {
-        return { ok: false, host: 'antigravity', error: singleLine(res?.error || '未能获取新 Antigravity 会话 ID') };
+    if (deps.createAgySession) {
+      const roomHome = env?.ROOM_HOME || join(env?.HOME || homedir(), '.room');
+      const liveRes = await deps.createAgySession({ home: roomHome, env, preferredAddress: currentResolved.address, cwd });
+      if (liveRes?.ok && liveRes.address) {
+        const boundTarget = registerFreshHubPeer(liveRes.address, liveRes.cwd || cwd, env, 'available');
+        if (unrestricted) recordUnrestrictedSession(liveRes.address, env);
+        configureHub({ target: boundTarget, defaultCwd: liveRes.cwd || cwd, pendingNewSession: null }, env);
+        return { ok: true, host: 'antigravity', address: liveRes.address, target: boundTarget, mode: 'live', unrestricted };
       }
-      const address = 'antigravity:' + String(res.conversationId).toLowerCase();
-      const boundTarget = registerFreshHubPeer(address, cwd, env, 'registered');
-      if (unrestricted) recordUnrestrictedSession(address, env);
-      configureHub({ target: boundTarget, defaultCwd: cwd }, env);
-      return { ok: true, host: 'antigravity', address, target: boundTarget, mode: unrestricted ? 'unrestricted' : 'offline', unrestricted };
+      return { ok: false, host: 'antigravity', error: liveRes?.error || '未能创建 Antigravity 会话' };
     }
-
-    const roomHome = env?.ROOM_HOME || join(env?.HOME || homedir(), '.room');
-    const liveRes = deps.createAgySession
-      ? await deps.createAgySession({ home: roomHome, env, preferredAddress: currentResolved.address, cwd })
-      : await createHostSession('antigravity', { home: roomHome, env, preferredAddress: currentResolved.address, cwd });
-    if (liveRes?.ok && liveRes.address) {
-      const boundTarget = registerFreshHubPeer(liveRes.address, liveRes.cwd || cwd, env, 'available');
-      if (unrestricted) recordUnrestrictedSession(liveRes.address, env);
-      configureHub({ target: boundTarget, defaultCwd: liveRes.cwd || cwd }, env);
-      return { ok: true, host: 'antigravity', address: liveRes.address, target: boundTarget, mode: 'live', unrestricted };
+    const agyBin = deps.runAgy ? 'injected' : findAgyBinary(env);
+    if (!agyBin) {
+      const roomHome = env?.ROOM_HOME || join(env?.HOME || homedir(), '.room');
+      const liveRes = await createHostSession('antigravity', { home: roomHome, env, preferredAddress: currentResolved.address, cwd });
+      if (liveRes?.ok && liveRes.address) {
+        const boundTarget = registerFreshHubPeer(liveRes.address, liveRes.cwd || cwd, env, 'available');
+        if (unrestricted) recordUnrestrictedSession(liveRes.address, env);
+        configureHub({ target: boundTarget, defaultCwd: liveRes.cwd || cwd, pendingNewSession: null }, env);
+        return { ok: true, host: 'antigravity', address: liveRes.address, target: boundTarget, mode: 'live', unrestricted };
+      }
+      return { ok: false, host: 'antigravity', error: liveRes?.error || '未找到本机 agy 可执行文件' };
     }
-    return { ok: false, host: 'antigravity', error: liveRes?.error || '未找到本机 agy 可执行文件' };
+  } else {
+    const codexBin = deps.runCodex ? 'injected' : findCodexBinary(env);
+    if (!codexBin) {
+      return { ok: false, host: 'codex', error: '未找到本机 codex 可执行文件' };
+    }
   }
 
-  const codexBin = deps.runCodex ? 'injected' : findCodexBinary(env);
-  if (!codexBin) {
-    return { ok: false, host: 'codex', error: '未找到本机 codex 可执行文件' };
-  }
-  const res = deps.runCodex
-    ? await deps.runCodex({ threadId: null, prompt: CLEAR_INIT_PROMPT, cwd, target: null, event: null, unrestricted })
-    : await runCodexConversation({ bin: codexBin, threadId: null, prompt: CLEAR_INIT_PROMPT, cwd, env, timeoutS: 120, signal, unrestricted });
-  if (!res?.ok || !res.threadId) {
-    return { ok: false, host: 'codex', error: singleLine(res?.error || '未能获取新 Codex 会话 ID') };
-  }
-  const address = 'codex:' + String(res.threadId).toLowerCase();
-  const boundTarget = registerFreshHubPeer(address, cwd, env, 'registered');
-  if (unrestricted) recordUnrestrictedSession(address, env);
-  configureHub({ target: boundTarget, defaultCwd: cwd }, env);
-  return { ok: true, host: 'codex', address, target: boundTarget, mode: unrestricted ? 'unrestricted' : 'exec', unrestricted };
+  // Lazy creation: avoid sending a dummy init prompt that pollutes session preview/title and wastes a turn.
+  // The first real user demand will create the new session directly with the user's actual prompt.
+  const queueKey = `pending:${normalizedHost}:${randomUUID()}`;
+  const pendingNewSession = { host: normalizedHost, cwd, unrestricted: Boolean(unrestricted), queueKey };
+  configureHub({ target: null, defaultCwd: cwd, pendingNewSession }, env);
+  return {
+    ok: true,
+    host: normalizedHost,
+    address: null,
+    target: null,
+    cwd,
+    mode: 'lazy',
+    pending: true,
+    unrestricted: Boolean(unrestricted)
+  };
 }
 
 function escapeInlineMd(text) {
@@ -2577,16 +2618,25 @@ function classifyHubWhoPeers(peers, h, env) {
 export function buildHubWhoCard(peers, h, env) {
   const { listed, current, others, onlineCount, standbyCount } = classifyHubWhoPeers(peers, h, env);
   const othersShown = others.slice(0, 12);
+  const pendingNew = !current ? normalizePendingNewSession(h?.pendingNewSession) : null;
+  const pendingHostLabel = pendingNew ? (pendingNew.host === 'codex' ? 'Codex' : 'Antigravity') : '';
 
   const currentSummary = current
     ? singleLine(current.name || current.id || current.address)
-    : h.target
-      ? singleLine(h.target)
-      : '未设置';
-  const subtitle = listed.length > 0 ? `在线 ${onlineCount} · 待机 ${standbyCount}` : '暂无可用会话';
+    : pendingNew
+      ? `待新开 ${pendingHostLabel} 会话`
+      : h.target
+        ? singleLine(h.target)
+        : '未设置';
+  const subtitle =
+    listed.length > 0
+      ? `在线 ${onlineCount} · 待机 ${standbyCount}`
+      : pendingNew
+        ? `待新开 ${pendingHostLabel} 会话`
+        : '暂无可用会话';
 
   const elements = [];
-  if (listed.length === 0) {
+  if (listed.length === 0 && !pendingNew) {
     elements.push({
       tag: 'column_set',
       flex_mode: 'none',
@@ -2619,6 +2669,46 @@ export function buildHubWhoCard(peers, h, env) {
       const currentCard = buildWhoItemCard(current, true, othersShown.length === 0);
       if (othersShown.length > 0) currentCard.margin = '0px 0px 12px 0px';
       elements.push(currentCard);
+    } else if (pendingNew) {
+      const pendingDir = pendingNew.cwd ? basename(pendingNew.cwd) || pendingNew.cwd : '';
+      const metaParts = [formatAgentTag(pendingNew.host)];
+      if (pendingDir) metaParts.push(`<font color='grey'>项目</font> ${escapeInlineMd(clipText(singleLine(pendingDir), 24))}`);
+      if (pendingNew.unrestricted) metaParts.push("<text_tag color='orange'>无沙盒</text_tag>");
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        margin: othersShown.length > 0 ? '0px 0px 12px 0px' : '0px',
+        columns: [
+          {
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            background_style: 'blue-50',
+            padding: '12px 14px',
+            vertical_spacing: '4px',
+            elements: [
+              {
+                tag: 'markdown',
+                content: `**待新开 ${pendingHostLabel} 会话** <text_tag color='blue'>待创建</text_tag>`,
+                text_size: 'normal',
+                margin: '0px'
+              },
+              {
+                tag: 'markdown',
+                content: metaParts.join('  '),
+                text_size: 'notation',
+                margin: '0px'
+              },
+              {
+                tag: 'markdown',
+                content: "<font color='grey'>发送下一条消息时自动以真实需求创建（点下方「切换」可取消）。</font>",
+                text_size: 'notation',
+                margin: '0px'
+              }
+            ]
+          }
+        ]
+      });
     } else {
       elements.push({
         tag: 'column_set',
@@ -2718,13 +2808,18 @@ async function formatHubWhoText(h, env, preloadedPeers = null) {
     return meta ? `${icon} ${idLabel}${mark}\n   ${meta}` : `${icon} ${idLabel}${mark}`;
   };
 
-  if (!visible.length) {
+  const pendingNew = !current ? normalizePendingNewSession(h?.pendingNewSession) : null;
+  if (!visible.length && !pendingNew) {
     return '当前本机没有已登记会话。\n请在目标 Codex / agy 对话中发送 /room 或运行 room join 登记。';
   }
 
   const lines = [`本机会话（在线 ${onlineCount} · 待机 ${standbyCount}）`];
   if (current) {
     lines.push('', '【当前】', formatEntry(current));
+  } else if (pendingNew) {
+    const hostLabel = pendingNew.host === 'codex' ? 'Codex' : 'Antigravity';
+    const dirLabel = pendingNew.cwd ? ` · ${singleLine(basename(pendingNew.cwd) || pendingNew.cwd)}` : '';
+    lines.push('', '【当前】', `🆕 待新开 ${hostLabel} 会话${pendingNew.unrestricted ? '（无沙盒最大权限）' : ''}${dirLabel} · 下条消息自动创建`);
   }
   if (others.length) {
     lines.push('', `【其他 (${others.length})】`, ...others.slice(0, 12).map(formatEntry));
@@ -2746,7 +2841,7 @@ async function switchHubTarget(rawTarget, h, deps) {
     await sendBotText(run, h.ownerOpenId, `未找到会话「${singleLine(target)}」，请先发 /who 确认可用会话。`).catch(() => {});
     return { ok: false, handled: 'to-not-found', target };
   }
-  const updatedHub = configureHub({ target }, env);
+  const updatedHub = configureHub({ target, pendingNewSession: null }, env);
   await sendBotText(
     run,
     h.ownerOpenId,
@@ -2792,7 +2887,7 @@ export async function handleBotMessage(event, deps) {
       'Room 飞书个人指挥台指令：',
       '• /who — 查看本机在线和已登记会话',
       '• /to <会话别名|短ID|地址> — 切换默认接单会话',
-      '• /clear [agy|codex] — 新开无沙盒最大权限会话并切换为默认接单',
+      '• /clear [agy|codex] — 准备新开无沙盒最大权限会话（下条消息自动创建）',
       '• /status — 查看守护进程、版本、离机状态与待办统计',
       '• /usg [agy|codex] — 查看 Antigravity 与 Codex 剩余额度及到期时间',
       '• /away [on|off|status] — 切换离机审批模式',
@@ -2830,7 +2925,11 @@ export async function handleBotMessage(event, deps) {
   if (toCmd) {
     const rawTarget = toCmd[1]?.trim();
     if (!rawTarget) {
-      const cur = h.target ? `当前默认接单会话：${singleLine(h.target)}` : '当前尚未配置默认接单会话。';
+      const cur = h.target
+        ? `当前默认接单会话：${singleLine(h.target)}`
+        : h.pendingNewSession
+          ? `当前已通过 /clear 准备新开 ${h.pendingNewSession.host === 'codex' ? 'Codex' : 'Antigravity'} 会话（发下条消息自动创建）。`
+          : '当前尚未配置默认接单会话。';
       await sendBotText(run, h.ownerOpenId, `${cur}\n用法：/to <会话别名|短ID|地址>（先发 /who 查看可选会话）`).catch(() => {});
       return { handled: 'to-status', target: h.target };
     }
@@ -2852,10 +2951,15 @@ export async function handleBotMessage(event, deps) {
       : 0;
     const activeDemands = h.pendingDemands.filter((d) => d && d.id && (d.at || 0) >= nowMs - PENDING_DEMAND_TTL_MS).length;
     const profile = larkProfile(env);
+    const defaultTargetLine = h.target
+      ? singleLine(h.target)
+      : h.pendingNewSession
+        ? `待新开 ${h.pendingNewSession.host === 'codex' ? 'Codex' : 'Antigravity'} 会话${h.pendingNewSession.unrestricted ? '（无沙盒最大权限）' : ''}（下条消息自动创建）`
+        : '未设置（发 /to <会话> 设置）';
     const lines = [
       `Room Lark Hub${profile ? ` (${singleLine(profile)})` : ''}`,
       `版本：v${roomVersion}`,
-      `默认接单：${h.target ? singleLine(h.target) : '未设置（发 /to <会话> 设置）'}`,
+      `默认接单：${defaultTargetLine}`,
       `离机模式：${away ? '🌙 已开启 (on)' : '☀️ 已关闭 (off)'}`,
       `待办模式：${gateMode === 'all' ? '全量审批 (all)' : '仅拍板提问 (questions)'}`,
       `待办审批：${pendingCount} 项 · 待回传任务：${activeDemands} 项`,
@@ -2877,8 +2981,19 @@ export async function handleBotMessage(event, deps) {
         return { handled: 'clear-failed', error: res?.error || 'unknown' };
       }
       const hostLabel = res.host === 'codex' ? 'Codex' : 'Antigravity';
-      const suffix = res.target && res.target !== res.address ? ` (${res.address})` : '';
       const permNote = res.unrestricted ? '（无沙盒最大权限）' : '';
+      if (res.pending) {
+        const dirName = res.cwd ? singleLine(basename(res.cwd) || res.cwd) : '';
+        const dirNote = dirName ? `，目录：${dirName}` : '';
+        await sendBotText(
+          run,
+          h.ownerOpenId,
+          `已准备新开 ${hostLabel} 会话${permNote}${dirNote}：下一条消息将直接作为新会话首轮发送（发 /to <会话> 可取消）。`
+        ).catch(() => {});
+        log(`hub: /clear armed lazy ${res.host} session (cwd=${res.cwd || 'default'})`);
+        return { handled: 'clear', host: res.host, address: null, target: null, cwd: res.cwd, mode: 'lazy', pending: true, unrestricted: Boolean(res.unrestricted) };
+      }
+      const suffix = res.target && res.target !== res.address ? ` (${res.address})` : '';
       await sendBotText(run, h.ownerOpenId, `已新开 ${hostLabel} 会话${permNote}并切换为默认接单：${singleLine(res.target || res.address)}${suffix}`).catch(() => {});
       log(`hub: /clear created ${res.address} (${res.mode || 'ok'}) and switched target -> ${res.target}`);
       return { handled: 'clear', host: res.host, address: res.address, target: res.target, mode: res.mode, unrestricted: Boolean(res.unrestricted) };
@@ -2949,6 +3064,208 @@ export async function handleBotMessage(event, deps) {
   // Always try standard Room delivery first so live interactive Antigravity windows receive
   // real-time agentapi wakes (and Codex / Pi / agy:receiver use their native adapters).
   const route = parseDemandRouting(text, h.target);
+
+  // Lazy `/clear`: materialize the new session directly from the user's first real demand
+  // so the first prompt is the actual task (preserving title/preview & rename hooks).
+  if (!route.explicitTarget && h.pendingNewSession) {
+    const pendingSpec = h.pendingNewSession;
+    const host = pendingSpec.host;
+    const workDir = existingDir(pendingSpec.cwd) || existingDir(h.defaultCwd) || homedir();
+    const unrestricted = Boolean(pendingSpec.unrestricted);
+    const queueKey = pendingSpec.queueKey || `pending:${host}:${workDir}`;
+    const bin =
+      host === 'codex'
+        ? deps.runCodex
+          ? 'injected'
+          : findCodexBinary(env)
+        : deps.runAgy
+          ? 'injected'
+          : findAgyBinary(env);
+    if (!bin) {
+      await sendBotText(run, h.ownerOpenId, `新开 ${host === 'codex' ? 'Codex' : 'Antigravity'} 会话失败：未找到本机 ${host === 'codex' ? 'codex' : 'agy'} 可执行文件。`).catch(() => {});
+      return { handled: 'demand-failed', error: 'missing-binary' };
+    }
+
+    const runLazyTurn = async () => {
+      const latestHub = hubState(readState(env));
+      const stillPending = Boolean(
+        latestHub.pendingNewSession &&
+          latestHub.pendingNewSession.host === host &&
+          (pendingSpec.queueKey ? latestHub.pendingNewSession.queueKey === pendingSpec.queueKey : true)
+      );
+      let existingId = null;
+      let existingTarget = null;
+      let existingAddress = null;
+      if (!stillPending && latestHub.target) {
+        const latestResolved = resolveHubTarget(latestHub.target, env);
+        const prefix = host === 'codex' ? 'codex:' : 'antigravity:';
+        if (latestResolved.address?.startsWith(prefix)) {
+          existingAddress = latestResolved.address;
+          existingId = latestResolved.address.slice(prefix.length);
+          existingTarget = latestHub.target;
+        }
+      }
+      const isFirstTurn = !existingId;
+      const prompt =
+        host === 'codex'
+          ? formatCodexDemandPrompt(route.body, event, { firstTurn: isFirstTurn })
+          : formatAgyDemandPrompt(route.body, event, { firstTurn: isFirstTurn });
+      const label = existingTarget || (host === 'codex' ? '新 Codex 会话' : '新 Antigravity 会话');
+
+      if (host === 'antigravity') {
+        let currentPrompt = prompt;
+        let currentMsgId = event.message_id;
+        let activeConvId = existingId;
+        let activeTarget = existingTarget;
+        let activeAddress = existingAddress;
+        let lastRes = null;
+        while (true) {
+          log(`hub: ${activeConvId ? 'unrestricted' : 'lazy-clear'} agy turn for ${activeTarget || label} (${activeConvId || 'new'}) on ${currentMsgId}`);
+          const res = deps.runAgy
+            ? await deps.runAgy({ conversationId: activeConvId, prompt: currentPrompt, cwd: workDir, target: activeTarget, event, unrestricted })
+            : await runAgyConversation({ bin, conversationId: activeConvId, prompt: currentPrompt, cwd: workDir, env, signal: deps.signal, unrestricted });
+          lastRes = res;
+          if (res?.ok && res.conversationId && !activeConvId) {
+            activeConvId = String(res.conversationId).toLowerCase();
+            activeAddress = 'antigravity:' + activeConvId;
+            activeTarget = registerFreshHubPeer(activeAddress, workDir, env, 'registered');
+            if (unrestricted) recordUnrestrictedSession(activeAddress, env);
+            updateState(env, (state) => {
+              const cur = hubState(state);
+              const matchesPending =
+                cur.pendingNewSession &&
+                cur.pendingNewSession.host === 'antigravity' &&
+                (pendingSpec.queueKey ? cur.pendingNewSession.queueKey === pendingSpec.queueKey : true);
+              if (matchesPending) {
+                cur.target = activeTarget;
+                cur.defaultCwd = workDir;
+                cur.pendingNewSession = null;
+              }
+            });
+            log(`hub: lazy /clear materialized ${activeAddress} -> ${activeTarget}`);
+          }
+          if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
+            const sent = await sendSmartBotReply(
+              run,
+              h.ownerOpenId,
+              res.response,
+              { target: activeTarget || label, address: activeAddress, env },
+              log
+            ).catch((error) => ({
+              ok: false,
+              error: { message: error?.message || String(error) }
+            }));
+            if (sent.ok) {
+              log(`hub: replied to Lark from agy turn ${activeTarget || label} (${activeConvId || 'new'})`);
+            } else {
+              log(`hub: failed sending agy reply for ${activeTarget || label}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+            }
+          } else {
+            const errMsg = singleLine(res?.error || '未知错误');
+            log(`hub: agy turn failed for ${activeTarget || label} (${activeConvId || 'new'}): ${errMsg}`);
+            await sendBotText(run, h.ownerOpenId, formatHostTurnError(errMsg, { target: activeTarget || label, host: 'antigravity' })).catch(() => {});
+          }
+          if (!activeConvId || deps.signal?.aborted) break;
+          const unconsumed = drainAgyInjects(activeConvId, env, deps.now ? deps.now() : Date.now());
+          if (!unconsumed.length) break;
+          log(`hub: ${unconsumed.length} unconsumed agy inject(s) for ${activeConvId}, continuing immediately`);
+          const mergedBody =
+            unconsumed.length === 1
+              ? unconsumed[0].body
+              : unconsumed.map((item, idx) => `${idx + 1}. ${item.body}`).join('\n\n');
+          const nextMsgId = unconsumed.at(-1)?.messageId || currentMsgId;
+          currentPrompt = formatAgyDemandPrompt(mergedBody, { message_id: nextMsgId });
+          currentMsgId = nextMsgId;
+        }
+        return lastRes;
+      }
+
+      log(`hub: ${existingId ? 'unrestricted' : 'lazy-clear'} codex turn for ${label} (${existingId || 'new'}) on ${event.message_id}`);
+      const res = deps.runCodex
+        ? await deps.runCodex({ threadId: existingId, prompt, cwd: workDir, target: existingTarget, event, unrestricted })
+        : await runCodexConversation({ bin, threadId: existingId, prompt, cwd: workDir, env, signal: deps.signal, unrestricted });
+      let activeThreadId = existingId;
+      let activeAddress = existingAddress;
+      let activeTarget = existingTarget;
+      if (res?.ok && res.threadId && !activeThreadId) {
+        activeThreadId = String(res.threadId).toLowerCase();
+        activeAddress = 'codex:' + activeThreadId;
+        activeTarget = registerFreshHubPeer(activeAddress, workDir, env, 'registered');
+        if (unrestricted) recordUnrestrictedSession(activeAddress, env);
+        updateState(env, (state) => {
+          const cur = hubState(state);
+          const matchesPending =
+            cur.pendingNewSession &&
+            cur.pendingNewSession.host === 'codex' &&
+            (pendingSpec.queueKey ? cur.pendingNewSession.queueKey === pendingSpec.queueKey : true);
+          if (matchesPending) {
+            cur.target = activeTarget;
+            cur.defaultCwd = workDir;
+            cur.pendingNewSession = null;
+          }
+        });
+        log(`hub: lazy /clear materialized ${activeAddress} -> ${activeTarget}`);
+      }
+      if (res?.ok && typeof res.response === 'string' && res.response.trim()) {
+        const sent = await sendSmartBotReply(
+          run,
+          h.ownerOpenId,
+          res.response,
+          { target: activeTarget || label, address: activeAddress, env },
+          log
+        ).catch((error) => ({
+          ok: false,
+          error: { message: error?.message || String(error) }
+        }));
+        if (sent.ok) {
+          log(`hub: replied to Lark from codex turn ${activeTarget || label} (${activeThreadId || 'new'})`);
+        } else {
+          log(`hub: failed sending codex reply for ${activeTarget || label}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+        }
+      } else {
+        const errMsg = singleLine(res?.error || '未知错误');
+        log(`hub: codex turn failed for ${activeTarget || label} (${activeThreadId || 'new'}): ${errMsg}`);
+        await sendBotText(run, h.ownerOpenId, formatHostTurnError(errMsg, { target: activeTarget || label, host: 'codex' })).catch(() => {});
+      }
+      return res;
+    };
+
+    const scheduler = deps.scheduleTurnJob || deps.scheduleAgyJob;
+    const depthFn = deps.turnQueueDepth || deps.agyQueueDepth;
+    const hostLabel = host === 'codex' ? 'Codex' : 'Antigravity';
+    const resultBase =
+      host === 'codex'
+        ? { handled: 'demand-codex-fallback', target: null, threadId: null, unrestricted, createdFresh: true }
+        : { handled: 'demand-agy-fallback', target: null, conversationId: null, unrestricted, createdFresh: true };
+    if (scheduler) {
+      const ahead = typeof depthFn === 'function' ? depthFn(queueKey) : 0;
+      const ack =
+        ahead > 0
+          ? `新 ${hostLabel} 会话创建中，已加入队列（前方 ${ahead} 项），完成后自动回复。`
+          : unrestricted
+            ? '[啊？][啊？][啊？]在看了，别叫'
+            : `已用本条需求新开 ${hostLabel} 会话，完成后自动回复。`;
+      await sendBotText(run, h.ownerOpenId, ack).catch(() => {});
+      const { promise } = scheduler(queueKey, runLazyTurn);
+      return { ...resultBase, queuedAhead: ahead, job: promise };
+    }
+    await sendBotText(
+      run,
+      h.ownerOpenId,
+      unrestricted ? '[啊？][啊？][啊？]在看了，别叫' : `已用本条需求新开 ${hostLabel} 会话，完成后自动回复。`
+    ).catch(() => {});
+    const turnRes = await runLazyTurn();
+    const afterHub = hubState(readState(env));
+    return {
+      ...resultBase,
+      target: afterHub.target,
+      ...(host === 'codex'
+        ? { threadId: turnRes?.threadId ? String(turnRes.threadId).toLowerCase() : null }
+        : { conversationId: turnRes?.conversationId ? String(turnRes.conversationId).toLowerCase() : null }),
+      queuedAhead: 0
+    };
+  }
+
   if (!route.target) {
     await sendBotText(run, h.ownerOpenId, '尚未配置默认接单会话，请先运行 room lark hub on --to <会话>，或用「#会话别名 需求内容」指定目标。').catch(() => {});
     return { handled: 'no-target' };
