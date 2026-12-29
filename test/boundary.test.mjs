@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { registerDeliveryAdapter, registerDiscoveryAdapter } from '../lib/host-registry.mjs';
+import { DatabaseSync } from '../lib/sqlite.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -102,4 +103,97 @@ test('core bus boundary isolates integrations to host-registry and forbids cross
 test('host-registry rejects excluded Claude Code adapter registrations', () => {
   assert.throws(() => registerDeliveryAdapter('claude-code', { match: () => true, deliver: async () => null }), /excludes Claude Code/);
   assert.throws(() => registerDiscoveryAdapter('claude', { discover: async () => [] }), /excludes Claude Code/);
+});
+
+test('SQLite access stays centralized in lib/sqlite.mjs and read-only access uses openReadOnlyDatabase', () => {
+  const files = ['bin', 'lib', 'integrations', 'scripts'].flatMap(collectSourceFiles).sort();
+  for (const file of files) {
+    if (file === 'lib/sqlite.mjs') continue;
+    const text = stripComments(readFileSync(join(root, file), 'utf8'));
+    assert.doesNotMatch(
+      text,
+      /['"](?:node:sqlite|bun:sqlite)['"]/,
+      `${file} must import SQLite helpers from lib/sqlite.mjs instead of node:sqlite/bun:sqlite directly`
+    );
+    assert.doesNotMatch(
+      text,
+      /new\s+DatabaseSync\s*\([^)]*read[Oo]nly\s*:\s*true/,
+      `${file} must call openReadOnlyDatabase() instead of passing readOnly/readonly to DatabaseSync`
+    );
+  }
+  assert.throws(() => new DatabaseSync(':memory:', { readOnly: true }), /openReadOnlyDatabase/);
+  assert.throws(() => new DatabaseSync(':memory:', { readonly: true }), /openReadOnlyDatabase/);
+});
+
+test('standalone bundler collects every local module imported by runtime code', () => {
+  const bundledRoots = new Set(['bin', 'lib', 'skills', 'integrations']);
+  const files = ['bin', 'lib', 'integrations'].flatMap(collectSourceFiles).sort();
+  for (const file of files) {
+    for (const { target } of extractImports(file)) {
+      const top = target.split('/')[0];
+      const allowed =
+        target === 'package.json' ||
+        (bundledRoots.has(top) &&
+          (basename(target) === 'LICENSE.upstream' ||
+            (target.startsWith('skills/') && /\.md$/i.test(target)) ||
+            /\.(?:mjs|js|json|yaml|py)$/i.test(target)));
+      assert.ok(allowed, `${file} imports ${target}, which scripts/build-standalone.mjs does not bundle`);
+      assert.ok(existsSync(join(root, target)), `${file} imports missing target ${target}`);
+    }
+  }
+});
+
+test('headless agy --dangerously-skip-permissions stays isolated and gated in integrations/lark/hub.mjs', () => {
+  const files = ['bin', 'lib', 'integrations'].flatMap(collectSourceFiles).sort();
+  for (const file of files) {
+    const text = stripComments(readFileSync(join(root, file), 'utf8'));
+    if (file === 'integrations/lark/hub.mjs') {
+      assert.match(text, /isAgyGateHookInstalled/, 'hub.mjs must check isAgyGateHookInstalled before bypassing agy prompts');
+    } else {
+      assert.doesNotMatch(
+        text,
+        /--dangerously-skip-permissions/,
+        `${file} must not pass --dangerously-skip-permissions outside integrations/lark/hub.mjs`
+      );
+    }
+  }
+});
+
+test('shipped skills/room/SKILL.md only references valid Room subcommands and repo doc/package pointers stay valid', () => {
+  const skillText = readFileSync(join(root, 'skills', 'room', 'SKILL.md'), 'utf8');
+  const helpText = readFileSync(join(root, 'lib', 'cli-help.mjs'), 'utf8');
+  const registered = new Set(['help', 'version', 'sessions', 'unregister']);
+  for (const match of helpText.matchAll(/\[\s*'([a-z][a-z0-9-]*)'\s*,/g)) registered.add(match[1]);
+
+  for (const match of skillText.matchAll(/`room\s+([a-z][a-z0-9-]*)\b/g)) {
+    assert.ok(registered.has(match[1]), `skills/room/SKILL.md references unknown subcommand: room ${match[1]}`);
+  }
+  assert.match(skillText, /excludes Claude Code/i, 'skills/room/SKILL.md must preserve the Claude Code exclusion notice');
+
+  // Every entry declared in package.json "files" must exist (prevents agents chasing ghost files).
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  for (const entry of pkg.files ?? []) {
+    assert.ok(existsSync(join(root, entry)), `package.json files entry does not exist: ${entry}`);
+  }
+
+  // Every relative markdown link across tracked markdown docs must resolve to an existing file.
+  const collectMarkdown = (dir) => {
+    const out = [];
+    for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const rel = dir === '.' ? entry.name : join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...collectMarkdown(rel));
+      else if (entry.isFile() && /\.md$/i.test(entry.name)) out.push(rel);
+    }
+    return out;
+  };
+  for (const mdFile of collectMarkdown('.')) {
+    const mdText = readFileSync(join(root, mdFile), 'utf8');
+    const mdDir = dirname(join(root, mdFile));
+    for (const match of mdText.matchAll(/\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)/g)) {
+      const link = match[1].trim();
+      if (!link || /^(?:https?:|mailto:|#)/i.test(link)) continue;
+      assert.ok(existsSync(resolve(mdDir, link)), `${mdFile} has broken relative link: ${link}`);
+    }
+  }
 });

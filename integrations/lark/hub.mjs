@@ -780,6 +780,8 @@ export function runAgyConversation({ bin, conversationId, prompt, cwd, env = pro
   if (unrestricted) {
     args.push('--dangerously-skip-permissions');
   } else if (useGateBridge) {
+    // In headless `agy -p`, PreToolUse allow does not bypass built-in tool prompts;
+    // only enable `--sandbox --dangerously-skip-permissions` when room-gate is the sole approval gate.
     args.push('--sandbox', '--dangerously-skip-permissions');
   }
 

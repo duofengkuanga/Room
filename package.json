@@ -5,7 +5,7 @@
   "type": "module",
   "os": ["darwin"],
   "cpu": ["arm64"],
-  "files": ["bin", "lib", "integrations", "skills", "scripts", "docs", "INVARIANTS.md", "install.sh"],
+  "files": ["bin", "lib", "integrations", "skills", "scripts", "docs", "install.sh"],
   "bin": {
     "room": "./bin/room.mjs"
   },

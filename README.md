@@ -4,7 +4,7 @@ Room 让 Apple Silicon Mac 上的 agent 会话彼此派任务、交换消息，�
 
 Room 对各类 agent 宿主开放，唯一永久排除的宿主是 **Claude Code**（Never Claude Code）。
 
-Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可执行文件，或从源码使用 Node.js 22.19 或更高版本运行。Codex 和 Pi 是第一组实机验证用的宿主。其他工具可以通过宿主插件、CLI 或 JavaScript API 接入。[功能对照与验证边界](docs/functional-parity.md)
+Room 通过 SQLite 保存请求、回信和频道历史。可以使用独立可执行文件，或从源码使用 Node.js 22.19 或更高版本运行。Codex 和 Pi 是第一组实机验证用的宿主。其他工具可以通过宿主插件、CLI 或 JavaScript API 接入。
 
 ## 在聊天里用 Room
 
@@ -74,11 +74,11 @@ room doctor                   # 在终端检查所选宿主的安装状态
 
 在 Pi 中还可以输入 `/room inbox` 看收件箱，或输入 `/room reply <消息ID> <结果>` 回到原会话。Codex 桌面的菜单会列出已启用的技能。[Codex 桌面斜杠菜单](https://learn.chatgpt.com/docs/reference/slash-commands#use-a-slash-command)
 
-除 Codex、Pi 外，Room 还接入了 OpenCode V2、Hermes、Grok Build 和 Antigravity CLI。cmux 可以给已接入的终端会话绑定地址。Mac 上已验证 Codex 与 Pi 双向往返，也已从 Codex 向 agy 独立接收端派发设计任务并收到关联回信。[各宿主的用法](integrations/hosts/README.md) · [验证范围](docs/functional-parity.md)
+除 Codex、Pi 外，Room 还接入了 OpenCode V2、Hermes、Grok Build 和 Antigravity CLI。cmux 可以给已接入的终端会话绑定地址。Mac 上已验证 Codex 与 Pi 双向往返，也已从 Codex 向 agy 独立接收端派发设计任务并收到关联回信。[各宿主的用法](integrations/hosts/README.md)
 
 ## 频道和会话寻址
 
-在终端输入 `room help` 可按任务浏览命令。用 `room who` 找会话，用 `room inbox` 看谁发来了什么，用 `room read <消息ID>` 阅读全文。脚本可显式传 `--json`，日志或重定向中想看终端排版时传 `--human`。[终端显示与回执样例](docs/terminal-ui.md)
+在终端输入 `room help` 可按任务浏览命令。用 `room who` 找会话，用 `room inbox` 看谁发来了什么，用 `room read <消息ID>` 阅读全文。脚本可显式传 `--json`，日志或重定向中想看终端排版时传 `--human`。
 
 `room who` 显示已知项目。可以直接用 `room dm pi.Room '请审查最近一次提交，并回复结果'` 寻找 Room 项目里另一个活跃的 Pi。Git 工作树使用主仓库的名称，普通目录使用目录名。这个写法用于本机私信，匹配已报告项目的活跃会话。有多个候选时，请从列表中选完整地址。升级前已经设置的同名会话别名仍优先。
 

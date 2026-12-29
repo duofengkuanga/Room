@@ -200,7 +200,9 @@ test('doctor repair installs only managed resources and Codex history is distinc
   const state = call('', 'doctor', '--fix');
   assert.ok(state.ok && state.skills.every((s) => existsSync(s.path)));
   const skill = join(env.CODEX_HOME, 'skills', 'room', 'SKILL.md');
-  const command = JSON.parse(readFileSync(skill, 'utf8').split('\n').find(line => line.startsWith('["')));
+  const skillText = readFileSync(skill, 'utf8');
+  assert.match(skillText, /\n\n## Installation command\n\n[\s\S]*```json\n\[".*"\]\n```\n/);
+  const command = JSON.parse(skillText.split('\n').find(line => line.startsWith('["')));
   assert.deepEqual(command, [process.execPath, bin]);
   assert.equal(JSON.parse(execFileSync(command[0], [...command.slice(1), 'version', '--json'], {
     env, cwd:dir, encoding:'utf8',

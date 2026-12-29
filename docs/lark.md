@@ -101,7 +101,6 @@ room gate request --kind question --title "选择实现方案" --options "方案
   - 若目标 `antigravity:<uuid>` 或 `codex:<uuid>` 窗口已关闭（离线/无法唤醒），守护进程自动降级到按会话串行的后台队列，分别通过 `agy -p --conversation <uuid>` 或 `codex exec resume <thread_id>` 续写并把最终答复直接发回飞书（不阻塞审批卡片回调）；
   - 若在线 Codex 会话受默认 `workspace-write` 沙盒限制无法直接运行 `room reply`，`room gate install codex` 挂载的 `Stop` 钩子与守护进程的 rollout 日志兜底会自动捕获本轮最终答复并去重转发回飞书（仍建议在 `~/.codex/config.toml` 的 `[sandbox_workspace_write].writable_roots` 放行 `~/.room`）；
   - 目标为 `agy:receiver`、`pi:*` 等其他 Room 会话时，通过 `room dm` 派发并自动监听 `room reply` 回信转发回飞书，同时按真实 `wake` 状态回报是否已唤醒。
-- **Codex 对接设计**：详见 [docs/lark-gate-codex.md](lark-gate-codex.md)。
 
 ## 多人协作群（`room lark party`）
 
