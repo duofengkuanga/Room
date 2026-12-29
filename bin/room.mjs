@@ -91,7 +91,7 @@ async function main() {
   if (raw[0] === 'help') return showHelp(raw.slice(1).find(arg => !arg.startsWith('-')), errorMode === 'json');
   // Subcommands use their own parsers. Leave literal arguments after -- in place.
   const leading = raw.findIndex(arg => !['--json', '--human', '--verbose'].includes(arg));
-  if (leading > 0 && ['agy', 'cmux', 'gate', 'lan', 'lark'].includes(raw[leading])) {
+  if (leading > 0 && ['agy', 'cmux', 'gate', 'lan', 'lark', 'spawn', 'spawned', 'unwatch', 'peek'].includes(raw[leading])) {
     const display = raw.splice(0, leading);
     const stop = raw.indexOf('--');
     raw.splice(stop < 0 ? raw.length : stop, 0, ...display);
@@ -103,6 +103,33 @@ async function main() {
     requireRoomRuntime();
     await import('../integrations/hosts/hermes-sidecar.mjs');
     return;
+  }
+  if (raw[0] === '_spawn-run') {
+    requireRoomRuntime();
+    const { runSpawnRun } = await import('../lib/spawn.mjs');
+    const code = await runSpawnRun(raw[1], raw[2]);
+    process.exitCode = code;
+    return;
+  }
+  if (raw[0] === 'spawn') {
+    requireRoomRuntime();
+    const { spawnCommand } = await import('../lib/spawn.mjs');
+    return spawnCommand(raw.slice(1));
+  }
+  if (raw[0] === 'spawned') {
+    requireRoomRuntime();
+    const { spawnedCommand } = await import('../lib/spawn.mjs');
+    return spawnedCommand(raw.slice(1));
+  }
+  if (raw[0] === 'unwatch') {
+    requireRoomRuntime();
+    const { unwatchSpawnCommand } = await import('../lib/spawn.mjs');
+    return unwatchSpawnCommand(raw.slice(1));
+  }
+  if (raw[0] === 'peek') {
+    requireRoomRuntime();
+    const { peekCommand } = await import('../lib/peek.mjs');
+    return peekCommand(raw.slice(1));
   }
   if (raw[0] === 'lan') {
     requireRoomRuntime();

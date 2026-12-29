@@ -86,6 +86,8 @@ room doctor                   # 在终端检查所选宿主的安装状态
 
 `room inbox --json` 列出当前会话的未读线程。`room read design --peek` 查看消息，`room read design` 推进游标，`room watch design` 跟踪新增内容。`--no-wake` 只存消息，`--batch tasks.json` 把 JSON 数组中的多项任务装入一条消息。
 
+想在另一个目录里像手动操作 CLI 一样拉起原生交互会话，可运行 `room spawn <目录> [--host agy|codex] [--via iterm|terminal|tmux|rex|headless] -- <任务正文>`（macOS 默认优先在 iTerm2 当前窗口开不抢焦点的新标签；可用 `--resume <UUID>` 恢复既有会话）。用 `room spawned` 查看已拉起会话状态，`room unwatch <ID|地址>` 停止回合通知，用 `room peek <会话> [--turns N]` 只读查看任意本机 `agy`/`codex`/`pi` 会话最近几轮记录而不打断它。
+
 在两台设备上显式启用 LAN 并完成配对之后，可以用 `room who --lan` 查看远端地址，向 `会话地址@设备名` 发私信。两端信任与消息历史归 Room 自己管理。[局域网使用方法](integrations/lan/README.md)
 
 `room dm` 将含 `@` 的目标解析为远端地址。本地宿主原生 ID 本身带 `@` 时，使用 `room dm --local <完整地址> <正文>` 明确指定本地投递。

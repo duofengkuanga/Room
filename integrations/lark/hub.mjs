@@ -4,6 +4,7 @@ import { readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { extractAntigravityTranscriptReply } from '../../lib/agy-transcript.mjs';
 import { extractCodexRolloutReply, findCodexRolloutPath } from '../../lib/codex-rollout.mjs';
 import { neutralizeWakeBody } from '../../lib/delivery.mjs';
 import {
@@ -24,6 +25,7 @@ import { DESKTOP_CODEX_CLI, resolveHostBinary, stripHostSessionEnv } from '../..
 import { version as roomVersion } from '../../lib/maintenance.mjs';
 import { Room } from '../../lib/room.mjs';
 import { loadSessionMetaMap } from '../../lib/session-meta.mjs';
+import { loadSpawnState, pickLauncher, spawnNativeSession } from '../../lib/spawn.mjs';
 import { singleLine } from '../../lib/terminal-output.mjs';
 import {
   LARK_SENDER,
@@ -136,7 +138,7 @@ function isUnrestrictedSession(hub, address) {
   return hub.unrestrictedSessions.some((s) => typeof s === 'string' && s.toLowerCase() === norm);
 }
 
-function recordPendingDemand(id, target, env, now = Date.now(), address = null) {
+function recordPendingDemand(id, target, env, now = Date.now(), address = null, extra = null) {
   if (!id) return;
   updateState(env, (state) => {
     const h = hubState(state);
@@ -144,11 +146,29 @@ function recordPendingDemand(id, target, env, now = Date.now(), address = null) 
     h.pendingDemands = h.pendingDemands.filter((d) => d && d.id && d.id !== id && (d.at || 0) >= cutoff);
     const item = { id: String(id), target: String(target || ''), at: now };
     if (typeof address === 'string' && address) item.address = address;
+    if (extra && typeof extra === 'object') {
+      for (const [k, v] of Object.entries(extra)) {
+        if (v !== undefined && v !== null) item[k] = v;
+      }
+    }
     h.pendingDemands.push(item);
     if (h.pendingDemands.length > PENDING_DEMAND_KEEP) {
       h.pendingDemands = h.pendingDemands.slice(-PENDING_DEMAND_KEEP);
     }
   });
+}
+
+function resolveNativeTerminalMode(host, env, deps = {}) {
+  const mode = typeof env?.ROOM_LARK_SPAWN_MODE === 'string' ? env.ROOM_LARK_SPAWN_MODE.trim().toLowerCase() : '';
+  if (mode === 'headless') return null;
+  if (!deps.spawnNative) {
+    if (host === 'antigravity' && deps.runAgy) return null;
+    if (host === 'codex' && deps.runCodex) return null;
+  }
+  const via = mode || env?.ROOM_SPAWN_VIA?.trim() || undefined;
+  const picked = pickLauncher(via, { env });
+  if (!picked.ok || picked.launcher === 'headless') return null;
+  return picked.launcher;
 }
 
 function markHandledByOfflineFallback(messageId, env, host = 'agy') {
@@ -610,40 +630,46 @@ function formatDemandNote(body, event, profile, targetAddress = null) {
   ].join('\n');
 }
 
-function formatAgyDemandPrompt(body, event, { firstTurn = false } = {}) {
+function formatAgyDemandPrompt(body, event, { firstTurn = false, native = false } = {}) {
   const content = clipUtf8Bytes(neutralizeWakeBody(body), DEMAND_BYTES);
+  const modeHint = native
+    ? '当前为原生交互终端模式：请直接处理并输出最终答复，用户也可随时在终端查看或接管；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 以免重复发送。'
+    : '当前为后台无界面执行模式：优先基于当前工作区内容作答，避免读取非必要的受保护配置目录；若需提权命令、读写受保护/项目外文件或向用户提问，请正常发起调用（已接入飞书审批卡等待确认），若被拒绝请直接依据已有信息完成答复，勿重复尝试。';
   if (firstTurn) {
     return [
       content,
       '',
       `[飞书 Bot 派单 · 消息 ${singleLine(event.message_id)}] 请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 以免重复发送。`,
-      '当前为后台无界面执行模式：优先基于当前工作区内容作答，避免读取非必要的受保护配置目录；若需提权命令、读写受保护/项目外文件或向用户提问，请正常发起调用（已接入飞书审批卡等待确认），若被拒绝请直接依据已有信息完成答复，勿重复尝试。'
+      modeHint
     ].join('\n');
   }
   return [
     `[飞书 Bot 新需求] 本人通过飞书个人指挥台发来指令（消息 ${singleLine(event.message_id)}）。`,
     '请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 以免重复发送。',
-    '当前为后台无界面执行模式：优先基于当前工作区内容作答，避免读取非必要的受保护配置目录；若需提权命令、读写受保护/项目外文件或向用户提问，请正常发起调用（已接入飞书审批卡等待确认），若被拒绝请直接依据已有信息完成答复，勿重复尝试。',
+    modeHint,
     '',
     '用户发来的内容：',
     content
   ].join('\n');
 }
 
-function formatCodexDemandPrompt(body, event, { firstTurn = false } = {}) {
+function formatCodexDemandPrompt(body, event, { firstTurn = false, native = false } = {}) {
   const content = clipUtf8Bytes(neutralizeWakeBody(body), DEMAND_BYTES);
+  const modeHint = native
+    ? '当前为原生交互终端模式：请直接处理并输出最终答复，用户也可随时在终端查看或接管；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 或 room reply 以免重复发送。'
+    : '当前为后台无界面执行模式：优先基于当前工作区内容作答；若触发权限审批或提问（已接入飞书待办卡），请等待确认，若被拒绝请直接依据已有信息完成答复，勿重复尝试。';
   if (firstTurn) {
     return [
       content,
       '',
       `[飞书 Bot 派单 · 消息 ${singleLine(event.message_id)}] 请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 或 room reply 以免重复发送。`,
-      '当前为后台无界面执行模式：优先基于当前工作区内容作答；若触发权限审批或提问（已接入飞书待办卡），请等待确认，若被拒绝请直接依据已有信息完成答复，勿重复尝试。'
+      modeHint
     ].join('\n');
   }
   return [
     `[飞书 Bot 新需求] 本人通过飞书个人指挥台发来指令（消息 ${singleLine(event.message_id)}）。`,
     '请直接处理并输出最终答复；Room 会自动把你的最终回复发送回飞书，请勿再手动调用 room lark send 或 room reply 以免重复发送。',
-    '当前为后台无界面执行模式：优先基于当前工作区内容作答；若触发权限审批或提问（已接入飞书待办卡），请等待确认，若被拒绝请直接依据已有信息完成答复，勿重复尝试。',
+    modeHint,
     '',
     '用户发来的内容：',
     content
@@ -1683,6 +1709,79 @@ export async function syncHubReplies(deps) {
       completedDemands.add(demand.id);
       continue;
     }
+
+    // Check native spawned terminal state first: bind newly created session ID & harvest reply/error.
+    let spawnState = null;
+    if (typeof demand.spawnId === 'string' && demand.spawnId) {
+      spawnState = loadSpawnState(demand.spawnId, roomHome);
+      if (spawnState?.address && demand.address !== spawnState.address) {
+        const boundAddress = spawnState.address;
+        const boundTarget = registerFreshHubPeer(boundAddress, demand.cwd || spawnState.dir, env, spawnState.status === 'idle' ? 'idle' : 'busy');
+        if (demand.unrestricted) recordUnrestrictedSession(boundAddress, env);
+        demand.address = boundAddress;
+        demand.target = boundTarget;
+        updateState(env, (state) => {
+          const cur = hubState(state);
+          const item = cur.pendingDemands.find((d) => d.id === demand.id);
+          if (item) {
+            item.address = boundAddress;
+            item.target = boundTarget;
+          }
+          if (
+            cur.pendingNewSession &&
+            (!demand.pendingQueueKey || cur.pendingNewSession.queueKey === demand.pendingQueueKey)
+          ) {
+            cur.target = boundTarget;
+            if (demand.cwd || spawnState.dir) cur.defaultCwd = demand.cwd || spawnState.dir;
+            cur.pendingNewSession = null;
+          }
+        });
+        log(`hub: native spawn ${demand.spawnId} bound ${boundAddress} -> ${boundTarget}`);
+      }
+      if (spawnState?.lastReply && !hasDatabaseReply(demand.id, env, sharedDb)) {
+        if (!recordHubEvent(dedupKey, env)) {
+          completedDemands.add(demand.id);
+          continue;
+        }
+        const sent = await sendSmartBotReply(
+          run,
+          h.ownerOpenId,
+          spawnState.lastReply,
+          { target: demand.target, address: demand.address || spawnState.address, env },
+          log
+        ).catch((error) => ({
+          ok: false,
+          error: { message: error?.message || String(error) }
+        }));
+        completedDemands.add(demand.id);
+        if (sent.ok) {
+          forwarded++;
+          log(`hub: forwarded native spawn reply for ${demand.id} (${demand.address || demand.spawnId}) to Lark`);
+        } else {
+          log(`hub: failed forwarding native spawn reply for ${demand.id}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+        }
+        continue;
+      }
+      if (spawnState?.exited && !spawnState.lastReply && spawnState.error && !hasDatabaseReply(demand.id, env, sharedDb)) {
+        if (!recordHubEvent(dedupKey, env)) {
+          completedDemands.add(demand.id);
+          continue;
+        }
+        const hostName = demand.host === 'codex' ? 'codex' : 'antigravity';
+        const sent = await sendBotText(
+          run,
+          h.ownerOpenId,
+          formatHostTurnError(spawnState.error, { target: demand.target || hostName, host: hostName })
+        ).catch((error) => ({
+          ok: false,
+          error: { message: error?.message || String(error) }
+        }));
+        completedDemands.add(demand.id);
+        if (sent.ok) forwarded++;
+        continue;
+      }
+    }
+
     const address = typeof demand.address === 'string' && demand.address
       ? demand.address
       : resolveHubTarget(demand.target, env).address;
@@ -1775,6 +1874,37 @@ export async function syncHubReplies(deps) {
 
     if (address.startsWith('antigravity:')) {
       if (hasDatabaseReply(demand.id, env, sharedDb)) continue;
+      const convId = address.slice('antigravity:'.length);
+      const transcriptReply = extractAntigravityTranscriptReply(convId, demand.id, env);
+      if (transcriptReply?.text) {
+        if (graceMs > 0 && transcriptReply.completedAt != null) {
+          const ageMs = now() - transcriptReply.completedAt;
+          if (ageMs > -5000 && ageMs < graceMs) continue;
+        }
+        if (hasDatabaseReply(demand.id, env, sharedDb)) continue;
+        if (!recordHubEvent(dedupKey, env)) {
+          completedDemands.add(demand.id);
+          continue;
+        }
+        const sent = await sendSmartBotReply(
+          run,
+          h.ownerOpenId,
+          transcriptReply.text,
+          { target: demand.target, address, env },
+          log
+        ).catch((error) => ({
+          ok: false,
+          error: { message: error?.message || String(error) }
+        }));
+        completedDemands.add(demand.id);
+        if (sent.ok) {
+          forwarded++;
+          log(`hub: forwarded Antigravity transcript reply for ${demand.id} (${address}) to Lark`);
+        } else {
+          log(`hub: failed forwarding Antigravity transcript reply for ${demand.id}: ${sent.error?.message || sent.error?.type || 'unknown'}`);
+        }
+        continue;
+      }
       const outcome = deps.inspectTurnOutcome
         ? await deps.inspectTurnOutcome(address, demand, { home: roomHome, env, now: now(), graceMs: agyErrorGraceMs }).catch(() => null)
         : await inspectHostTurnOutcome(address, demand, { home: roomHome, env, now: now(), graceMs: agyErrorGraceMs }).catch(() => null);
@@ -3077,15 +3207,87 @@ export async function handleBotMessage(event, deps) {
     const queueKey = pendingSpec.queueKey || `pending:${host}:${workDir}`;
     const bin =
       host === 'codex'
-        ? deps.runCodex
+        ? deps.runCodex || deps.spawnNative
           ? 'injected'
           : findCodexBinary(env)
-        : deps.runAgy
+        : deps.runAgy || deps.spawnNative
           ? 'injected'
           : findAgyBinary(env);
     if (!bin) {
       await sendBotText(run, h.ownerOpenId, `新开 ${host === 'codex' ? 'Codex' : 'Antigravity'} 会话失败：未找到本机 ${host === 'codex' ? 'codex' : 'agy'} 可执行文件。`).catch(() => {});
       return { handled: 'demand-failed', error: 'missing-binary' };
+    }
+
+    const nativeLauncher = resolveNativeTerminalMode(host, env, deps);
+    if (nativeLauncher) {
+      const demandId = event.message_id || randomUUID();
+      const prompt =
+        host === 'codex'
+          ? formatCodexDemandPrompt(route.body, { ...event, message_id: demandId }, { firstTurn: true, native: true })
+          : formatAgyDemandPrompt(route.body, { ...event, message_id: demandId }, { firstTurn: true, native: true });
+      const hostLabel = host === 'codex' ? 'Codex' : 'Antigravity';
+      const title = `${basename(workDir)} · ${host === 'codex' ? 'Codex' : 'agy'}`;
+      const spawner = deps.spawnNative || ((opts) => spawnNativeSession(opts, env));
+      const extraArgs = unrestricted
+        ? host === 'codex'
+          ? ['--dangerously-bypass-approvals-and-sandbox']
+          : ['--dangerously-skip-permissions']
+        : [];
+      const launched = await spawner({
+        host: host === 'codex' ? 'codex' : 'agy',
+        dir: workDir,
+        via: nativeLauncher,
+        title,
+        unrestricted,
+        extraArgs,
+        focus: false,
+        prompt,
+        larkDemandId: demandId,
+        spawner: null
+      }).catch((error) => ({ ok: false, error: error?.message || String(error) }));
+
+      if (launched?.ok) {
+        let boundTarget = launched.address || `新 ${hostLabel} 会话`;
+        if (launched.address) {
+          boundTarget = registerFreshHubPeer(launched.address, workDir, env, 'busy');
+          if (unrestricted) recordUnrestrictedSession(launched.address, env);
+          updateState(env, (state) => {
+            const cur = hubState(state);
+            const matchesPending =
+              cur.pendingNewSession &&
+              cur.pendingNewSession.host === host &&
+              (pendingSpec.queueKey ? cur.pendingNewSession.queueKey === pendingSpec.queueKey : true);
+            if (matchesPending) {
+              cur.target = boundTarget;
+              cur.defaultCwd = workDir;
+              cur.pendingNewSession = null;
+            }
+          });
+        }
+        recordPendingDemand(demandId, boundTarget, env, deps.now ? deps.now() : Date.now(), launched.address || null, {
+          spawnId: launched.id,
+          host,
+          cwd: workDir,
+          unrestricted,
+          pendingQueueKey: pendingSpec.queueKey || null
+        });
+        const ack = unrestricted
+          ? '[啊？][啊？][啊？]在看了，别叫'
+          : `已在 ${launched.launcher || nativeLauncher} 新标签打开原生 ${hostLabel} 会话，完成后自动回复。`;
+        await sendBotText(run, h.ownerOpenId, ack).catch(() => {});
+        log(`hub: launched native ${launched.launcher || nativeLauncher} ${host} session ${launched.id} for /clear (${workDir})`);
+        return {
+          handled: 'demand-native-spawn',
+          spawnId: launched.id,
+          launcher: launched.launcher || nativeLauncher,
+          host,
+          target: launched.address ? boundTarget : null,
+          address: launched.address || null,
+          unrestricted,
+          createdFresh: true
+        };
+      }
+      log(`hub: native ${nativeLauncher} launch failed (${singleLine(launched?.error || 'unknown')}), falling back to headless`);
     }
 
     const runLazyTurn = async () => {
@@ -3305,9 +3507,16 @@ export async function handleBotMessage(event, deps) {
     return { ...resultBase, queuedAhead: 0 };
   };
 
+  const targetHost = resolvedTarget.address?.startsWith('codex:')
+    ? 'codex'
+    : resolvedTarget.address?.startsWith('antigravity:')
+      ? 'antigravity'
+      : null;
+  const nativeLauncher = targetHost ? resolveNativeTerminalMode(targetHost, env, deps) : null;
+
   let delivery = null;
   let isOfflineWake = false;
-  if (!unrestrictedTarget) {
+  if (!unrestrictedTarget || nativeLauncher) {
     const note = formatDemandNote(route.body, event, larkProfile(env), resolvedTarget.address);
     delivery = normalizeDeliverResult(await deps.deliver(route.target, note));
     isOfflineWake =
@@ -3318,9 +3527,71 @@ export async function handleBotMessage(event, deps) {
       delivery.code === 2;
   }
 
-  // Headless execution: for `/clear` unrestricted sessions or offline antigravity/codex windows,
-  // execute a serialized turn (`agy -p` / `codex exec resume`) so Feishu gets the reply directly.
-  const useHeadless = unrestrictedTarget || isOfflineWake;
+  // Native terminal resume: if an interactive agy/codex window is offline, open a native terminal tab
+  // resuming that exact conversation/thread instead of running a hidden headless subprocess.
+  if (isOfflineWake && nativeLauncher && targetHost && resolvedTarget.address) {
+    const sessionUuid = resolvedTarget.address.slice((targetHost + ':').length);
+    const hasBinary =
+      targetHost === 'codex'
+        ? Boolean(deps.spawnNative || findCodexBinary(env))
+        : Boolean(deps.spawnNative || findAgyBinary(env));
+    if (hasBinary && UUID_RE.test(sessionUuid)) {
+      const demandId = delivery?.id || event.message_id || randomUUID();
+      const cwd = resolvedTarget.cwd || existingDir(h.defaultCwd) || homedir();
+      const prompt =
+        targetHost === 'codex'
+          ? formatCodexDemandPrompt(route.body, { ...event, message_id: demandId }, { native: true })
+          : formatAgyDemandPrompt(route.body, { ...event, message_id: demandId }, { native: true });
+      const title = `${basename(cwd)} · ${targetHost === 'codex' ? 'Codex' : 'agy'}`;
+      const spawner = deps.spawnNative || ((opts) => spawnNativeSession(opts, env));
+      const extraArgs = unrestrictedTarget
+        ? targetHost === 'codex'
+          ? ['--dangerously-bypass-approvals-and-sandbox']
+          : ['--dangerously-skip-permissions']
+        : [];
+      const launched = await spawner({
+        host: targetHost === 'codex' ? 'codex' : 'agy',
+        dir: cwd,
+        via: nativeLauncher,
+        title,
+        resumeId: sessionUuid,
+        unrestricted: unrestrictedTarget,
+        extraArgs,
+        focus: false,
+        prompt,
+        larkDemandId: demandId,
+        spawner: null
+      }).catch((error) => ({ ok: false, error: error?.message || String(error) }));
+
+      if (launched?.ok) {
+        if (delivery?.id) markHandledByOfflineFallback(delivery.id, env, targetHost === 'codex' ? 'codex' : 'agy');
+        recordPendingDemand(demandId, route.target, env, deps.now ? deps.now() : Date.now(), resolvedTarget.address, {
+          spawnId: launched.id,
+          host: targetHost,
+          cwd,
+          unrestricted: unrestrictedTarget
+        });
+        const ack = unrestrictedTarget
+          ? '[啊？][啊？][啊？]在看了，别叫'
+          : `${singleLine(route.target)} 窗口离线，已在 ${launched.launcher || nativeLauncher} 新标签原生恢复会话，完成后自动回复。`;
+        await sendBotText(run, h.ownerOpenId, ack).catch(() => {});
+        log(`hub: resumed offline ${resolvedTarget.address} in native ${launched.launcher || nativeLauncher} (${launched.id})`);
+        return {
+          handled: 'demand-native-resume',
+          spawnId: launched.id,
+          launcher: launched.launcher || nativeLauncher,
+          host: targetHost,
+          target: route.target,
+          address: resolvedTarget.address,
+          unrestricted: unrestrictedTarget
+        };
+      }
+      log(`hub: native ${nativeLauncher} resume failed (${singleLine(launched?.error || 'unknown')}), falling back to headless`);
+    }
+  }
+
+  // Headless fallback: when native terminal is disabled/unavailable or headless stubs are injected.
+  const useHeadless = (!nativeLauncher && unrestrictedTarget) || isOfflineWake;
   const resolved = useHeadless ? resolvedTarget : { address: null, cwd: null };
   if (useHeadless && resolved.address?.startsWith('antigravity:')) {
     const conversationId = resolved.address.slice('antigravity:'.length);

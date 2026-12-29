@@ -82,7 +82,8 @@ function makeTempEnv(t) {
     XDG_CONFIG_HOME: join(dir, '.config'),
     CODEX_HOME: join(dir, '.codex'),
     ROOM_HOME: join(dir, '.room'),
-    ROOM_SESSION: 'sample:worker'
+    ROOM_SESSION: 'sample:worker',
+    ROOM_LARK_SPAWN_MODE: 'headless'
   });
   for (const key of [
     'ROOM_LARK_PROFILE',
@@ -1755,7 +1756,7 @@ test('onboarding ergonomics: safe room reply auto-allow, ensureCodexRoomWritable
     ].join('\n'),
     { mode: 0o700 }
   );
-  const clearEnv = { ...sbEnv, ROOM_AGY_BIN: clearAgyBin, ROOM_CODEX_BIN: clearCodexBin };
+  const clearEnv = { ...sbEnv, ROOM_AGY_BIN: clearAgyBin, ROOM_CODEX_BIN: clearCodexBin, ROOM_LARK_SPAWN_MODE: 'headless' };
   const clearDeps = { ...deps, env: clearEnv };
 
   // /clear agy arms lazy creation without spawning a dummy turn; first real demand creates the session directly

@@ -1,18 +1,221 @@
-import { execFile } from 'node:child_process';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { acquireLock, atomicWriteJson } from '../../lib/fs-store.mjs';
-import { resolveHostBinary } from '../../lib/identity.mjs';
+import {
+  agyCliHomeDir,
+  antigravityTranscriptPath,
+  cleanAgyUserContent,
+  extractAntigravityTranscriptReply
+} from '../../lib/agy-transcript.mjs';
+import { isSupportedPlatform, resolveHostBinary } from '../../lib/identity.mjs';
 import { singleLine } from '../../lib/terminal-output.mjs';
+
+export { antigravityTranscriptPath, cleanAgyUserContent, extractAntigravityTranscriptReply };
 
 const run = promisify(execFile);
 const ENDPOINTS_FILE = 'agy-endpoints.json';
 const PROBE_TIMEOUT_MS = 180;
+const LSOF_TIMEOUT_MS = 2500;
 const SEND_TIMEOUT_MS = 15_000;
 const UUID_RE = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+const AGY_EXECUTABLE_NAMES = new Set(['agy', 'antigravity']);
+const AGY_SUBCOMMANDS = new Set([
+  'acp', 'agent', 'agents', 'agentapi', 'agentview', 'changelog', 'conversations', 'help',
+  'install', 'login', 'logout', 'mcp', 'mic-serve', 'models', 'plugin', 'plugins',
+  'remote-control', 'server', 'update', 'usage'
+]);
+
+export function neutralizeAgyNote(note) {
+  return String(note ?? '').replace(/<(\/?)([A-Z][A-Z0-9_]*)(?=[\s>/]|$)/g, '\u2039$1$2');
+}
+
+export function isAgyExecutable(pathOrComm) {
+  if (typeof pathOrComm !== 'string' || !pathOrComm) return false;
+  return AGY_EXECUTABLE_NAMES.has(basename(pathOrComm).replace(/\.exe$/i, ''));
+}
+
+export function isInteractiveAgyProc(proc) {
+  if (!proc || !isAgyExecutable(proc.comm)) return false;
+  if (!proc.tty || proc.tty === '??' || proc.tty === '?') return false;
+  const argv = String(proc.args ?? '').trim().split(/\s+/).slice(1);
+  if (argv.length > 0 && AGY_SUBCOMMANDS.has(argv[0])) return false;
+  return !argv.some(
+    (a) => a === '-p' || a === '--print' || a === '--prompt' || a.startsWith('--print=') || a.startsWith('--prompt=')
+  );
+}
+
+export function isAcpAgyProc(proc) {
+  if (!proc || !isAgyExecutable(proc.comm)) return false;
+  const argv = String(proc.args ?? '').trim().split(/\s+/).slice(1);
+  return argv[0] === 'acp' && !argv.some((a) => a === '--login' || a === '-h' || a === '--help');
+}
+
+function sysEnv() {
+  return { PATH: process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' };
+}
+
+function defaultPsTable() {
+  const r = spawnSync('/bin/ps', ['-x', '-o', 'pid=,ppid=,comm='], {
+    encoding: 'utf8',
+    timeout: LSOF_TIMEOUT_MS,
+    env: sysEnv()
+  });
+  const table = new Map();
+  if (r.status !== 0 || !r.stdout) return table;
+  for (const line of r.stdout.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+    if (m) table.set(Number(m[1]), { ppid: Number(m[2]), comm: m[3] });
+  }
+  return table;
+}
+
+function defaultProcInfo(pid) {
+  const r = spawnSync('/bin/ps', ['-o', 'ppid=,tty=,lstart=,comm=', '-p', String(pid)], {
+    encoding: 'utf8',
+    timeout: LSOF_TIMEOUT_MS,
+    env: sysEnv()
+  });
+  const a = spawnSync('/bin/ps', ['-o', 'args=', '-p', String(pid)], {
+    encoding: 'utf8',
+    timeout: LSOF_TIMEOUT_MS,
+    env: sysEnv()
+  });
+  const m = /^\s*(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+(.+?)\s*$/.exec(r.stdout ?? '');
+  if (!m || a.status !== 0) return null;
+  return { pid, ppid: Number(m[1]), tty: m[2], start: m[3], comm: m[4], args: (a.stdout ?? '').trim() };
+}
+
+function defaultPidListeningOnPort(pid, port) {
+  const r = spawnSync('/usr/sbin/lsof', ['-n', '-P', '-a', '-p', String(pid), `-iTCP:${port}`, '-sTCP:LISTEN', '-F', 'pn'], {
+    encoding: 'utf8',
+    timeout: LSOF_TIMEOUT_MS,
+    env: sysEnv()
+  });
+  if (r.error || r.signal) return false;
+  const lines = (r.stdout ?? '').split('\n');
+  return lines.includes('p' + pid) && lines.some((l) => /^n(?:127\.0\.0\.1|\[::1\]|localhost):\d+$/.test(l) && l.endsWith(':' + port));
+}
+
+function defaultPidCwd(pid) {
+  const r = spawnSync('/usr/sbin/lsof', ['-n', '-P', '-a', '-p', String(pid), '-d', 'cwd', '-F', 'n'], {
+    encoding: 'utf8',
+    timeout: LSOF_TIMEOUT_MS,
+    env: sysEnv()
+  });
+  const line = (r.stdout ?? '').split('\n').find((l) => l.startsWith('n/'));
+  return line ? line.slice(1) : null;
+}
+
+function holdersInDir(dir, type, nameRe) {
+  const r = spawnSync('/usr/sbin/lsof', ['-n', '-P', '-F', 'pftn', '+d', dir], {
+    encoding: 'utf8',
+    timeout: LSOF_TIMEOUT_MS,
+    env: sysEnv()
+  });
+  if (r.error || r.signal) return null;
+  const out = new Map();
+  let pid = null;
+  let matchType = false;
+  for (const line of (r.stdout ?? '').split('\n')) {
+    const tag = line[0];
+    if (tag === 'p') {
+      const n = Number(line.slice(1));
+      pid = Number.isSafeInteger(n) && n > 0 ? n : null;
+    } else if (tag === 'f') {
+      matchType = false;
+    } else if (tag === 't') {
+      matchType = line.slice(1) === type;
+    } else if (tag === 'n' && pid !== null && matchType) {
+      const m = nameRe.exec(basename(line.slice(1)));
+      if (!m || !UUID_RE.test(m[1])) continue;
+      const id = m[1].toLowerCase();
+      const list = out.get(id) ?? [];
+      if (!list.includes(pid)) list.push(pid);
+      out.set(id, list);
+    }
+  }
+  return out;
+}
+
+function nearestAgyAncestor(procOf, ancestors, start = process.ppid) {
+  let pid = start;
+  for (let depth = 0; depth < 64 && pid > 1; depth++) {
+    const entry = ancestors.get(pid);
+    if (!entry) return null;
+    const name = basename(entry.comm).replace(/\.exe$/i, '');
+    if (AGY_EXECUTABLE_NAMES.has(name)) return procOf(pid);
+    if (/^(codex|codex-cxs|pi|pi-rpc|hermes|opencode)$/.test(name) || /^grok(?:-\d[^/]*)?$/.test(name)) return null;
+    if (entry.ppid === pid) return null;
+    pid = entry.ppid;
+  }
+  return null;
+}
+
+export function listLiveAgyWindows(deps = {}) {
+  const env = deps.env || process.env;
+  if (!isSupportedPlatform()) return [];
+  const root = agyCliHomeDir(env);
+  const presenceDir = join(root, 'presence');
+  const brainDir = join(root, 'brain');
+  const table = deps.psTable ? deps.psTable() : defaultPsTable();
+  const hasAnyAgy = table.size === 0 || [...table.values()].some((e) => isAgyExecutable(e.comm));
+  if (!hasAnyAgy) return [];
+
+  const procOf = (() => {
+    const cache = new Map();
+    const fn = deps.procInfo || defaultProcInfo;
+    return (pid) => {
+      if (!cache.has(pid)) cache.set(pid, fn(pid));
+      return cache.get(pid);
+    };
+  })();
+  const cwdOf = deps.cwdOf || defaultPidCwd;
+  const windows = [];
+  const seen = new Set();
+
+  const isDir = (p) => {
+    try {
+      return lstatSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
+  if (isDir(presenceDir)) {
+    const lockHolders = deps.lockHolders
+      ? deps.lockHolders(presenceDir)
+      : holdersInDir(presenceDir, 'REG', /^([\da-f-]{36})\.lock$/i);
+    for (const [id, pids] of lockHolders ?? []) {
+      if (pids.length !== 1) continue;
+      const p = procOf(pids[0]);
+      if (p && isInteractiveAgyProc(p)) {
+        seen.add(id);
+        windows.push({ conversationId: id, pid: p.pid, start: p.start, cwd: existingDirectory(cwdOf(p.pid)), acp: false });
+      }
+    }
+  }
+
+  if (isDir(brainDir)) {
+    const brainHolders = deps.brainHolders
+      ? deps.brainHolders(brainDir)
+      : holdersInDir(brainDir, 'DIR', /^([\da-f-]{36})$/i);
+    for (const [id, pids] of brainHolders ?? []) {
+      if (seen.has(id)) continue;
+      const owners = pids.map((pid) => procOf(pid)).filter((p) => p && isAcpAgyProc(p));
+      if (owners.length === 1) {
+        const p = owners[0];
+        seen.add(id);
+        windows.push({ conversationId: id, pid: p.pid, start: p.start, cwd: existingDirectory(cwdOf(p.pid)), acp: true });
+      }
+    }
+  }
+
+  return windows;
+}
 
 export function parseLoopbackAddress(raw) {
   if (typeof raw !== 'string') return null;
@@ -76,6 +279,7 @@ function resolveAgyBinary(preferred, env = process.env) {
 }
 
 function updateEndpoints(home, env, mutate) {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
   const unlock = acquireLock(agyEndpointsPath(home) + '.lock', env);
   try {
     const endpoints = readEndpoints(home);
@@ -87,7 +291,7 @@ function updateEndpoints(home, env, mutate) {
   }
 }
 
-export function registerAntigravityEndpoint(session, home, env = process.env, cwd = process.cwd()) {
+export function registerAntigravityEndpoint(session, home, env = process.env, cwd = process.cwd(), deps = {}) {
   if (typeof session !== 'string' || !session.startsWith('antigravity:')) return false;
   const id = session.slice('antigravity:'.length).toLowerCase();
   if (!UUID_RE.test(id)) return false;
@@ -96,6 +300,19 @@ export function registerAntigravityEndpoint(session, home, env = process.env, cw
   const ls = parseLoopbackAddress(env?.ANTIGRAVITY_LS_ADDRESS);
   const csrfToken = typeof env?.ANTIGRAVITY_CSRF_TOKEN === 'string' ? env.ANTIGRAVITY_CSRF_TOKEN.trim() : '';
   if (!ls || !csrfToken || /[\r\n\0]/.test(csrfToken)) return false;
+
+  let ownerPid = null;
+  let ownerStart = null;
+  try {
+    const ancestors = deps.psTable ? deps.psTable() : defaultPsTable();
+    const procOf = deps.procInfo || defaultProcInfo;
+    const listener = deps.listener || defaultPidListeningOnPort;
+    const host = nearestAgyAncestor(procOf, ancestors, deps.startPid ?? process.ppid);
+    if (host && (isInteractiveAgyProc(host) || isAcpAgyProc(host)) && listener(host.pid, ls.port)) {
+      ownerPid = host.pid;
+      ownerStart = host.start;
+    }
+  } catch {}
 
   const key = 'antigravity:' + id;
   const exe = safeExecutable(env?.ANTIGRAVITY_AGENTAPI_EXE);
@@ -107,6 +324,8 @@ export function registerAntigravityEndpoint(session, home, env = process.env, cw
       csrfToken,
       exe: exe || prev?.exe || null,
       cwd: validCwd || prev?.cwd || null,
+      pid: ownerPid ?? (prev?.lsAddress === ls.raw ? prev?.pid ?? null : null),
+      start: ownerStart ?? (prev?.lsAddress === ls.raw ? prev?.start ?? null : null),
       updatedAt: Date.now()
     };
     if (
@@ -114,7 +333,9 @@ export function registerAntigravityEndpoint(session, home, env = process.env, cw
       prev.lsAddress === next.lsAddress &&
       prev.csrfToken === next.csrfToken &&
       prev.exe === next.exe &&
-      prev.cwd === next.cwd
+      prev.cwd === next.cwd &&
+      (prev.pid ?? null) === next.pid &&
+      (prev.start ?? null) === next.start
     ) {
       return false;
     }
@@ -164,11 +385,38 @@ function pruneDeadEndpoint(key, deadLsAddress, home, env) {
   } catch {}
 }
 
-export async function discoverAntigravitySessions({ home, env = process.env } = {}) {
+function shouldScanHostPresence(home, env) {
+  if (env?.ANTIGRAVITY_CLI_HOME) return true;
+  if (!home || typeof home !== 'string') return false;
+  const userHome = resolve(env?.HOME || homedir());
+  const resolvedHome = resolve(home);
+  return resolvedHome === userHome || resolvedHome.startsWith(userHome + '/');
+}
+
+export function verifyAntigravityEndpointOwner(id, endpoint, deps = {}) {
+  if (!endpoint || typeof endpoint !== 'object') return { ok: false, dead: true, reason: 'missing endpoint' };
+  const ls = parseLoopbackAddress(endpoint.lsAddress);
+  if (!ls || !endpoint.csrfToken) return { ok: false, dead: true, reason: 'invalid endpoint' };
+  if (!Number.isInteger(endpoint.pid) || endpoint.pid <= 1 || typeof endpoint.start !== 'string' || !endpoint.start) {
+    // Endpoint registered without PID binding (e.g. remote/synthetic registration); rely on loopback probe.
+    return { ok: true };
+  }
+  const procOf = deps.procInfo || defaultProcInfo;
+  const listener = deps.listener || defaultPidListeningOnPort;
+  const proc = procOf(endpoint.pid);
+  if (!proc || proc.start !== endpoint.start || !(isInteractiveAgyProc(proc) || isAcpAgyProc(proc))) {
+    return { ok: false, dead: true, reason: 'Antigravity interactive window exited or changed.' };
+  }
+  if (!listener(endpoint.pid, ls.port)) {
+    return { ok: false, dead: true, reason: 'Antigravity local server is no longer listening on its registered port.' };
+  }
+  return { ok: true };
+}
+
+export async function discoverAntigravitySessions({ home, env = process.env, deps = {} } = {}) {
   if (!home) return [];
   const snapshot = readEndpoints(home);
   const entries = Object.entries(snapshot);
-  if (!entries.length) return [];
 
   const stale = new Map();
   const probeCache = new Map();
@@ -183,6 +431,11 @@ export async function discoverAntigravitySessions({ home, env = process.env } = 
       const hasToken = typeof entry?.csrfToken === 'string' && entry.csrfToken.trim() !== '';
       if (!UUID_RE.test(id) || !entry || typeof entry !== 'object' || !hasToken) {
         stale.set(key, null);
+        return null;
+      }
+      const ownerCheck = verifyAntigravityEndpointOwner(id, entry, deps);
+      if (!ownerCheck.ok) {
+        stale.set(key, entry.lsAddress);
         return null;
       }
       const ok = await probeCached(entry.lsAddress);
@@ -214,7 +467,25 @@ export async function discoverAntigravitySessions({ home, env = process.env } = 
       });
     } catch {}
   }
-  return probed.filter(Boolean);
+
+  const results = probed.filter(Boolean);
+  const seen = new Set(results.map((r) => r.id));
+
+  if (shouldScanHostPresence(home, env)) {
+    try {
+      for (const win of listLiveAgyWindows({ env, ...deps })) {
+        if (seen.has(win.conversationId)) continue;
+        seen.add(win.conversationId);
+        results.push({
+          host: 'antigravity',
+          id: win.conversationId,
+          status: 'registered',
+          cwd: win.cwd
+        });
+      }
+    } catch {}
+  }
+  return results;
 }
 
 function parseAgentApiJson(stdout) {
@@ -253,6 +524,12 @@ export async function deliverAntigravity(message, options = {}) {
     return { delivery: 'parked', detail: 'Antigravity interactive window is offline or not registered.' };
   }
 
+  const ownerCheck = verifyAntigravityEndpointOwner(id, endpoint, options.deps || {});
+  if (!ownerCheck.ok) {
+    if (ownerCheck.dead) pruneDeadEndpoint(key, endpoint.lsAddress, home, env);
+    return { delivery: 'unavailable', detail: ownerCheck.reason || 'Antigravity interactive window is offline.' };
+  }
+
   const bin = resolveAgyBinary(endpoint.exe, env);
   if (!bin) {
     return { delivery: 'unavailable', detail: 'Local agy executable is unavailable.' };
@@ -262,7 +539,7 @@ export async function deliverAntigravity(message, options = {}) {
     ? `Room reply from ${singleLine(message.sender)}`
     : `Room message from ${singleLine(message.sender)}`;
   const { envelope } = await import('../../lib/delivery.mjs');
-  const text = envelope(message);
+  const text = neutralizeAgyNote(envelope(message));
   const childEnv = {
     PATH: env.PATH || '',
     HOME: env.HOME || '',
@@ -283,6 +560,10 @@ export async function deliverAntigravity(message, options = {}) {
         return { delivery: 'unavailable', detail: 'Antigravity interactive window is offline.' };
       }
       return { delivery: 'unavailable', detail: singleLine(String(parsed.error)).slice(0, 200) };
+    }
+    const echoedRecipient = parsed?.response?.sendMessage?.recipientId;
+    if (typeof echoedRecipient === 'string' && echoedRecipient.toLowerCase() !== id) {
+      return { delivery: 'unknown', detail: 'Antigravity agentapi echoed unexpected recipient; do not resend.' };
     }
     if (parsed?.response?.sendMessage || stdout.trim() === '') {
       return { delivery: 'submitted', detail: 'Delivered to live Antigravity window via agentapi.' };
@@ -426,10 +707,6 @@ function readTailSafe(filePath, maxBytes) {
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-}
-
-function agyCliHomeDir(env = process.env) {
-  return env?.ANTIGRAVITY_CLI_HOME || join(env?.HOME || homedir(), '.gemini', 'antigravity-cli');
 }
 
 function parseGlogTimestampMs(mm, dd, hh, min, sec, fallbackMs, filenameYear) {
